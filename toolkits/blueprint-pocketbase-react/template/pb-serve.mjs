@@ -12,8 +12,9 @@
  *                   fresh per-boot directory). Defaults to pb/pb_data.
  *   A2APP_ENV       "live" or "dev". Defaults to "live".
  *
- * It sets one input of its own for PocketBase: A2APP_AUTH_MODE, the manifest's
- * `authMode`, which migrations read to choose a collection's access rules.
+ * It sets two inputs of its own for PocketBase: A2APP_AUTH_MODE, the manifest's
+ * `authMode`, which migrations read to choose a collection's access rules, and
+ * A2APP_SELF_URL, the app's own address, which its MCP endpoint calls it at.
  *
  * Environment semantics — "live loads code at boot":
  *   live  hooks are pinned (--hooksWatch=false) and the static View is served
@@ -307,7 +308,7 @@ const migrateMode = process.argv.includes("--migrate");
  */
 // Who may embed the app's pages (A2APP_FRAME_ANCESTORS), read by the same rule
 // the hooks apply: a bad entry is refused here, before PocketBase starts.
-const { frameAncestorsOf } = createRequire(import.meta.url)("./pb/pb_hooks/_a2app_rules.js");
+const { appPartProblems, frameAncestorsOf } = createRequire(import.meta.url)("./pb/pb_hooks/_a2app_rules.js");
 function isLoopbackName(name) {
   const n = name.toLowerCase();
   return n === "localhost" || n === "::1" || n === "[::1]" || (isIPv4(n) && n.split(".")[0] === "127");
@@ -350,6 +351,45 @@ if (!migrateMode) {
 }
 if (network.publicUrl) process.env.A2APP_PUBLIC_URL = network.publicUrl;
 else delete process.env.A2APP_PUBLIC_URL;
+
+/**
+ * Where the app reaches itself: its MCP endpoint makes each tool call as a
+ * request to the app's own address (`loopback` in pb/pb_hooks/_a2app_impl.js).
+ * Set here because only the launcher knows what is bound; a request's Host is
+ * the caller's to choose. A loopback name, so the app answers to it and no proxy
+ * setting applies, or nothing where PocketBase listens on one other address
+ * only: there the app cannot call itself under a Host it accepts, and serves no
+ * MCP. Always set or removed, so one inherited from another app is never used.
+ */
+function selfUrl(host) {
+  if (host === "0.0.0.0") return `http://127.0.0.1:${port}`;
+  if (host === "::" || host === "[::]") return `http://[::1]:${port}`;
+  if (!isLoopbackName(host)) return null;
+  return `http://${isIPv6(host) ? `[${host}]` : host}:${port}`;
+}
+const ownUrl = selfUrl(network.host);
+if (ownUrl) process.env.A2APP_SELF_URL = ownUrl;
+else delete process.env.A2APP_SELF_URL;
+
+// An app part the adapter cannot honour is refused here, before PocketBase
+// starts: a transports list that is not one, a preview that is not a read-only
+// operation taking the same arguments. Hooks have no moment to refuse at.
+if (!migrateMode) {
+  let operations = [];
+  try {
+    operations = JSON.parse(readFileSync(join(here, "operations.json"), "utf8")).operations ?? [];
+  } catch {
+    /* optional for a data-only app; an unreadable one is the gate's to report */
+  }
+  const problems = appPartProblems(manifest, operations);
+  if (problems.length > 0) {
+    console.error(`A2App adapter: the app's declarations are inconsistent and cannot be served:\n  - ${problems.join("\n  - ")}`);
+    process.exit(1);
+  }
+  if (ownUrl === null && (manifest.transports ?? ["mcp"]).includes("mcp")) {
+    console.error(`MCP is not served: PocketBase listens on ${network.host} only, and the app calls itself on loopback. Agents use the app's other transports.`);
+  }
+}
 if (!migrateMode && !port) {
   console.error("no port to bind: set PORT in the environment or `port` in manifest.json");
   process.exit(1);
@@ -499,9 +539,11 @@ if (migrateMode) {
       // Origin outright — this keeps the browser from even seeing the answer.
       `--origins=${[`http://127.0.0.1:${port}`, `http://localhost:${port}`, ...(network.publicUrl ? [network.publicUrl] : [])].join(",")}`,
       // The access middleware in pb/pb_hooks wraps every request, so each open
-      // realtime connection holds a hook runtime for its whole life. The
+      // realtime connection holds a hook runtime for its whole life, and an MCP
+      // tool call holds two more while the request it makes is answered. The
       // default pool is 15; past it PocketBase builds a throwaway runtime per
-      // request. 40 leaves room for a View that subscribes in several tabs.
+      // request, so a nested request never waits for the one that made it. 40
+      // leaves room for a View that subscribes in several tabs.
       "--hooksPool=40",
       // Live must never hot-load an unverified edit; dev wants exactly that.
       `--hooksWatch=${env === "dev"}`,

@@ -55,14 +55,15 @@
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { PROTOCOL_VERSION, type A2AppClient, type Task } from "@a2app/sdk";
+import { DEFAULT_TRANSPORTS, type Transport } from "@a2app/rules";
+import { mcpEndpoint, PROTOCOL_VERSION, transportOrder, type A2AppClient, type Identity, type Task } from "@a2app/sdk";
 import type { HarnessProfile, Route } from "./harness.js";
-import { PROMPT_PLACEHOLDER, launchSpec, resolveOnPath } from "./harness.js";
+import { launchSpec, MCP_CONFIG_PLACEHOLDER, MCP_SERVER_NAME, PROMPT_PLACEHOLDER, resolveOnPath, routeTransports } from "./harness.js";
 import { fetchWithTimeout, pollHealth } from "./net.js";
 import { killTreeForce, spawnBackgroundShell } from "./proc.js";
-import { writeFileAtomic } from "./home.js";
+import { homePath, writeFileAtomic } from "./home.js";
 import { readJsonFile } from "./json.js";
 import { log } from "./log.js";
 import type { Project } from "./project.js";
@@ -178,6 +179,66 @@ export interface PromptContext {
    * how a task ends up abandoned in `working`.
    */
   closesOnExit: boolean;
+  /** what this run operates the app by (default the CLI) */
+  transport?: Transport;
+  /** what the app asks for first, where this run cannot use it: the app's own
+   *  screens name it, and the prompt says which of the two to follow */
+  appAsksFor?: Transport;
+  /** where the app answers; needed for a run over HTTP */
+  baseUrl?: string;
+}
+
+/** How to operate the app and report on the task, for the run's transport. */
+function instructionsFor(task: Task, ctx: PromptContext, ref: string): { operate: string[]; report: string[]; wholePayload: string } {
+  const id = task.id;
+  if (ctx.transport === "mcp") {
+    return {
+      operate: [
+        `Operate the app through the tools of the MCP server \`${MCP_SERVER_NAME}\`, never by driving its UI.`,
+        `\`whoami\` must answer app id ${ctx.appId}. Start at \`describe\` with no path: it lists the`,
+        `app's modules, and each answer's \`next\` names the legal moves. Entities and operations`,
+        `go by their own names. Read the app's own state before acting on it.`,
+      ],
+      report: [
+        `  tasks {"action":"progress","id":"${id}","step":"what you are doing","percent":40}`,
+        `  tasks {"action":"complete","id":"${id}","status":"completed","result":{"summary":"what changed"}}`,
+        `  tasks {"action":"complete","id":"${id}","status":"failed","reason":"machine_code"}   (on failure)`,
+      ],
+      wholePayload: `\`tasks\` {"action":"get","id":"${id}"}`,
+    };
+  }
+  if (ctx.transport === "http") {
+    const tasks = `${ctx.baseUrl ?? ""}/api/_a2app/tasks/${id}`;
+    return {
+      operate: [
+        `Operate the app over HTTP at ${ctx.baseUrl ?? ""}, never by driving its UI. Every request carries`,
+        `\`X-A2App-App: ${ctx.appId}\` and \`X-A2App-Token\` with the value of the A2APP_TOKEN environment`,
+        `variable (never print it). Start at GET /api/_a2app/describe: it lists the app's modules, and`,
+        `each answer's \`next\` names the legal moves. Act with POST /api/ops/<operation> where one does`,
+        `it, else on the records: POST /api/collections/<entity>/records, and PATCH or DELETE …/<id>.`,
+        `Read the app's own state before acting on it.`,
+      ],
+      report: [
+        `  POST ${tasks}/progress {"step":"what you are doing","percent":40}`,
+        `  POST ${tasks}/complete {"status":"completed","result":{"summary":"what changed"}}`,
+        `  POST ${tasks}/complete {"status":"failed","reason":"machine_code"}   (on failure)`,
+      ],
+      wholePayload: `GET ${tasks}`,
+    };
+  }
+  return {
+    operate: [
+      `Operate the app with the a2app CLI, never by driving its UI. Start at`,
+      `\`a2app ${ref}\`: the root screen lists the app's modules, and every screen ends`,
+      `by naming the legal next moves. Read the app's own state before acting on it.`,
+    ],
+    report: [
+      `  a2app ${ref} tasks progress ${id} --step "what you are doing" --percent 40`,
+      `  a2app ${ref} tasks complete ${id} --summary "what changed"`,
+      `  a2app ${ref} tasks complete ${id} --reason <machine_code>   (on failure)`,
+    ],
+    wholePayload: `\`a2app ${ref} tasks get ${id}\``,
+  };
 }
 
 /**
@@ -197,6 +258,9 @@ export function renderPrompt(task: Task, ctx: PromptContext): string {
   const payload = JSON.stringify(task.request.payload ?? {}, null, 2);
   const truncated = payload.length > PAYLOAD_BUDGET;
   const shown = truncated ? payload.slice(0, PAYLOAD_BUDGET) : payload;
+  const how = instructionsFor(task, ctx, ref);
+  // Only the CLI addresses the app by where the run is standing.
+  const byPath = ctx.transport === undefined || ctx.transport === "cli";
 
   return [
     `An Agent App has work for you. Do it, then report the outcome back to the app.`,
@@ -208,15 +272,13 @@ export function renderPrompt(task: Task, ctx: PromptContext): string {
     ``,
     `This task is already claimed for you — do not claim it again.`,
     ``,
-    ...(ctx.cwdIsApp ? [`You are already in the app's directory, so it is addressed below as \`.\`.`, ``] : []),
-    `Operate the app with the a2app CLI, never by driving its UI. Start at`,
-    `\`a2app ${ref}\`: the root screen lists the app's modules, and every screen ends`,
-    `by naming the legal next moves. Read the app's own state before acting on it.`,
+    ...(ctx.cwdIsApp && byPath ? [`You are already in the app's directory, so it is addressed below as \`.\`.`, ``] : []),
+    ...how.operate,
+    ...(ctx.appAsksFor === undefined ? [] : [`The app asks for ${ctx.appAsksFor.toUpperCase()} first; this run cannot use it, so stay on the above.`]),
+    `A refusal from the app is its answer: never look for another way round it.`,
     ``,
     `Report as you work, and finish with exactly one terminal call:`,
-    `  a2app ${ref} tasks progress ${task.id} --step "what you are doing" --percent 40`,
-    `  a2app ${ref} tasks complete ${task.id} --summary "what changed"`,
-    `  a2app ${ref} tasks complete ${task.id} --reason <machine_code>   (on failure)`,
+    ...how.report,
     ...(ctx.closesOnExit
       ? [
           `If you exit without a terminal call, the bridge closes the task from your`,
@@ -236,11 +298,99 @@ export function renderPrompt(task: Task, ctx: PromptContext): string {
     `--- a2app:payload:${nonce} ---`,
     shown,
     ...(truncated
-      ? [`… truncated at ${PAYLOAD_BUDGET} characters — read the whole payload with \`a2app ${ref} tasks get ${task.id}\``]
+      ? [`… truncated at ${PAYLOAD_BUDGET} characters — read the whole payload with ${how.wholePayload}`]
       : []),
     `--- end a2app:payload:${nonce} ---`,
     ``,
   ].join("\n");
+}
+
+/* ------------------------------------------------------------- transport */
+
+/** What one run operates the app by, and where. */
+export interface RunTransport {
+  transport: Transport;
+  /** the app's own order, for a harness that chooses for itself */
+  order: Transport[];
+  /** the app's MCP endpoint, when it serves one */
+  mcpUrl: string | null;
+  /** false when nothing here can be reached, and `cli` is only a last resort */
+  reachable: boolean;
+}
+
+/**
+ * The transport a run on `route` uses: the first of the app's own order that
+ * can be reached from there (spec/v0_2/transports.md §4).
+ *
+ * The bridge knows what each needs. MCP and HTTP need a credential to hand over,
+ * so an app that issues none for its tasks is operated by CLI, as before. The CLI
+ * needs `a2app` where the harness runs: looked up here for a process this bridge
+ * starts, and believed for a harness reached over HTTP, which runs somewhere the
+ * bridge cannot look. When nothing in the app's order can be reached, whatever
+ * can be is used: leaving a transport out of the order says the app does not ask
+ * for it, not that it refuses it.
+ */
+export function chooseTransport(
+  route: Route,
+  identity: Identity | null,
+  declared: unknown,
+  baseUrl: string,
+  has: { credential: boolean; cli?: boolean },
+): RunTransport {
+  const order = transportOrder(identity, declared);
+  const mcpUrl = mcpEndpoint(baseUrl, identity);
+  const can = routeTransports(route);
+  const cli = has.cli ?? (route.mode !== "headless" || resolveOnPath("a2app") !== null);
+  const reachable = (t: Transport): boolean =>
+    can.includes(t) && (t === "cli" ? cli : t === "mcp" ? has.credential && mcpUrl !== null : has.credential);
+  const transport = order.find(reachable) ?? DEFAULT_TRANSPORTS.find(reachable);
+  return { transport: transport ?? "cli", order, mcpUrl, reachable: transport !== undefined };
+}
+
+/** The prompt's context for a run over the transport it was given. */
+function promptFor(ctx: BridgeContext, via: RunTransport): PromptContext {
+  const first = via.order[0];
+  return {
+    ...ctx.prompt,
+    transport: via.transport,
+    baseUrl: ctx.client.baseUrl,
+    ...(first !== undefined && first !== via.transport ? { appAsksFor: first } : {}),
+  };
+}
+
+/** What the bridge's log says about a run's transport, or null when it is what
+ *  the app asks for first and there is nothing to say. */
+function transportNote(via: RunTransport, profile: string): string | null {
+  const name = (t: Transport): string => t.toUpperCase();
+  if (!via.reachable) return `nothing ${profile} can operate this app by was found (no \`a2app\` on PATH); told to use the CLI anyway`;
+  const first = via.order[0] ?? via.transport;
+  if (via.transport !== first) return `operated over ${name(via.transport)} (the app asks for ${name(first)} first, which this run cannot use)`;
+  return via.transport === "cli" ? null : `operated over ${name(via.transport)}, as the app asks`;
+}
+
+/** How old a run's MCP configuration is before it can only be left over. */
+const MCP_CONFIG_STALE_MS = 24 * 3_600_000;
+
+/**
+ * The MCP configuration one run is given: the app's endpoint, and the task's
+ * credential as its bearer token. In the framework home and 0600 from the start,
+ * because it holds that token; removed when the run ends, when the token is dead
+ * anyway. A bridge killed mid-run leaves its file, so each write clears old ones.
+ */
+function writeMcpConfig(taskId: string, mcpUrl: string, token: string): string {
+  const dir = homePath("bridge");
+  try {
+    for (const name of readdirSync(dir).filter((n) => n.endsWith(".mcp.json"))) {
+      const old = join(dir, name);
+      if (Date.now() - statSync(old).mtimeMs > MCP_CONFIG_STALE_MS) rmSync(old, { force: true });
+    }
+  } catch {
+    /* no such directory yet, or another bridge got there first */
+  }
+  const file = join(dir, `${taskId.replace(/[^A-Za-z0-9_-]/g, "_")}-${randomBytes(6).toString("hex")}.mcp.json`);
+  const server = { type: "http", url: mcpUrl, headers: { Authorization: `Bearer ${token}` } };
+  writeFileAtomic(file, JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: server } }, null, 2) + "\n", undefined, 0o600);
+  return file;
 }
 
 /* -------------------------------------------------------------- delivery */
@@ -294,6 +444,7 @@ async function deliverHttp(
   ctx: PromptContext,
   credential: TaskCredential | null,
   timeoutMs: number,
+  via: RunTransport,
 ): Promise<Delivery> {
   const started = Date.now();
   try {
@@ -307,7 +458,17 @@ async function deliverHttp(
       body: JSON.stringify({
         a2app: true,
         protocol: PROTOCOL_VERSION,
-        app: { id: ctx.appId, name: ctx.appName, ref: ctx.appRef },
+        app: {
+          id: ctx.appId,
+          name: ctx.appName,
+          ref: ctx.appRef,
+          // For a harness that operates the app its own way: where it answers,
+          // and the order it asks for. `prompt` is written for `transport`.
+          url: ctx.baseUrl,
+          transports: via.order,
+          ...(via.mcpUrl !== null ? { mcpUrl: via.mcpUrl } : {}),
+        },
+        transport: via.transport,
         task,
         prompt,
         // What the harness runs this task's agent with, as A2APP_TOKEN.
@@ -366,6 +527,8 @@ async function deliverHeadless(
   timeoutMs: number,
   onHeartbeat: () => Promise<Heartbeat>,
   heartbeatMs: number = HEARTBEAT_MS,
+  /** the path of the run's MCP configuration, for a run over MCP */
+  mcpConfig: string | null = null,
 ): Promise<Delivery> {
   const started = Date.now();
   const resolved = resolveOnPath(route.command);
@@ -383,9 +546,13 @@ async function deliverHeadless(
     return { ok: false, code: "harness_spawn_failed", completes: true, detail: launch.error, ms: 0 };
   }
   const useStdin = route.input === "stdin";
+  const template = mcpConfig !== null && route.mcpArgs !== undefined ? route.mcpArgs : route.args;
+  // The prompt goes in last, so nothing it says is taken for a placeholder.
   const args = [
     ...launch.prefixArgs,
-    ...(useStdin ? route.args : route.args.map((a) => a.split(PROMPT_PLACEHOLDER).join(prompt))),
+    ...template
+      .map((a) => (mcpConfig !== null ? a.split(MCP_CONFIG_PLACEHOLDER).join(mcpConfig) : a))
+      .map((a) => (useStdin ? a : a.split(PROMPT_PLACEHOLDER).join(prompt))),
   ];
 
   // spawn() can throw synchronously (EINVAL, ENAMETOOLONG) before any 'error'
@@ -398,9 +565,11 @@ async function deliverHeadless(
       shell: false,
       stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
       // The task's own credential, never the bridge's: every `a2app` command
-      // the agent runs presents it, and it is dead once the task is. An app that
-      // issues none leaves the harness to read the app's credential through the
-      // CLI, as before.
+      // the agent runs presents it, and it is dead once the task is. Set on a
+      // run over MCP too, where the harness already holds it: a stray `a2app`
+      // would otherwise fall back to the app's own credential, the owner's. An
+      // app that issues none leaves the harness to read the app's credential
+      // through the CLI, as before.
       env: {
         ...process.env,
         A2APP_AGENT: `bridge:${route.command}`,
@@ -655,7 +824,14 @@ export async function deliverAndSettle(ctx: BridgeContext, task: Task): Promise<
 }
 
 async function runAndSettle(ctx: BridgeContext, task: Task, credential: TaskCredential | null): Promise<Delivery> {
-  const prompt = renderPrompt(task, ctx.prompt);
+  // Read per task, not per bridge: an app restarted with another order is
+  // operated that way from its next task.
+  const identity = await ctx.client.identity().catch(() => null);
+  const via = chooseTransport(ctx.route, identity, ctx.project.manifest.transports, ctx.client.baseUrl, { credential: credential !== null });
+  const promptCtx = promptFor(ctx, via);
+  const prompt = renderPrompt(task, promptCtx);
+  const note = transportNote(via, ctx.profile.id);
+  if (note !== null) (via.reachable ? log.info : log.warn)(`task ${task.id}: ${note}`);
 
   // Say who has it, in the app, before the run starts. A person watching the app
   // should see the task move the moment it is picked up, not when it finishes.
@@ -686,20 +862,28 @@ async function runAndSettle(ctx: BridgeContext, task: Task, credential: TaskCred
 
   let delivery: Delivery;
   switch (ctx.route.mode) {
-    case "headless":
-      delivery = await deliverHeadless(
-        ctx.route,
-        prompt,
-        ctx.project.dir,
-        credential,
-        ctx.route.timeoutMs ?? ctx.taskTimeoutMs,
-        heartbeat,
-        ctx.heartbeatMs,
-      );
+    case "headless": {
+      const mcpConfig =
+        via.transport === "mcp" && via.mcpUrl !== null && credential !== null ? writeMcpConfig(task.id, via.mcpUrl, credential.token) : null;
+      try {
+        delivery = await deliverHeadless(
+          ctx.route,
+          prompt,
+          ctx.project.dir,
+          credential,
+          ctx.route.timeoutMs ?? ctx.taskTimeoutMs,
+          heartbeat,
+          ctx.heartbeatMs,
+          mcpConfig,
+        );
+      } finally {
+        if (mcpConfig !== null) rmSync(mcpConfig, { force: true });
+      }
       break;
+    }
     case "inbound":
     case "gateway":
-      delivery = await deliverHttp(ctx.route, prompt, task, ctx.prompt, credential, 30_000);
+      delivery = await deliverHttp(ctx.route, prompt, task, promptCtx, credential, 30_000, via);
       break;
     case "subscribe":
       delivery = {
@@ -782,7 +966,7 @@ export interface PumpResult {
   failed: number;
   skipped: number;
   /** `--dry-run` only: the prompt each waiting task would have produced. */
-  prompts?: { task: string; capability: string; prompt: string }[];
+  prompts?: { task: string; capability: string; transport: Transport; prompt: string }[];
 }
 
 /**
@@ -837,11 +1021,15 @@ export async function pumpOnce(
     // swept it back — a side effect from the one flag whose whole promise is
     // that there are none.
     if (ctx.dryRun) {
+      // The credential a run would be issued is what decides this too.
+      const identity = await ctx.client.identity().catch(() => null);
+      const via = chooseTransport(ctx.route, identity, ctx.project.manifest.transports, ctx.client.baseUrl, { credential: ctx.taskCredentials });
       result.prompts ??= [];
       result.prompts.push({
         task: task.id,
         capability: task.request.capability,
-        prompt: renderPrompt(task, ctx.prompt),
+        transport: via.transport,
+        prompt: renderPrompt(task, promptFor(ctx, via)),
       });
       continue;
     }

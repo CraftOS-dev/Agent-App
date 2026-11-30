@@ -135,9 +135,9 @@ def session_preamble(name: str, path: str) -> str:
         )
     return (
         f'You are working on the Agent App "{name}" at `{path}`. For a code or feature change load '
-        "the **modify** skill; for using the app (data, tasks, reports) load the **operator** skill. "
-        "Work through the `agent-app` and `a2app` CLIs, respect the ownership boundary, and never "
-        "drive the app UI."
+        "the **modify** skill; for using the app (data, tasks, reports) load the **operator** skill, "
+        "which says when the app is operated over its MCP server or HTTP instead of `a2app`. Work through "
+        "the `agent-app` and `a2app` CLIs otherwise, respect the ownership boundary, and never drive the app UI."
     )
 
 

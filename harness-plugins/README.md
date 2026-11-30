@@ -14,6 +14,21 @@ Per-harness **plugins**: each exposes the framework in the harness's own plugin 
 
 Each plugin builds against its harness's SDK in that harness's toolchain (the TypeScript ones declare it as a peer dependency; the Python ones load inside the harness). None uses a shell — record field values reach the CLI as literal arguments. Two binaries (framework spec 5.1): set `A2APP_CLI` for the `a2app` operate client and `AGENT_APP_CLI` for the `agent-app` build/evolve binary. Each tool names the binary that owns its verb, so a build verb never reaches the operate client and an app module named like a build verb is still operated with `a2app`; only a hand-typed passthrough command is routed by verb, from a table the starter's test holds to the CLI's own.
 
+## When the CLI is missing, or the app asks for something else
+
+The tools here shell the CLIs, so an agent whose plugin cannot find them is told so, how to
+install them, and that a running app can still be operated over its MCP server or HTTP. Which
+of the three an app asks for first is in its `transports`, and choosing is the
+[operator skill](../skills/operator/SKILL.md)'s ("Choosing the transport").
+
+No plugin adds an app's MCP server to a harness on its own: that puts a credential in the
+harness's settings, which is the person's to do. They create a token on the app's account page
+(`/_a2app/account`), which shows the MCP address beside it. In Claude Code:
+
+```sh
+claude mcp add --transport http my-app <MCP address> --header "Authorization: Bearer <token>"
+```
+
 ## Installing and importing apps
 
 Every surface installs through the same CLI, so an app arrives in the same state whichever one the person used: `agent-app catalogue` (the marketplace), `agent-app inspect` (what a source is and what installing it would run, installing nothing), `agent-app install <id> | --from <zip | folder | github:… | git+…>` (one pipeline for every source), and `agent-app <dir> export` (the other direction) — the [packaging spec](../spec/v0_2/packaging.md). Nothing here re-implements that pipeline. A marketplace app is `catalogued` and owes nothing more; anything else is `untrusted` and owes a walk-verify by a separate agent, which the install result names under `next`. A source that is not an Agent App package (a CraftBot Living UI app, or foreign code) stops at `inspect` with the routes to take instead, convert or adopt, and those belong to the [importer skill](../skills/importer/SKILL.md).
@@ -124,11 +139,17 @@ exactly that. What the plugins here register:
 
 | Plugin | Profile | Route |
 |---|---|---|
-| [claude-code/](claude-code/) | none: the framework's built-in `claude` | `claude --allowedTools "Bash(a2app:*)" -p {prompt}`. Registering one under the same id would replace the built-in for good |
+| [claude-code/](claude-code/) | none: the framework's built-in `claude` | `claude --allowedTools "Bash(a2app:*)" -p {prompt}`, or over MCP `claude --mcp-config {mcpConfig} --allowedTools mcp__agent-app -p {prompt}`. Registering one under the same id would replace the built-in for good |
 | [openclaw/](openclaw/) | `openclaw` | `openclaw agent exec {prompt}`: one embedded turn in the app's directory, alongside a running gateway |
 | [dsh/](dsh/) | `dsh` | `dsh --profile headless {prompt}` |
 | [hermes/](hermes/) | `hermes` | `hermes --cli chat -Q --query-file -`, the prompt on stdin: one single-query turn in the app's directory |
 | [pi/](pi/) | `pi` | `pi -p {prompt}`, written by a Pi extension |
+
+A run operates the app by the first of the app's `transports` its route can reach,
+and the prompt is written for it. A harness that takes an MCP server on its command
+line says how in `mcpArgs`; one that may send requests itself says so in
+`transports`; a route with neither is operated by the CLI. The
+[CLI's README](../framework/cli/README.md#bridge-the-appagent-direction) has both.
 
 What a plugin must **not** do is start a bridge on a user's behalf. A bridge lets
 an app start agent runs, which is a capability a person grants once, knowingly,

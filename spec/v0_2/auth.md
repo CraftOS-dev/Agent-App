@@ -119,7 +119,7 @@ The same request — event type, capability, payload and principal — fired aga
 - **`task`:** the task id;
 - **`expiresAt`:** at most 1 hour.
 
-The credential is refused `credential_revoked` once the task is `completed`, `failed` or `canceled`, and none is issued for such a task (`409 task_not_claimable`) or for a principal no longer active (`401 principal_inactive`). The bridge runs every harness with such a credential, never with the admin credential: as `A2APP_TOKEN` for a process it starts, and as `credential.token` in the body it posts to an HTTP route.
+The credential is refused `credential_revoked` once the task is `completed`, `failed` or `canceled`, and none is issued for such a task (`409 task_not_claimable`) or for a principal no longer active (`401 principal_inactive`). The bridge runs every harness with such a credential, never with the admin credential: as `A2APP_TOKEN` for a process it starts, in the MCP configuration it writes for that one run (readable by the user alone, removed when the run ends), and as `credential.token` in the body it posts to an HTTP route. Never as an argument of a process.
 
 ### 6.3 Who reaches a task
 

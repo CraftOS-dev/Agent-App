@@ -322,6 +322,11 @@ function describe(e, segments) {
 
   /* ------------------------------------------------------------- levels */
 
+  function callerIsLimited() {
+    const env = accessEnv();
+    return isLimited(resolve(e, false, env), env);
+  }
+
   function rootLevel() {
     const rows = [];
     for (let i = 0; i < modules.length; i++) {
@@ -336,7 +341,7 @@ function describe(e, segments) {
       level: "root",
       app: appPart.app,
       modules: rows,
-      conventions: Object.assign(conventions(), { transports: require(`${__hooks}/_a2app_mcp.js`).transportOrderText(appPart.transports) }),
+      conventions: Object.assign(conventions(), { transports: require(`${__hooks}/_a2app_mcp.js`).transportOrderText(appPart.transports, callerIsLimited()) }),
       next: ["describe/{module}", "describe?find={term}"],
     };
   }
@@ -880,7 +885,7 @@ function deleteGuard(e) {
  */
 
 const TOKEN_FILE = ".agent-token";
-const CREDENTIAL_HINT = "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.";
+const CREDENTIAL_HINT = "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.";
 /** Said to an agent whose credential stopped working (revoked, expired, or its
  *  person deactivated): a new one is the person's to give. */
 const RENEW_HINT = "Ask the person this agent acts for to approve it again (a2app <app> login), or the app's owner for a new credential.";
@@ -2116,7 +2121,16 @@ function whoami(e) {
     role: caller.ctx.role,
     expiresAt: caller.grant ? caller.grant.expiresAt : null,
     scopes: scopes.slice().sort(),
+    limited: isLimited(caller, env),
   });
+}
+
+/** Whether this caller was given less than the app's owner has: a credential for
+ *  someone else, or with fewer scopes than the owner's. A caller with no
+ *  credential was given nothing, so nothing of its own is narrower. */
+function isLimited(caller, env) {
+  if (caller.refusal || !caller.grant || caller.grant.admin) return false;
+  return caller.ctx.role !== "owner" || env.declared.some((scope) => caller.held.indexOf(scope) === -1);
 }
 
 /* ------------------------------------------------------------------- MCP */

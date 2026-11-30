@@ -15,6 +15,8 @@ export interface CliResult {
   stdout: string;
   stderr: string;
   json: unknown;
+  /** the CLI is not installed: nothing ran */
+  missing?: boolean;
 }
 
 /** What to do about a missing framework CLI. Building needs one; operating a
@@ -62,7 +64,10 @@ export function runA2App(cliBin: string, argv: string[], opts: RunOptions = {}):
       if (onLine !== undefined && pending !== "") onLine(pending);
       resolve(finish(code ?? -1, stdout, stderr));
     });
-    child.on("error", (e) => resolve(finish(-1, "", spawnError(cliBin, e))));
+    child.on("error", (e) => {
+      const missing = (e as NodeJS.ErrnoException).code === "ENOENT";
+      resolve({ ...finish(-1, "", spawnError(cliBin, e)), ...(missing ? { missing } : {}) });
+    });
   });
 }
 

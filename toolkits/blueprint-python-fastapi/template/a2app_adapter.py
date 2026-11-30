@@ -181,7 +181,7 @@ RENEW_HINT = (
 # The default `how` on a `401 agent_token_required` (adapter-core's
 # AGENT_TEXT.credentialHint), and the cap on an app's own hint: app text that
 # reaches an agent is one line and at most this long (`bound_app_text`).
-CREDENTIAL_HINT = "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
+CREDENTIAL_HINT = "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
 APP_TEXT_MAX = 300
 
 # -- transports (spec/v0_2/transports.md); every value matches adapter-core ---
@@ -214,12 +214,18 @@ MCP_INSTRUCTIONS = (
 TRANSPORT_NAMES = {"cli": "the a2app CLI", "mcp": "its MCP server", "http": "HTTP requests"}
 
 
-def transport_order_text(order: list[str]) -> str:
+def transport_order_text(order: list[str], limited: bool = False) -> str:
     """The order an app asks agents to try, said where an agent on any transport
     reads it (adapter-core's transportOrderText). Kinds only, so none of the
-    app's own text is in it."""
+    app's own text is in it. `limited` is a caller whose credential gives less
+    than the owner's: the order never raises what an agent may do."""
+    if limited:
+        return (
+            "This credential gives less than the app's owner has, and it is the access this agent was given: it works through a transport that carries it, this one included. "
+            "The a2app CLI in the app's folder acts as the owner unless A2APP_TOKEN holds this credential."
+        )
     named = ", ".join(TRANSPORT_NAMES[t] for t in order)
-    return f"This app asks agents to use, in this order: {named}. An agent works through the first one it can reach."
+    return f"This app asks agents to use, in this order: {named}. An agent works through the first one it can reach with the access it was given."
 
 
 RPC_PARSE = -32700
@@ -2572,7 +2578,8 @@ class _McpEndpoint:
             asked = params.get("protocolVersion")
             return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {
                 "protocolVersion": asked if asked in MCP_LEGACY_VERSIONS else MCP_LEGACY_VERSIONS[0],
-                "capabilities": {"tools": {}}, "serverInfo": self.server_info, "instructions": f"{MCP_INSTRUCTIONS} {transport_order_text(self.app.transports)}",
+                "capabilities": {"tools": {}}, "serverInfo": self.server_info,
+                "instructions": f"{MCP_INSTRUCTIONS} {transport_order_text(self.app.transports, app._is_limited(inner))}",
             }}
 
         def unsupported(requested: Any):
@@ -2954,7 +2961,7 @@ class Adapter:
     def _entities_of(self, module: str) -> list[tuple]:
         return [(n, d) for n, d in self.entity_defs.items() if d.get("module") == module]
 
-    def _describe_root(self, access: dict, show_all: bool) -> dict:
+    def _describe_root(self, access: dict, show_all: bool, limited: bool = False) -> dict:
         modules = []
         for m in self.modules:
             owned = self._entities_of(m["name"])
@@ -2980,7 +2987,7 @@ class Adapter:
                 "level": "root",
                 "app": {"id": self.app_id, "name": self.app_name},
                 "modules": rows if summaries else [{k: v for k, v in r.items() if k != "summary"} for r in rows],
-                "conventions": {**self._conventions(), "transports": transport_order_text(self.transports)},
+                "conventions": {**self._conventions(), "transports": transport_order_text(self.transports, limited)},
                 "next": ["describe/{module}", "describe?find={term}"] + (["describe?all=true"] if truncated else []),
             }
             if truncated:
@@ -3413,6 +3420,15 @@ class Adapter:
             "run": lambda o: self.op_by_name.get(o, {}).get("readOnly") is True,
         }
 
+    def _is_limited(self, headers: dict) -> bool:
+        """Whether this caller was given less than the app's owner has: a
+        credential for someone else, or with fewer scopes than the owner's. A
+        caller with no credential was given nothing, so nothing is narrower."""
+        presented = self._credential_of(headers)
+        if presented is None or "reply" in presented or presented["grant"].get("admin"):
+            return False
+        return presented["info"]["role"] != "owner" or not self._all_scopes() <= presented["held"]
+
     def _access_for(self, headers: dict) -> dict:
         """What this caller may do, for rendering access on a describe level.
 
@@ -3463,7 +3479,7 @@ class Adapter:
 
         show_all = q.get("all") == "true"
         if not segments:
-            return 200, self._describe_root(access, show_all)
+            return 200, self._describe_root(access, show_all, self._is_limited(headers))
 
         module_name = segments[0]
         module = next((m for m in self.modules if m["name"] == module_name), None)
@@ -3655,6 +3671,7 @@ class Adapter:
                 # own. An anonymous read was never scope-checked, so it reports
                 # the reach describe renders -- one source, so they agree.
                 "scopes": sorted(self._reach_as_scopes(self._access_for(headers)) if held == _ANONYMOUS else held),
+                "limited": self._is_limited(headers),
             }
         if path.startswith("/api/_a2app/auth/"):
             # Unauthenticated by design (an agent starts here with nothing), so

@@ -167,15 +167,35 @@ A `gateway` route needs `health` as well as `start`: without it there is no way 
 **What a run operates the app by.** The app's own order (`transports` in its manifest; `cli`, `mcp`, `http` when it has none), and the first of it the run can reach. The prompt is written for that one, and `agent-app <dir> bridge` says which it would be.
 
 - **CLI** needs `a2app` on PATH, for a run this bridge starts itself.
-- **MCP** needs an app that serves it, and a route that can be given an MCP server for one run. The built-in `claude` route can. Another headless route says how in `mcpArgs`, used in place of `args`: `{mcpConfig}` becomes the path of a file holding the app's address and the task's credential, in the common `{"mcpServers": {"agent-app": …}}` form. The file is written for the run, readable by this user alone, and removed when the run ends. The path goes on the command line and the credential never does.
-- **HTTP** needs a route that says its harness may send requests: `"transports": ["cli", "http"]`.
+- **MCP** needs an app that serves it, and a route that says how its harness is given an MCP server for one run. The built-in `claude` route does.
+- **HTTP** needs a route that says its harness may send requests.
 
-A route's `transports` lists what its harness can use. Without it that is `cli`, and `mcp` too when the route has `mcpArgs`. An inbound or gateway route gets the app's `url`, `transports` and `mcpUrl` in the body (`app`), and the `transport` the prompt was written for; a harness that lists `mcp` connects `mcpUrl` with `credential.token`, under the name the prompt uses, `agent-app`. A run that can reach nothing in the app's order uses whatever it can reach, and the bridge's log says so.
+A route says what its harness can do, so any harness can be described, on any transport:
+
+| Key | What it is |
+|---|---|
+| `args` | the arguments of a run over the CLI, and of any other that has none of its own |
+| `argsFor` | the arguments per transport: `{"mcp": […], "http": […]}` |
+| `transports` | what the harness can use. Default: `cli`, and whatever it has `argsFor` |
+| `mcpConfig` | the text of the file `{mcpConfig}` names, in the harness's own form (JSON, TOML, …), with `{mcpUrl}`, `{token}` and `{mcpServer}` in it. Default: the common `{"mcpServers": …}` JSON |
+| `mcpServer` | the name the harness knows the app's MCP server by (default `agent-app`) |
+| `prompt` | `text`, instructions an LLM reads, or `json`: the task, the app and the transport as one JSON document, for a harness that is not one |
+| `input` | where the prompt goes: `arg` or `stdin` |
+
+Arguments may hold `{prompt}`, `{task}`, `{app}`, `{url}`, `{mcpUrl}` and `{mcpConfig}`. The same values are in the run's environment: `A2APP_TASK`, `A2APP_APP` (the app's id), `A2APP_URL`, `A2APP_MCP_URL`, `A2APP_TRANSPORT`. The credential is only in `A2APP_TOKEN` and in the MCP file, which is readable by this user alone and removed when the run ends: never on a command line. An inbound or gateway route gets the same JSON document in the body, beside a prompt written for `transport`; a harness that lists `mcp` connects `mcpUrl` with `credential.token`.
 
 ```jsonc
-{ "mode": "headless", "command": "myharness", "args": ["run", "--prompt", "{prompt}"],
-  "mcpArgs": ["run", "--mcp-config", "{mcpConfig}", "--prompt", "{prompt}"] }
+// a program that is not an LLM, over HTTP
+{ "mode": "headless", "command": "my-worker", "args": ["{task}"], "prompt": "json", "input": "stdin", "transports": ["http"] },
+// a harness with its own configuration format, over MCP
+{ "mode": "headless", "command": "myharness", "args": ["run", "{prompt}"],
+  "argsFor": { "mcp": ["run", "--config", "{mcpConfig}", "{prompt}"] },
+  "mcpConfig": "[servers.{mcpServer}]\nurl = \"{mcpUrl}\"\ntoken = \"{token}\"\n" },
+// a harness that takes the address on its command line and the token from the environment
+{ "mode": "headless", "command": "other", "args": ["{prompt}"], "argsFor": { "mcp": ["--mcp", "{mcpUrl}", "{prompt}"] } }
 ```
+
+The built-in `codex`, `gemini` and `aider` routes are CLI only: how each is given an MCP server for a single run could not be confirmed from their documentation, so none is guessed. A profile of your own says it. No built-in route grants an agent the network for HTTP; that is yours to grant. A run that can reach nothing in the app's order uses whatever it can reach, and the bridge's log says so.
 
 **What the bridge guarantees.**
 

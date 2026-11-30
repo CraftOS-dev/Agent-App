@@ -2179,10 +2179,15 @@ module A2appAdapter
 
     # The order an app asks agents to try, said where an agent on any transport
     # reads it (adapter-core's transportOrderText). Kinds only, so none of the
-    # app's own text is in it.
-    def self.order_text(order)
+    # app's own text is in it. `limited` is a caller whose credential gives less
+    # than the owner's: the order never raises what an agent may do.
+    def self.order_text(order, limited = false)
+      if limited
+        return "This credential gives less than the app's owner has, and it is the access this agent was given: it works through a transport that carries it, this one included. " \
+               "The a2app CLI in the app's folder acts as the owner unless A2APP_TOKEN holds this credential."
+      end
       "This app asks agents to use, in this order: #{order.map { |t| TRANSPORT_NAMES[t] }.join(', ')}. " \
-        "An agent works through the first one it can reach."
+        "An agent works through the first one it can reach with the access it was given."
     end
 
     PARSE = -32_700
@@ -2436,7 +2441,7 @@ module A2appAdapter
     # `operation_read_only` is whether a declared operation is declared
     # read-only, nil when it is undeclared.
     def initialize(app_id:, app_name:, identity:, modules:, route:, foreign_origin:, refusal:, meter:,
-                   operation_read_only:, err:)
+                   limited:, operation_read_only:, err:)
       @app_id = app_id
       @server_info = { "name" => self.class.bound_app_text(app_name, NAME_MAX) || app_id, "version" => ADAPTER_VERSION }
       @identity = identity
@@ -2445,6 +2450,7 @@ module A2appAdapter
       @foreign_origin = foreign_origin
       @refusal = refusal
       @meter = meter
+      @limited = limited
       @operation_read_only = operation_read_only
       @err = err
     end
@@ -2517,7 +2523,7 @@ module A2appAdapter
         asked = params["protocolVersion"]
         return [200, { "jsonrpc" => "2.0", "id" => id, "result" => {
           "protocolVersion" => LEGACY_VERSIONS.include?(asked) ? asked : LEGACY_VERSIONS[0],
-          "capabilities" => { "tools" => {} }, "serverInfo" => @server_info, "instructions" => instructions,
+          "capabilities" => { "tools" => {} }, "serverInfo" => @server_info, "instructions" => instructions(@limited.call(inner)),
         } }]
       end
 
@@ -2663,8 +2669,8 @@ module A2appAdapter
       end
     end
 
-    def instructions
-      "#{INSTRUCTIONS} #{self.class.order_text(@identity.call["transports"])}"
+    def instructions(limited = false)
+      "#{INSTRUCTIONS} #{self.class.order_text(@identity.call["transports"], limited)}"
     end
 
     def call_whoami(headers)
@@ -2815,7 +2821,7 @@ module A2appAdapter
       end
       @runners = operation_runners || {}
       @mcp = mcp_endpoint
-      @credential_hint = credential_hint || "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
+      @credential_hint = credential_hint || "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
       @env = env
       # The served View's fingerprint (the wiring passes StaticView#version),
       # published as identity's `appVersion`: the marker that moves for a
@@ -3117,7 +3123,7 @@ module A2appAdapter
 
     # The app's home screen: what modules exist, how big each is, and whether
     # the caller can reach it. O(modules), never O(entities).
-    def describe_root(access, show_all)
+    def describe_root(access, show_all, limited = false)
       modules = @modules.map do |m|
         owned = entities_of(m["name"])
         ops = @operations.select { |o| o["module"] == m["name"] }
@@ -3145,7 +3151,7 @@ module A2appAdapter
           "level" => "root",
           "app" => { "id" => @app_id, "name" => @app_name },
           "modules" => summaries ? rows : rows.map { |r| r.except("summary") },
-          "conventions" => self.class.conventions.merge("transports" => Mcp.order_text(@transports)),
+          "conventions" => self.class.conventions.merge("transports" => Mcp.order_text(@transports, limited)),
           "next" => truncated.positive? ? ROOT_NEXT + ["describe?all=true"] : ROOT_NEXT,
         }
         level["truncated"] = truncated if truncated.positive?
@@ -3646,7 +3652,7 @@ module A2appAdapter
       end
 
       show_all = q["all"] == "true"
-      return [200, describe_root(access, show_all)] if segments.empty?
+      return [200, describe_root(access, show_all, limited?(headers))] if segments.empty?
 
       module_name = segments[0]
       mod = @modules.find { |m| m["name"] == module_name }
@@ -3813,6 +3819,7 @@ module A2appAdapter
           "a2app" => true, "credentialId" => caller.ctx["credentialId"], "agentName" => caller.ctx["agentName"],
           "principal" => caller.ctx["principal"], "principalName" => principal_info(caller.ctx["principal"])&.fetch("name"),
           "role" => caller.ctx["role"], "expiresAt" => caller.grant && caller.grant["expiresAt"], "scopes" => held.sort,
+          "limited" => limited?(headers),
         }]
       end
       if path.start_with?("/api/_a2app/auth/")
@@ -3873,12 +3880,23 @@ module A2appAdapter
         app_id: @app_id, app_name: @app_name, identity: method(:identity),
         modules: -> { @modules.map { |m| m["name"] } },
         route: method(:dispatch), foreign_origin: method(:foreign_origin?), refusal: method(:mcp_refusal),
-        meter: ->(headers) { rate_gate(headers, "data") },
+        meter: ->(headers) { rate_gate(headers, "data") }, limited: method(:limited?),
         operation_read_only: ->(name) { (decl = @op_by_name[name]) && decl["readOnly"] == true },
         err: method(:err)
       )
     end
     private :mcp_endpoint
+
+    # Whether this caller was given less than the app's owner has: a credential
+    # for someone else, or with fewer scopes than the owner's. A caller with no
+    # credential was given nothing, so nothing of its own is narrower.
+    def limited?(headers)
+      presented, reply = credential_of(headers)
+      return false if presented.nil? || reply
+      grant, info, held = presented
+      !grant["admin"] && (info["role"] != "owner" || (all_scopes.to_a - held.to_a).any?)
+    end
+    private :limited?
 
     # Why this caller may not use the app over MCP at all, or nil. A credential
     # that is not good is refused at once, as on every other route; on an app

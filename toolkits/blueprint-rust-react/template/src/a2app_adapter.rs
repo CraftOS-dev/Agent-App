@@ -182,8 +182,14 @@ const MCP_INSTRUCTIONS: &str = "One Agent App, read a level at a time: describe 
 
 /// The order an app asks agents to try, said where an agent on any transport
 /// reads it (adapter-core's transportOrderText). Kinds only, so none of the
-/// app's own text is in it.
-fn transport_order_text(order: &[String]) -> String {
+/// app's own text is in it. `limited` is a caller whose credential gives less
+/// than the owner's: the order never raises what an agent may do.
+fn transport_order_text(order: &[String], limited: bool) -> String {
+    if limited {
+        return "This credential gives less than the app's owner has, and it is the access this agent was given: it works through a transport that carries it, this one included. \
+                The a2app CLI in the app's folder acts as the owner unless A2APP_TOKEN holds this credential."
+            .to_string();
+    }
     let named: Vec<&str> = order
         .iter()
         .map(|t| match t.as_str() {
@@ -193,7 +199,7 @@ fn transport_order_text(order: &[String]) -> String {
         })
         .collect();
     format!(
-        "This app asks agents to use, in this order: {}. An agent works through the first one it can reach.",
+        "This app asks agents to use, in this order: {}. An agent works through the first one it can reach with the access it was given.",
         named.join(", ")
     )
 }
@@ -3658,7 +3664,7 @@ impl Adapter {
                 .as_deref()
                 .and_then(|hint| bound_app_text(hint, APP_TEXT_MAX))
                 .unwrap_or_else(|| {
-                    "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.".to_string()
+                    "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.".to_string()
                 }),
             env: config.env,
             limiter: RateLimiter::new(),
@@ -3961,7 +3967,7 @@ impl Adapter {
     /// caller can reach it. Over the budget, the summaries go first (every
     /// module stays named); only then are rows dropped, counted, and
     /// `describe?all=true` offered.
-    fn describe_root(&self, access: &Access, show_all: bool) -> Value {
+    fn describe_root(&self, access: &Access, show_all: bool, limited: bool) -> Value {
         let mut modules = Vec::new();
         for m in self.modules.as_array().map(|a| a.as_slice()).unwrap_or_default() {
             let name = get_str(m, "name");
@@ -4013,7 +4019,7 @@ impl Adapter {
                 "level": "root",
                 "app": { "id": self.app_id, "name": self.app_name },
                 "modules": rows,
-                "conventions": self.conventions(),
+                "conventions": self.conventions(limited),
                 "next": next,
             });
             if truncated > 0 {
@@ -4294,17 +4300,17 @@ impl Adapter {
         Self::fit_list(build, &matches)
     }
 
-    fn mcp_instructions(&self) -> String {
-        format!("{} {}", MCP_INSTRUCTIONS, transport_order_text(&self.transports))
+    fn mcp_instructions(&self, limited: bool) -> String {
+        format!("{} {}", MCP_INSTRUCTIONS, transport_order_text(&self.transports, limited))
     }
 
-    fn conventions(&self) -> Value {
+    fn conventions(&self, limited: bool) -> Value {
         json!({
             "writes": "Prefer a declared operation over a raw write where one exists.",
             "labels": "Resolve a label to an id by a filtered read on the entity's label field; on multi-match, ask or fail — never pick.",
             "dates": "Relative words (\"tomorrow\") are rejected by the app; resolve them to ISO 8601 client-side.",
             "honesty": "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
-            "transports": transport_order_text(&self.transports),
+            "transports": transport_order_text(&self.transports, limited),
         })
     }
 
@@ -4717,7 +4723,8 @@ impl Adapter {
 
         let show_all = q.get("all").map(String::as_str) == Some("true");
         if segments.is_empty() {
-            return (200, self.describe_root(&access, show_all));
+            let limited = self.is_limited(headers);
+            return (200, self.describe_root(&access, show_all, limited));
         }
 
         let module_name = &segments[0];
@@ -5142,11 +5149,12 @@ impl Adapter {
                 return Answer::of(limited);
             }
             let asked = params.get("protocolVersion").and_then(Value::as_str);
+            let limited_caller = self.is_limited(&inner);
             let result = json!({
                 "protocolVersion": asked.filter(|v| MCP_LEGACY_VERSIONS.contains(v)).unwrap_or(MCP_LEGACY_VERSIONS[0]),
                 "capabilities": { "tools": {} },
                 "serverInfo": self.mcp_server_info(),
-                "instructions": self.mcp_instructions(),
+                "instructions": self.mcp_instructions(limited_caller),
             });
             return Answer::of((200, json!({ "jsonrpc": "2.0", "id": id, "result": result })));
         }
@@ -5260,7 +5268,7 @@ impl Adapter {
             "server/discover" => result(cacheable(json!({
                 "supportedVersions": mcp_versions(),
                 "capabilities": { "tools": {} },
-                "instructions": self.mcp_instructions(),
+                "instructions": self.mcp_instructions(false),
             }))),
             "ping" if !modern => result(json!({})),
             _ => {
@@ -5423,6 +5431,7 @@ impl Adapter {
             Some(held) => held,
             None => self.anonymous_reach(),
         };
+        let limited = self.is_limited(headers);
         let principal = get_str(&caller.ctx, "principal");
         let principal_name = self.principal_info(principal).map_or(Value::Null, |p| get(&p, "name").clone());
         let mut scopes: Vec<String> = scopes.into_iter().collect();
@@ -5438,8 +5447,22 @@ impl Adapter {
                 "role": get(&caller.ctx, "role"),
                 "expiresAt": caller.grant.as_ref().map_or(Value::Null, |g| get(g, "expiresAt").clone()),
                 "scopes": scopes,
+                "limited": limited,
             }),
         )
+    }
+
+    /// Whether this caller was given less than the app's owner has: a credential
+    /// for someone else, or with fewer scopes than the owner's. A caller with no
+    /// credential was given nothing, so nothing of its own is narrower.
+    fn is_limited(&mut self, headers: &HashMap<String, String>) -> bool {
+        match self.credential_of(headers) {
+            Some(Ok((grant, info, held))) => {
+                get(&grant, "admin") != &json!(true)
+                    && (get_str(&info, "role") != "owner" || !self.all_scopes().is_subset(&held))
+            }
+            _ => false,
+        }
     }
 
     /// A guard refusal: the first violation up top, every one listed.

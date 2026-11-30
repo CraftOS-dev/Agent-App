@@ -59,9 +59,16 @@ const TRANSPORT_NAMES = { cli: "the a2app CLI", mcp: "its MCP server", http: "HT
 
 /** The order an app asks agents to try, said where an agent on any transport
  *  reads it (adapter-core's transportOrderText). Kinds only, so none of the
- *  app's own text is in it. */
-function transportOrderText(order) {
-  return `This app asks agents to use, in this order: ${order.map((t) => TRANSPORT_NAMES[t]).join(", ")}. An agent works through the first one it can reach.`;
+ *  app's own text is in it. `limited` is a caller whose credential gives less
+ *  than the owner's: the order never raises what an agent may do. */
+function transportOrderText(order, limited) {
+  if (limited) {
+    return (
+      "This credential gives less than the app's owner has, and it is the access this agent was given: it works through a transport that carries it, this one included. " +
+      "The a2app CLI in the app's folder acts as the owner unless A2APP_TOKEN holds this credential."
+    );
+  }
+  return `This app asks agents to use, in this order: ${order.map((t) => TRANSPORT_NAMES[t]).join(", ")}. An agent works through the first one it can reach with the access it was given.`;
 }
 
 /** The endpoint's path for one app, as identity publishes it. */
@@ -407,7 +414,13 @@ function answer(deps, req) {
   const name = boundAppText(deps.appName, NAME_MAX) || deps.appId;
   const serverInfo = { name: name, version: deps.adapterVersion };
   const capabilities = { tools: {} };
-  const instructions = () => `${INSTRUCTIONS} ${transportOrderText(deps.identity().transports || [])}`;
+  const instructions = (limited) => `${INSTRUCTIONS} ${transportOrderText(deps.identity().transports || [], limited)}`;
+  /** whoami says it, asked as the caller. */
+  const isLimited = (headers) => {
+    if (!headers["x-a2app-token"]) return false;
+    const who = send(headers, "GET", "/api/_a2app/whoami");
+    return who.status < 300 && who.json.limited === true;
+  };
 
   function err(status, code, message, extra) {
     return { status: status, json: Object.assign({ a2app: true, ok: false, code: code, message: message }, extra || {}) };
@@ -619,7 +632,7 @@ function answer(deps, req) {
     const protocolVersion = typeof asked === "string" && MCP_LEGACY_VERSIONS.indexOf(asked) !== -1 ? asked : MCP_LEGACY_VERSIONS[0];
     return {
       status: 200,
-      json: { jsonrpc: "2.0", id: id, result: { protocolVersion: protocolVersion, capabilities: capabilities, serverInfo: serverInfo, instructions: instructions() } },
+      json: { jsonrpc: "2.0", id: id, result: { protocolVersion: protocolVersion, capabilities: capabilities, serverInfo: serverInfo, instructions: instructions(isLimited(headers)) } },
     };
   }
 

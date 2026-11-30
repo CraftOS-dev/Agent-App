@@ -24,14 +24,12 @@ import { dirname, join, resolve } from "node:path";
 /** The `{prompt}` placeholder a headless route substitutes the task prompt into. */
 export const PROMPT_PLACEHOLDER = "{prompt}";
 
-/** Where a route's `mcpArgs` gets the path of the run's MCP configuration. */
-export const MCP_CONFIG_PLACEHOLDER = "{mcpConfig}";
-
 /** What a harness started by a route can operate an app by. The app's own order
- *  decides which is used. Default: `cli`, and `mcp` on a headless route that has
- *  `mcpArgs`. */
+ *  decides which is used. Default: `cli`, and whatever a headless route has
+ *  `argsFor`. */
+type Transport = "cli" | "mcp" | "http";
 interface Operates {
-  transports?: ("cli" | "mcp" | "http")[];
+  transports?: Transport[];
 }
 
 /** Rung 1: an HTTP endpoint the harness already serves. */
@@ -51,10 +49,16 @@ export interface HeadlessRoute extends Operates {
   command: string;
   /** exactly one element carries {@link PROMPT_PLACEHOLDER}, unless `input` is "stdin" */
   args: string[];
-  /** the arguments for a run over MCP, in place of `args`: one carries
-   *  {@link MCP_CONFIG_PLACEHOLDER}, the path of a file the bridge writes for that
-   *  run, in the common `{"mcpServers": {"agent-app": …}}` form */
-  mcpArgs?: string[];
+  /** the arguments for a run over another transport, in place of `args`, with
+   *  `{prompt}`, `{task}`, `{app}`, `{url}`, `{mcpUrl}` and `{mcpConfig}` (a file
+   *  the bridge writes for that run) in them */
+  argsFor?: Partial<Record<Transport, string[]>>;
+  /** the content of that file, with `{mcpUrl}`, `{token}` and `{mcpServer}` */
+  mcpConfig?: string;
+  /** the name the harness knows the app's MCP server by */
+  mcpServer?: string;
+  /** `json`: the task as one JSON document, for a harness that reads no prose */
+  prompt?: "text" | "json";
   input?: "arg" | "stdin";
   cwd?: string;
   timeoutMs?: number;

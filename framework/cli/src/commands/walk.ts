@@ -27,6 +27,7 @@ import { UsageError } from "../lib/project.js";
 import { cacheDirFor, clientForTarget, connect } from "../lib/target.js";
 import { DescribeCache } from "../lib/describeCache.js";
 import { transportNotice } from "../lib/transportNotice.js";
+import { placeSegment } from "@a2app/rules";
 import { log } from "../lib/log.js";
 
 /** Flags the walk itself consumes; everything else is an operation parameter. */
@@ -51,7 +52,9 @@ export async function run(args: string[], app: string): Promise<number> {
   // `-h` leaks past positionals() (single dash), and a bare `help` word is a
   // help gesture rather than a location — but only if no real module owns the
   // name, decided once the root is in hand below.
-  const segments = positionals(args).filter((s) => s !== "-h");
+  const typed = positionals(args).filter((s) => s !== "-h");
+  // `./tasks` is the place, where a module has a command's name.
+  const segments = typed[0]?.startsWith("./") === true ? [typed[0].slice(2), ...typed.slice(1)] : typed;
   const wantAll = args.includes("--all");
 
   // Discovery is cached against the app's own version markers, so a repeated walk
@@ -352,6 +355,18 @@ function truncationNote(truncated: number | undefined): string {
  * the wire form unchanged would hand an agent a line that does not run, which is
  * worse than printing nothing: the footer is the one thing it is meant to trust.
  */
+/** One word of a command line, quoted when it is more than that. */
+function word(text: string): string {
+  return /^[\p{L}\p{N}._:@/{}<>[\]=?|-]+$/u.test(text) ? text : `"${text.replace(/(["\$`])/g, "\$1")}"`;
+}
+
+/** A describe path as command words. Its first segment is a place even where it
+ *  has a command's name. */
+function placeWords(path: string): string {
+  const [first, ...rest] = path.split("/");
+  return [placeSegment(first!), ...rest].map(word).join(" ");
+}
+
 function nextLine(level: DescribeLevel, app: string): string {
   const moves = level.next.map((move) => {
     const search = /^describe\?find=(.*)$/.exec(move);
@@ -363,12 +378,13 @@ function nextLine(level: DescribeLevel, app: string): string {
       // run, on the exact screen where the caller most needs one that does.
       const [target, query] = described[1]!.split("?");
       const flag = query === "all=true" ? " --all" : "";
-      return `a2app ${app} ${target!.split("/").join(" ")}${flag}`;
+      return `a2app ${app} ${placeWords(target!)}${flag}`;
     }
     // An action move is `<path> <operation> [args]`; only the path is
-    // slash-separated, and the rest is already command text.
+    // slash-separated, and the rest is already command text. A move that is a
+    // command of the CLI (`data …`) is one.
     const [head, ...rest] = move.split(" ");
-    const rendered = [head!.split("/").join(" "), ...rest].join(" ");
+    const rendered = [head === "data" ? head : placeWords(head!), ...rest].join(" ");
     return `a2app ${app} ${rendered}`.trimEnd();
   });
   return ["", "  → " + moves.join("\n  → ")].join("\n");

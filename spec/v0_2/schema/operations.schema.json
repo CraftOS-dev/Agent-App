@@ -12,7 +12,7 @@
         "type": "object",
         "required": ["name", "destructive", "module", "params"],
         "properties": {
-          "name": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{0,63}$" },
+          "name": { "type": "string", "pattern": "^[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N}._-]{0,63}$" },
           "description": { "type": "string" },
           "destructive": { "type": "boolean" },
           "readOnly": { "type": "boolean", "description": "the operation has no side effects; safe to call freely, result cacheable. Absent = not asserted" },

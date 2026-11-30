@@ -14,6 +14,8 @@ import {
   onDeleteOf,
   schemaFingerprint,
   ERROR_CODES,
+  transportsOf,
+  transportsProblem,
   type EntityPrint,
   type NormalizedField,
   type Violation,
@@ -39,6 +41,7 @@ import { hostnameOf, isLoopbackName } from "./network.js";
 import { ACCOUNT_URL, createAccountRoutes, type Manager } from "./accounts.js";
 import { createCredentialRoutes, credentialWire, mintCredential, parseAgentName, TASK_CREDENTIAL_SECONDS } from "./credentials.js";
 import { createDeviceRoutes } from "./device.js";
+import { createMcpRoute, mcpPathFor } from "./mcp.js";
 import { hashSecret, parseCookies, type AccountRow, type SessionRow } from "./auth.js";
 import {
   OperationError,
@@ -257,6 +260,8 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
   // that omits real capability while answering 200.
   {
     const problems = modelProblems({ binding, operations, modules: config.modules, conventions });
+    const unusable = config.transports === undefined ? null : transportsProblem(config.transports);
+    if (unusable) problems.push(unusable);
     const declared = allScopes();
     for (const [capability, { scopes }] of Object.entries(config.capabilities ?? {})) {
       const unknown = scopes.filter((s) => s !== "*" && !declared.has(s));
@@ -450,6 +455,11 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
 
   /* --------------------------------------------------------- identity */
 
+  /** The order this app asks agents to try (spec/v0_2/transports.md). Listing
+   *  `mcp` is what serves the endpoint; nothing declared lists all three. */
+  const transports = transportsOf(config.transports);
+  const mcpPath = transports.includes("mcp") ? mcpPathFor(binding.appId) : null;
+
   function identityDoc(): Record<string, unknown> {
     const d = now();
     const doc: Record<string, unknown> = {
@@ -465,7 +475,9 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       serverTzOffsetMinutes: -d.getTimezoneOffset(),
       authMode: binding.authMode,
       accountUrl: ACCOUNT_URL,
+      transports,
     };
+    if (mcpPath !== null) doc.mcpUrl = mcpPath;
     if (config.env) doc.env = config.env;
     // Published only when the app actually has one: a field that is sometimes an
     // empty string would make a client's "did it change?" comparison lie the
@@ -739,6 +751,33 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     principalInfo,
     declaredScopes: allScopes,
   });
+
+  const mcpRoute =
+    mcpPath === null
+      ? null
+      : createMcpRoute({
+          appId: binding.appId,
+          appName: binding.appName,
+          adapterVersion: binding.adapterVersion,
+          identity: identityDoc,
+          modules: () => config.modules.map((m) => m.name),
+          route: handle,
+          isForeignOrigin,
+          // A credential that is not good is refused at once, as on every other
+          // route; on an app with accounts, so is having none. Elsewhere a caller
+          // with no credential reads, and its writes meet their own refusal.
+          refusal: (req) => {
+            const presented = credentialOf(req);
+            if (presented) return "reply" in presented ? presented.reply : null;
+            return multiUser ? unauthenticated(req, "This app needs a credential.") : null;
+          },
+          meter: (req) => rateGate(req, "data"),
+          operationReadOnly: (name) => {
+            const decl = opByName.get(name);
+            return decl ? decl.readOnly === true : null;
+          },
+          err,
+        });
 
   const deviceRoutes = createDeviceRoutes({
     store,
@@ -1383,6 +1422,19 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       // doubled every open tab's request rate to learn the same fact.
       noteViewer(req);
       return ok(identityDoc());
+    }
+    // A caller that says which app it means is answered only by that app
+    // (transports §5). Identity is above: it is how a caller learns the id.
+    const meant = req.headers["x-a2app-app"];
+    if (meant !== undefined && meant !== "" && meant !== binding.appId && isAdapterNamespace(path)) {
+      return err(409, ERROR_CODES.APP_MISMATCH, `This call is for app "${meant}", and the app here is "${binding.appId}".`, {
+        expected: meant,
+        actual: binding.appId,
+      });
+    }
+    if (mcpRoute) {
+      const reply = await mcpRoute(req, path);
+      if (reply) return reply;
     }
     // How many people have this app open. A COUNT only, and behind a credential:
     // unauthenticated, "how many people are using this right now" is a fact a

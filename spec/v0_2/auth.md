@@ -195,7 +195,7 @@ The session, invite and user routes exist only on `multi-user` apps; elsewhere t
 
 1. **Host:** loopback names, the hosts of the app's own origins, and the public URL's host (§10); otherwise `403 forbidden_host`.
 2. **Origin:** present and not the app's own → `403 forbidden_origin`.
-3. **`X-A2App-Token`:**
+3. **`X-A2App-Token`** (on the MCP endpoint, also `Authorization: Bearer`, `transports.md` §6.2):
    - unknown → `401 credential_invalid`;
    - revoked, or a task credential whose task is terminal → `401 credential_revoked`;
    - past `expiresAt` → `401 token_expired`;

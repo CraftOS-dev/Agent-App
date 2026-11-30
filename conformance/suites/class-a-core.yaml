@@ -16,6 +16,35 @@ checks:
         protocol: "0.2"
       has: [app.id, schemaVersion, serverNow, serverTzOffsetMinutes, authMode, accountUrl]
 
+  - name: identity publishes the transports agents reach the app by, in order
+    request: { method: GET, path: /api/_a2app }
+    expect:
+      status: 200
+      match: { transports: [cli, mcp, http], mcpUrl: /api/_a2app/mcp/conformance_kanban }
+
+  - name: a call that names another app is refused before it does anything
+    request:
+      method: POST
+      path: /api/collections/lists/records
+      token: full
+      headers: { x-a2app-app: someone_else }
+      body: { title: "Not this app's" }
+    expect:
+      status: 409
+      match: { ok: false, code: app_mismatch, expected: someone_else, actual: conformance_kanban }
+
+  - name: a call that names this app is answered
+    request: { method: GET, path: /api/_a2app/whoami, token: full, headers: { x-a2app-app: conformance_kanban } }
+    expect:
+      status: 200
+      match: { credentialId: cred_full }
+
+  - name: identity answers whatever app a caller names (it is how it learns the id)
+    request: { method: GET, path: /api/_a2app, headers: { x-a2app-app: someone_else } }
+    expect:
+      status: 200
+      match: { app.id: conformance_kanban }
+
   - name: well-known identity is the same document
     request: { method: GET, path: /.well-known/a2app.json }
     expect:

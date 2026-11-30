@@ -236,6 +236,7 @@ export async function startSidecar(options: SidecarOptions): Promise<Sidecar> {
         appVersion,
         allowedOrigins: [`http://localhost:${port}`, `http://127.0.0.1:${port}`],
         publicUrl: network.publicUrl,
+        ...(manifest.transports !== undefined ? { transports: manifest.transports } : {}),
         credentialHint: "Read the app's .agent-token file (mode 0600) in the project directory.",
         // Adapter-owned state lives inside the toolkit's declared lifecycle
         // dataDir. It MUST survive a restart: a restart is exactly when a

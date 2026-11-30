@@ -14,6 +14,7 @@
  * approvals) is not visible from here; each stack's own tests cover it.
  */
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { request } from "node:http";
 
 const arg = (name) => {
@@ -154,6 +155,127 @@ ok("events name their app", events.length > 0 && events.every((e) => e.app === a
 const fromStart = (await call("GET", "/api/_a2app/events")).json;
 const fromJunk = (await call("GET", "/api/_a2app/events?since=abc")).json;
 check("a cursor that is not one reads from the beginning", [fromJunk?.events?.length, fromJunk?.nextCursor], [fromStart?.events?.length, fromStart?.nextCursor]);
+
+/* ------------------------------------------------ transports: the app named */
+
+const naming = (id, path = "/api/_a2app/whoami") => call("GET", path, { headers: { "x-a2app-app": id } });
+if (Array.isArray(identity?.transports)) {
+  const refused = await naming("someone-else");
+  check("a call that names another app is refused", [refused.status, code(refused), refused.json?.expected, refused.json?.actual], [409, "app_mismatch", "someone-else", appId]);
+  check("…one that names this app is answered", (await naming(appId)).status, 200);
+  check("…and identity answers whatever is named", (await naming("someone-else", "/api/_a2app")).json?.app?.id, appId);
+} else {
+  console.log("note: this app publishes no transports (spec/v0_2/transports.md): its checks are skipped");
+}
+
+/* -------------------------------------------------------- transports: MCP */
+
+if (typeof identity?.mcpUrl === "string") {
+  const VERSION = "2026-07-28";
+  let rpcId = 0;
+  const mcp = async (method, params = {}, { headers = {}, url = identity.mcpUrl, token = admin } = {}) => {
+    const res = await fetch(base + url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": VERSION,
+        "mcp-method": method,
+        ...(method === "tools/call" ? { "mcp-name": params.name } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...headers,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": VERSION } } }),
+    });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : null, text };
+  };
+  const legacy = async (body, version = "2025-11-25", headers = {}) => {
+    const res = await fetch(base + identity.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-protocol-version": version, authorization: `Bearer ${admin}`, ...headers },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+    const text = await res.text();
+    return { status: res.status, text, json: text ? JSON.parse(text) : null };
+  };
+  const tool = async (name, args = {}, opts) => {
+    const r = await mcp("tools/call", { name, arguments: args }, opts);
+    const result = r.json?.result;
+    return { status: r.status, isError: result?.isError, answer: result ? JSON.parse(result.content[0].text) : null, json: r.json };
+  };
+
+  const tools = (await mcp("tools/list")).json?.result?.tools ?? [];
+  check("MCP: the tools are the spec's, word for word", tools, JSON.parse(readFileSync(new URL("../../spec/v0_2/mcp-tools.json", import.meta.url), "utf8")));
+  const found = (await mcp("server/discover")).json?.result;
+  check("MCP: server/discover", [found?.resultType, found?.supportedVersions, found?.capabilities], ["complete", [VERSION, "2025-11-25", "2025-06-18", "2025-03-26"], { tools: {} }]);
+  const hello = await legacy({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+  check("MCP: a handshake client is answered at its version", hello.json?.result?.protocolVersion, "2025-06-18");
+  const ready = await legacy({ jsonrpc: "2.0", method: "notifications/initialized" });
+  check("MCP: a notification is accepted with no body", [ready.status, ready.text], [202, ""]);
+  check("MCP: ping", (await legacy({ jsonrpc: "2.0", id: 7, method: "ping" })).json, { jsonrpc: "2.0", id: 7, result: {} });
+  check("MCP: a body that is not JSON", [(await legacy("{")).status, (await legacy("{")).json?.error?.code], [400, -32700]);
+  check("MCP: a batch is refused", (await legacy([{ jsonrpc: "2.0", id: 1, method: "ping" }])).json?.error?.code, -32600);
+  const newer = await legacy({ jsonrpc: "2.0", id: 1, method: "tools/list" }, "2099-01-01");
+  check("MCP: a version it does not speak", [newer.status, newer.json?.error?.code], [400, -32022]);
+  const forged = await mcp("tools/call", { name: "delete_record", arguments: { entity: "tasks", id: created.json?.id } }, { headers: { "mcp-name": "describe" } });
+  check("MCP: a header that names another tool", [forged.status, forged.json?.error?.code], [400, -32020]);
+  const missing = await mcp("resources/list");
+  check("MCP: an unknown method", [missing.status, missing.json?.error?.code], [404, -32601]);
+  check("MCP: an unknown tool", (await mcp("tools/call", { name: "nope" })).json?.error?.code, -32602);
+  const got = await fetch(base + identity.mcpUrl, { method: "GET", headers: { "x-a2app-token": admin } });
+  check("MCP: POST only", got.status, 405);
+
+  const elsewhere = await mcp("tools/call", { name: "delete_record", arguments: { entity: "tasks", id: created.json?.id } }, { url: identity.mcpUrl.replace(/[^/]+$/, "someone-else") });
+  check("MCP: an address for another app is refused", [elsewhere.status, elsewhere.json?.error?.data?.code], [409, "app_mismatch"]);
+  check("MCP: …and did nothing", (await call("GET", `/api/collections/tasks/records/${created.json?.id}`)).status, 200);
+
+  const stranger = await mcp("tools/list", {}, { token: "a2a_not_ours" });
+  check("MCP: a credential it never issued is 401", [stranger.status, stranger.json?.code], [401, "credential_invalid"]);
+  const foreign = await mcp("tools/list", {}, { headers: { origin: "http://evil.example" } });
+  check("MCP: a page from elsewhere is refused", [foreign.status, foreign.json?.code], [403, "forbidden_origin"]);
+  const bare = await tool("create_record", { entity: "tasks", fields: { title: "no" } }, { token: null });
+  check("MCP: a write with no credential is refused", identity.authMode === "multi-user" ? [bare.status, bare.json?.code] : [bare.isError, bare.answer?.code], identity.authMode === "multi-user" ? [401, "agent_token_required"] : [true, "agent_token_required"]);
+  const onHttp = await fetch(`${base}/api/collections/tasks/records`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${admin}` }, body: JSON.stringify({ title: "no" }) });
+  ok("MCP: a bearer token is taken on its endpoint only", onHttp.status === 401);
+  const me = (await tool("whoami")).answer;
+  check("MCP: whoami says the app and the caller", [me?.app?.id, me?.credentialId, me?.principal], [appId, "cred_local", "owner"]);
+
+  check("MCP: describe is the answer HTTP gives", (await tool("describe", { path: "planning/tasks" })).answer, (await call("GET", "/api/_a2app/describe/planning/tasks")).json);
+  check("MCP: describe takes a next move as written", (await tool("describe", { path: "describe/planning" })).answer?.level, "module");
+  check("MCP: describe cannot be walked out of", (await tool("describe", { path: "../../ops/clear-done" })).answer?.code, "unknown_module");
+  check("MCP: describe finds", (await tool("describe", { find: "triage" })).answer?.level, "find");
+  const guarded = await tool("create_record", { entity: "tasks", fields: { title: "x".repeat(201), nope: 1 } });
+  ok("MCP: the guard reports every violation", guarded.isError === true && guarded.answer?.violations?.length === 2);
+  const typo = await tool("list_records", { entity: "tasks", perpage: 2 });
+  check("MCP: an argument a tool does not take is refused", [typo.isError, typo.answer?.code], [true, "usage"]);
+  const mcpKey = `mcp-${run}`;
+  const added = await tool("create_record", { entity: "tasks", fields: { title: `MCP ${run}` }, idempotencyKey: mcpKey });
+  check("MCP: create_record", [added.isError, added.answer?.title], [false, `MCP ${run}`]);
+  const repeat = await tool("create_record", { entity: "tasks", fields: { title: `MCP ${run}` }, idempotencyKey: mcpKey });
+  check("MCP: a replayed key is refused, naming the record", [repeat.answer?.code, repeat.answer?.id], ["duplicate_request", added.answer?.id]);
+  check("MCP: …and over HTTP, where the key is the same key", code(await call("POST", "/api/collections/tasks/records", { body: { title: `MCP ${run}` }, headers: { "idempotency-key": mcpKey } })), "duplicate_request");
+  check("MCP: get_record", (await tool("get_record", { entity: "tasks", id: added.answer?.id })).answer?.title, `MCP ${run}`);
+  ok("MCP: list_records", ((await tool("list_records", { entity: "tasks", perPage: 1 })).answer?.items ?? []).length === 1);
+  check("MCP: update_record", (await tool("update_record", { entity: "tasks", id: added.answer?.id, fields: { title: `MCP2 ${run}` } })).answer?.title, `MCP2 ${run}`);
+  check("MCP: delete_record", (await tool("delete_record", { entity: "tasks", id: added.answer?.id })).isError, false);
+  check("MCP: …is gone over HTTP", (await call("GET", `/api/collections/tasks/records/${added.answer?.id}`)).status, 404);
+
+  check("MCP: query_operation refuses an operation that changes things", (await tool("query_operation", { operation: "clear-done" })).answer?.code, "not_read_only");
+  const wants = await tool("run_operation", { operation: "clear-done" });
+  check("MCP: a destructive operation asks, with HTTP's key", [wants.isError, wants.answer?.code, wants.answer?.approvalKey], [true, "approval_required", asked.json?.approvalKey]);
+  const byHeader = await tool("run_operation", { operation: "clear-done" }, { headers: { "x-a2app-approval": wants.answer?.approvalKey } });
+  check("MCP: an approval sent as a header is not one", byHeader.answer?.code, "approval_required");
+  check("MCP: the approved call runs", (await tool("run_operation", { operation: "clear-done", approval: wants.answer?.approvalKey })).answer?.ok, true);
+  const job = (await tool("run_operation", { operation: "request-triage", args: { task: created.json?.id } })).answer;
+  const jobId = job?.queued ?? job?.result?.queued;
+  check("MCP: tasks claim", (await tool("tasks", { action: "claim", id: jobId })).answer?.status, "working");
+  check("MCP: tasks progress", (await tool("tasks", { action: "progress", id: jobId, step: "reading", percent: 40 })).answer?.progress, { step: "reading", percent: 40 });
+  check("MCP: tasks complete", (await tool("tasks", { action: "complete", id: jobId, status: "completed", result: {} })).answer?.status, "completed");
+  check("MCP: a task id that would leave its place does not", (await tool("tasks", { action: "get", id: `${jobId}/credential` })).answer?.code, "task_not_found");
+} else {
+  console.log("note: this app publishes no mcpUrl (spec/v0_2/transports.md): its checks are skipped");
+}
 
 /* -------------------------------------------------------------- report */
 

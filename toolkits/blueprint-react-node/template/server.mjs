@@ -361,6 +361,9 @@ const a2app = createA2App(binding, {
   // Modules are declared in the manifest and are what describe's root level
   // lists; every entity and operation names one.
   modules: manifest.modules,
+  // How agents reach the app, in order (manifest.json). Without `mcp` in the
+  // list the app serves no MCP endpoint; with no list it serves one.
+  ...(manifest.transports !== undefined ? { transports: manifest.transports } : {}),
   allowedOrigins: [`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`],
   publicUrl: NETWORK.publicUrl,
   credentialHint: "Read the app's .agent-token file (mode 0600) in the project directory.",
@@ -447,6 +450,7 @@ hono.use("*", async (c, next) => {
     return c.json({ a2app: true, ok: false, code: "adapter_error", message: String(e?.message ?? e) }, 500);
   }
   if (reply === null) return next(); // not the adapter's route — the View's
+  if (reply.json === undefined) return c.body(null, reply.status, reply.headers ?? {}); // an answer with no body
   return c.json(reply.json, reply.status, reply.headers ?? {});
 });
 

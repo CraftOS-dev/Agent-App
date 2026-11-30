@@ -254,6 +254,7 @@ export interface A2AppRequest {
 
 export interface A2AppReply {
   status: number;
+  /** undefined: the reply has no body */
   json: unknown;
   headers?: Record<string, string>;
 }
@@ -314,6 +315,12 @@ export interface A2AppConfig {
    * loopback only.
    */
   publicUrl?: string | null;
+  /**
+   * The transports agents reach the app by, in the order they try them
+   * (manifest.json's `transports`, spec/v0_2/transports.md §2). Omitted: cli,
+   * mcp, http. A list without `mcp` serves no MCP endpoint.
+   */
+  transports?: string[];
   /** declared event types. */
   events?: EventTypeDecl[];
   /** injectable clock, for deterministic tests. */

@@ -174,6 +174,9 @@ export async function verifyRemote(client: A2AppClient, target: RemoteTarget): P
   }
   target.appId = appId;
   target.appName = id.app?.name ?? null;
+  // Verified once, and held to on every call: the app itself refuses a call for
+  // another app, so one that takes over this address in between is not operated.
+  client.pinTo(appId);
   if (target.expectedAppId === null) {
     // First contact. Nothing is being trusted here that was not already trusted
     // by being pointed at this URL — the pin only makes a LATER change visible.

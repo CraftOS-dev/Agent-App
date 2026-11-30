@@ -67,3 +67,74 @@ A client resolves `mcpUrl` against the origin it reached the app at. It refuses 
 With no order, `mcp` comes before `http`: a harness holds the credential for `mcp`, while with `http` it passes through the agent's context.
 
 **A refusal is not a missing transport.** `401`, `403`, `428` and every guard error are the app's answer, and the same on all transports. A client never moves to another transport to get a different one.
+
+## 5. Naming the app
+
+A caller that stored an address may reach another app there later. Every transport lets the caller say which app it means, and the app refuses a call meant for another:
+
+| Transport | How the app is named | Refusal |
+|---|---|---|
+| `http` | `X-A2App-App: <app id>` on any call. Optional | `409 app_mismatch` with `expected` and `actual` |
+| `mcp` | the app id in the endpoint's path (§6.1). Always | `409`, a JSON-RPC error whose `data` is the same envelope |
+| `cli` | the client pins the id an origin first returned (`auth.md` §11) and names it on every call | as `http` |
+
+An app that publishes `transports` enforces this. A client does not rely on it from one that does not, and checks `app.id` itself.
+
+Identity answers whatever app a caller names: it is how the caller learns the id. A client reads it **without its credential**, because it is what the client reads to decide whether the credential is for this app.
+
+## 6. The MCP binding
+
+An app that serves `mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over Streamable HTTP. MCP is another way to say the same requests: **each tool call is one request through the app's own routes**, with the checks, limits and audit that request has.
+
+### 6.1 Endpoint
+
+`POST /api/_a2app/mcp/{app id}`, published as `mcpUrl`. Any other method answers `405` with `Allow: POST`. The host and origin rules are the app's own (`auth.md` §9).
+
+- **Stateless.** `2026-07-28` is answered as that revision defines: the version in `_meta` and in `MCP-Protocol-Version`, and `Mcp-Method` and `Mcp-Name` equal to the body (else `400`, `-32020`). Any other version: `400`, `-32022`, with `supported`.
+- **Handshake revisions** (`2025-11-25`, `2025-06-18`, `2025-03-26`) are answered without a session: `initialize`, `ping`, `tools/list`, `tools/call`. A request with no version header is `2025-03-26`.
+- **A notification** answers `202` with no body. A batch or a response is `400`, `-32600`.
+- Replies are one JSON object. The endpoint opens no streams.
+
+### 6.2 The caller
+
+- **A credential, never a session.** It is `X-A2App-Token`, or `Authorization: Bearer <token>`, which is read on this endpoint only. Cookies, `Origin` and `Sec-Fetch-*` play no part once the origin rule has passed.
+- A credential that is not good answers `401` with its `auth.md` code and `WWW-Authenticate: Bearer`, whatever the method. So does having none on a `multi-user` app. On `authMode: none`, a caller with no credential reads, and a write's own refusal is the tool's answer.
+- `Idempotency-Key` and `X-A2App-Approval` **headers are ignored**: a harness sends the same headers on every call. They are arguments of the tools that use them.
+
+### 6.3 Tools
+
+Ten, the same in every app, word for word those of [`mcp-tools.json`](mcp-tools.json). An app adds no tool, and no text of the app's reaches a tool's name, description or schema. What the app can do is read a level at a time through `describe`, as on every transport.
+
+| Tool | The request it makes |
+|---|---|
+| `describe {path?, find?, all?}` | `GET /api/_a2app/describe[/{path}]`. A `next` move is accepted as written |
+| `list_records {entity, filter?, sort?, page?, perPage?}` | `GET /api/collections/{entity}/records` |
+| `get_record {entity, id}` | `GET …/{id}` |
+| `create_record {entity, fields, idempotencyKey?}` | `POST /api/collections/{entity}/records` |
+| `update_record {entity, id, fields, idempotencyKey?}` | `PATCH …/{id}` |
+| `delete_record {entity, id}` | `DELETE …/{id}` |
+| `query_operation {operation, args?}` | `POST /api/ops/{operation}`, only for an operation declared `readOnly`; otherwise `not_read_only` |
+| `run_operation {operation, args?, approval?, idempotencyKey?}` | `POST /api/ops/{operation}` |
+| `whoami {}` | `GET /api/_a2app/whoami`, with identity's `app`, `protocol`, `schemaVersion`, `serverNow`, `serverTzOffsetMinutes` and `authMode`, and `context` |
+| `tasks {action, …}` | `GET /api/_a2app/tasks[/{id}]` (a list is of `submitted` tasks unless `status` says otherwise), `POST …/{id}/{claim, progress, complete, cancel}` |
+
+- Every value placed in a path is one path segment. No argument reaches another route.
+- An argument a tool does not declare, or of the wrong type, is refused (`usage`), not dropped.
+- `args` and `fields` are passed on unchanged, so an approval key is the one the same call has over HTTP.
+
+### 6.4 Answers
+
+A tool's answer is the app's own JSON, as one text block, with `isError` true when the request it made was refused (status 300 or above). JSON-RPC errors are for the protocol only: an unknown tool or method, a malformed request, a version, another app's address.
+
+An approval key is returned to the caller, on every transport. It says which call was approved. That a person did the approving is the harness's and the agent's to ensure.
+
+## 7. Errors added
+
+| Code | Status |
+|---|---|
+| `app_mismatch` | 409 |
+| `not_read_only` | 400 |
+
+## 8. Conformance
+
+Class D (`conformance/suites/class-d-mcp.yaml`) is claimed by an app whose identity publishes `mcpUrl`, and by no other. `conformance/starter/run.mjs` makes the same checks of a running app on any stack.

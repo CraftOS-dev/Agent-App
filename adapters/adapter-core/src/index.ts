@@ -36,6 +36,11 @@ export { networkPolicy, isLoopbackName, hostnameOf, frameAncestorsOf, DEFAULT_FR
 export { mintCredential, credentialWire, DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS } from "./credentials.js";
 export type { NetworkPolicy } from "./network.js";
 
+/** The MCP binding: its tools, and where an app serves it. */
+export { TRANSPORTS, transportsProblem } from "@a2app/rules";
+export type { Transport } from "@a2app/rules";
+export { MCP_TOOLS, MCP_VERSION, MCP_LEGACY_VERSIONS, mcpPathFor } from "./mcp.js";
+
 /** Text that reaches an agent's context, and the bound on the app-supplied
  *  part of it. Exported so a host can see exactly what its callers are told. */
 export { AGENT_TEXT, APP_TEXT_MAX, boundAppText } from "./agentText.js";

@@ -1,0 +1,299 @@
+[
+  {
+    "name": "describe",
+    "description": "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "find": {
+          "type": "string",
+          "description": "Search names instead; answers with paths."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Every name, where a level was truncated."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_records",
+    "description": "Records of one entity, filtered and sorted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "entity": {
+          "type": "string"
+        },
+        "filter": {
+          "type": "string",
+          "description": "e.g. status = \"open\""
+        },
+        "sort": {
+          "type": "string",
+          "description": "A field; a leading - reverses it."
+        },
+        "page": {
+          "type": "integer"
+        },
+        "perPage": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_record",
+    "description": "One record.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "entity": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "create_record",
+    "description": "Create a record. An operation that does the same is preferred.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "entity": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "object",
+          "description": "Field values. Dates in ISO 8601; a ref takes a record id."
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "Unique per write. A repeat is refused as duplicate_request."
+        }
+      },
+      "required": [
+        "entity",
+        "fields"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "update_record",
+    "description": "Change the given fields of a record.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "entity": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "object",
+          "description": "Field values. Dates in ISO 8601; a ref takes a record id."
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "Unique per write. A repeat is refused as duplicate_request."
+        }
+      },
+      "required": [
+        "entity",
+        "id",
+        "fields"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "delete_record",
+    "description": "Delete a record.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "entity": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "query_operation",
+    "description": "Run an operation that is declared read-only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "run_operation",
+    "description": "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call: a person approves it, and the same call is made again with `approval`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object",
+          "description": "Its declared parameters."
+        },
+        "approval": {
+          "type": "string",
+          "description": "The approvalKey a person approved."
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "Unique per write. A repeat is refused as duplicate_request."
+        }
+      },
+      "required": [
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "whoami",
+    "description": "Which app this is, who you act for, your scopes, and what the user is looking at (ids only).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "tasks",
+    "description": "Work the app queued for an agent: list or get it, claim it, report progress, complete or cancel it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "get",
+            "claim",
+            "progress",
+            "complete",
+            "cancel"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "description": "The task; every action but list."
+        },
+        "status": {
+          "type": "string",
+          "description": "list: submitted (default), working, … complete: completed or failed."
+        },
+        "step": {
+          "type": "string"
+        },
+        "percent": {
+          "type": "integer"
+        },
+        "ask": {
+          "type": "string",
+          "description": "progress: a question for the person."
+        },
+        "result": {
+          "type": "object",
+          "description": "complete: what was done."
+        },
+        "reason": {
+          "type": "string",
+          "description": "complete, when failed."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  }
+]

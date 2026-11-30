@@ -53,6 +53,10 @@ export interface A2AppClientOptions {
   token?: string | null;
   /** self-declared agent name recorded in the audit log (X-A2App-Agent) */
   agentName?: string;
+  /** the app this client is for. Sent with every call (X-A2App-App), so an app
+   *  that now answers at this address refuses it instead of acting on it. Set
+   *  later with {@link A2AppClient.pinTo}, once identity has said which app it is. */
+  appId?: string | null;
   /** per-request timeout in ms (default 15000). A black-hole port would otherwise
    *  hang an operate command forever; on timeout the request aborts and throws
    *  {@link A2AppUnreachableError} (CLI exit 3). Pass 0 to disable. */
@@ -110,6 +114,7 @@ export class A2AppClient {
   readonly baseUrl: string;
   private token: string | null;
   private agentName: string;
+  private appId: string | null;
   private timeoutMs: number;
   private maxResponseBytes: number;
 
@@ -117,8 +122,14 @@ export class A2AppClient {
     this.baseUrl = opts.baseUrl.replace(/\/$/, "");
     this.token = opts.token ?? null;
     this.agentName = opts.agentName ?? "a2app-sdk";
+    this.appId = opts.appId ?? null;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  }
+
+  /** Hold every later call to this app (X-A2App-App). */
+  pinTo(appId: string): void {
+    this.appId = appId;
   }
 
   /** Low-level request. Throws {@link A2AppUnreachableError} on network failure;
@@ -129,12 +140,14 @@ export class A2AppClient {
     path: string,
     body?: unknown,
     extraHeaders?: Record<string, string>,
+    opts: { anonymous?: boolean } = {},
   ): Promise<A2AppResponse> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       "X-A2App-Agent": this.agentName,
     };
-    if (this.token !== null) headers["X-A2App-Token"] = this.token;
+    if (this.token !== null && opts.anonymous !== true) headers["X-A2App-Token"] = this.token;
+    if (this.appId !== null) headers["X-A2App-App"] = this.appId;
     if (extraHeaders) Object.assign(headers, extraHeaders);
 
     const init: RequestInit = { method, headers };
@@ -243,10 +256,13 @@ export class A2AppClient {
    * refusal that actually occurred. A deployed app behind a proxy hits this on
    * its first request, which is the worst possible time to be told the wrong
    * thing.
+   *
+   * Sent without the credential: the document is public, and it is what a caller
+   * reads to decide whether this is the app its credential is for.
    */
   async identity(): Promise<Identity | null> {
     for (const path of ["/.well-known/a2app.json", "/api/_a2app"]) {
-      const res = await this.request("GET", path);
+      const res = await this.request("GET", path, undefined, undefined, { anonymous: true });
       if (!res.ok) continue;
       const id = res.json as Identity | null;
       if (id && id.a2app === true) return id;

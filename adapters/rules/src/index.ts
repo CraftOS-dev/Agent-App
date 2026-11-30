@@ -128,6 +128,8 @@ export const ERROR_CODES = {
   RATE_LIMITED: "rate_limited",
   /** The record is still referenced, and a `ref` pointing at it says `restrict`. */
   RECORD_REFERENCED: "record_referenced",
+  /** The call names another app than the one here (transports §5). */
+  APP_MISMATCH: "app_mismatch",
 } as const;
 
 /**

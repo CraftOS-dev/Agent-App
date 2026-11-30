@@ -135,8 +135,9 @@ records are stale on `dataVersion`.
 The document also says how the app asks to be reached: `transports`, in order,
 and `mcpUrl` when it serves MCP. Use the first you can reach — the operator skill's
 "Choosing the transport". The gates here are the same on all of them. Without the
-CLI you run this one yourself, and you hold the pin: remember the `app.id`, and
-stop if the origin ever answers with another.
+CLI you run this one yourself, and you hold the pin: send the `app.id` with every
+HTTP call as `X-A2App-App` (an MCP address carries it), and stop at
+`409 app_mismatch`.
 
 ### 39. Get a credential
 
@@ -293,6 +294,7 @@ nothing else: the credential says who you act for.
 | `403` | `insufficient_scope` | the credential is valid, this scope is not held — `required` names it | 39: ask the person for that scope (`login --scopes …`); if they lack it themselves, only the app's owner can give it |
 | `403` | `forbidden_origin` | the request carried a browser origin the app does not accept | not yours to route around |
 | `403` | `forbidden_host` | the app does not answer to the hostname you reached it by | nothing — the owner sets `A2APP_PUBLIC_URL` |
+| `409` | `app_mismatch` | another app now answers at this address | stop; tell the person |
 
 Telling these apart is what keeps a retry from being aimed at the wrong gate: a
 missing scope is a conversation with the person, a missing credential is step 39,

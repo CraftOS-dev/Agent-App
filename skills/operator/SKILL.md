@@ -68,13 +68,31 @@ none of them lets you do more than another.
 blocked operation or a guard error is what the app says on every transport. Never
 try another one to get a different answer.
 
+## Operating over MCP
+
+Ten tools, the same in every app, walking it as the CLI does: `describe` (no path:
+the modules; then `module`, `module/entity`, `module/entity/id` — each answer's
+`next` names the moves), `list_records`, `get_record`, `create_record`,
+`update_record`, `delete_record`, `query_operation` (read-only operations),
+`run_operation`, `tasks`, and `whoami`, which also says what the user is looking at.
+
+- An answer is the app's JSON. `isError` with `code` is a refusal: fix what it names.
+- `approval_required` → the person approves → the same call again with `approval`
+  set to its `approvalKey`. You never approve it yourself.
+- `idempotencyKey` on any write you might retry. Dates are ISO 8601, refs are ids.
+- `409 app_mismatch`: the address is for another app than the one now there. Stop
+  and tell the person.
+- A `401` is the harness's credential: the person renews it in their connection
+  settings (they create one on the app's account page, `/_a2app/account`).
+
 ## Operating over HTTP (no CLI, no MCP)
 
 The same protocol the CLI speaks, one request at a time:
 
 1. `GET {base}/.well-known/a2app.json` (or `{base}/api/_a2app`). Go on only with
-   `a2app: true`, a `protocol` you know, and the `app.id` you expect. Remember that
-   id, and stop if it ever changes.
+   `a2app: true`, a `protocol` you know, and the `app.id` you expect. Send it on
+   every later call as `X-A2App-App`: an app that is not that one answers
+   `409 app_mismatch`, and you stop.
 2. Send `X-A2App-Token: <credential>` on calls that need one, and
    `X-A2App-Agent: <your name>`. The credential is `A2APP_TOKEN` from your
    environment, or one the person created for you on the app's account page

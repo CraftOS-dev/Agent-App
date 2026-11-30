@@ -83,8 +83,9 @@ export type DescribeLevel =
   | DescribeRelation
   | DescribeFind;
 
-/** How much of a module the calling credential can reach. */
-export type ModuleAccess = "full" | "read-only" | "none";
+/** How much of a module the calling credential can use: everything in it, some
+ *  of what changes it, nothing that changes it, or nothing. */
+export type ModuleAccess = "full" | "partial" | "read-only" | "none";
 
 /** The app's home screen: O(modules), never O(entities). */
 export interface DescribeRoot {

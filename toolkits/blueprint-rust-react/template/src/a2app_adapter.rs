@@ -3346,6 +3346,24 @@ impl Adapter {
         self.operations.as_array().map(Vec::as_slice).unwrap_or_default()
     }
 
+    /// How much of a module the caller can use. `full` is everything in it and
+    /// `read-only` is nothing that changes anything; what lies between is
+    /// `partial`, and whoami's scopes say which part.
+    fn module_access(entities: &[(String, Value)], ops: &[&Value], access: &Access) -> &'static str {
+        let readable = entities.iter().filter(|(n, _)| access.read(n)).count();
+        let writable = entities.iter().filter(|(n, _)| access.write(n)).count();
+        let runnable: Vec<&&Value> = ops.iter().filter(|o| access.run(get_str(o, "name"))).collect();
+        if readable == 0 && runnable.is_empty() {
+            "none"
+        } else if readable == entities.len() && writable == entities.len() && runnable.len() == ops.len() {
+            "full"
+        } else if writable == 0 && runnable.iter().all(|o| truthy(get(o, "readOnly"))) {
+            "read-only"
+        } else {
+            "partial"
+        }
+    }
+
     /// The app's home screen: every module, how big it is, and whether this
     /// caller can reach it. Over the budget, the summaries go first (every
     /// module stays named); only then are rows dropped, counted, and
@@ -3356,25 +3374,9 @@ impl Adapter {
             let name = get_str(m, "name");
             let owned = self.entities_of(name);
             let ops: Vec<&Value> = self.operation_list().iter().filter(|o| get_str(o, "module") == name).collect();
-            let readable = owned.iter().filter(|(n, _)| access.read(n)).count();
-            let writable = owned.iter().filter(|(n, _)| access.write(n)).count();
-            let runnable = ops.iter().filter(|o| access.run(get_str(o, "name"))).count();
-            // An ops-only module is reachable when any of its operations is.
-            let reach = if owned.is_empty() {
-                if runnable == 0 {
-                    "none"
-                } else {
-                    "full"
-                }
-            } else if readable == 0 && runnable == 0 {
-                "none"
-            } else if writable == owned.len() && runnable == ops.len() {
-                "full"
-            } else {
-                "read-only"
-            };
             let mut row = json!({
-                "name": name, "entities": owned.len(), "operations": ops.len(), "access": reach,
+                "name": name, "entities": owned.len(), "operations": ops.len(),
+                "access": Self::module_access(&owned, &ops, access),
             });
             if truthy(get(m, "summary")) {
                 row["summary"] = get(m, "summary").clone();

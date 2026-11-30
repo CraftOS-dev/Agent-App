@@ -248,10 +248,16 @@ function renderLevel(level: DescribeLevel | null, app: string): number {
   return 0;
 }
 
+/** What the root screen says about a module the caller does not have in full.
+ *  Anything else the app says is some access, never none: a later app may know a
+ *  word this CLI does not. */
+const ACCESS_NOTES: Record<string, string> = { full: "", "read-only": "   read-only for you", none: "   no access" };
+const PARTIAL_NOTE = "   partial access: whoami lists it";
+
 function renderRoot(level: DescribeRoot): string {
   const width = Math.max(0, ...level.modules.map((m) => m.name.length));
   const rows = level.modules.map((m) => {
-    const note = m.access === "full" ? "" : m.access === "read-only" ? "   read-only for you" : "   no access";
+    const note = ACCESS_NOTES[m.access] ?? PARTIAL_NOTE;
     const counts = `${m.entities} entit${m.entities === 1 ? "y" : "ies"}, ${m.operations} op${m.operations === 1 ? "" : "s"}`;
     return `  ${m.name.padEnd(width)}  ${(m.summary ?? "").padEnd(40)} ${counts}${note}`.trimEnd();
   });

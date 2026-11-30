@@ -138,6 +138,22 @@ const record = (await call("GET", `/api/_a2app/describe/planning/tasks/${created
 const triage = (record?.operations ?? []).find((o) => o.name === "request-triage");
 check("a record's operations name the parameter that takes the record", triage?.targetParam, "task");
 
+// What a module's `access` says is what the caller may do there: everything,
+// nothing that changes anything, or something between.
+const accessWith = async (scopes) => {
+  const made = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `access ${run}`, scopes, expiresIn: 600 } })).json;
+  const root = (await call("GET", "/api/_a2app/describe", { headers: { "x-a2app-token": made?.token ?? "" } })).json;
+  await call("DELETE", `/api/_a2app/credentials/${made?.credential?.credentialId}`);
+  return (root?.modules ?? []).find((m) => m.name === "planning")?.access;
+};
+const reads = ["data:tasks:read"];
+check("a module the caller has in full is full", await accessWith(["*"]), "full");
+check("…one it only reads is read-only", await accessWith(reads), "read-only");
+check("…and still is with a read-only operation", await accessWith([...reads, "op:count-tasks"]), "read-only");
+check("…one whose records it writes, and no operation, is partial", await accessWith([...reads, "data:tasks:write"]), "partial");
+check("…and so is one where an operation is all it may change", await accessWith([...reads, "op:request-triage"]), "partial");
+check("…and the app's own credential has it in full", (await call("GET", "/api/_a2app/describe")).json?.modules?.find((m) => m.name === "planning")?.access, "full");
+
 /* ------------------------------------------------------------ tasks, events */
 
 const queued = (await call("POST", "/api/ops/request-triage", { body: { task: created.json?.id } })).json;

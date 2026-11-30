@@ -303,6 +303,20 @@ checks:
       status: 200
       match: { modules.0.access: read-only }
 
+  - name: describe tells a caller that may only read read-only
+    request: { method: GET, path: /api/_a2app/describe, token: readonly }
+    expect:
+      status: 200
+      match: { modules.0.access: read-only }
+
+  - name: describe tells a caller that may write but run nothing partial
+    # It used to say read-only, and an agent told that has no reason to try the
+    # write it was given.
+    request: { method: GET, path: /api/_a2app/describe, token: a2app_conformance_writer }
+    expect:
+      status: 200
+      match: { modules.0.access: partial }
+
   - name: a state-changing operation is still refused without a credential
     request: { method: POST, path: /api/ops/archive-board, body: {} }
     expect:

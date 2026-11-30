@@ -99,6 +99,7 @@ function operationPrint(o) {
   var parts = [flags ? o.name + ":" + flags : o.name];
   if (o.module) parts.push("mod=" + o.module);
   if (o.entity) parts.push("on=" + o.entity);
+  if (o.preview) parts.push("preview=" + o.preview);
   if (o.params && Object.keys(o.params).length) parts.push("params=" + stableJson(o.params));
   if (o.appliesWhen) parts.push("when=" + stableJson(o.appliesWhen));
   return parts.join(":");
@@ -378,9 +379,202 @@ function canonicalString(s) {
 }
 
 /** What a destructive call's approval key is the hash of: this exact operation
- *  with these exact arguments. */
-function approvalText(operation, args) {
-  return canonicalize({ operation: operation, args: args === null || args === undefined ? {} : args });
+ *  with these exact arguments, and, for one with a preview, what the app said
+ *  the call would do (`preview`: a `{ result }`, or null when it has none). */
+function approvalText(operation, args, preview) {
+  var call = { operation: operation, args: args === null || args === undefined ? {} : args };
+  if (preview) call.preview = preview.result;
+  return canonicalize(call);
+}
+
+/* ---------------- approvals and previews (spec/v0_2/approvals.md) ----------------
+ * Parity oracle: adapters/adapter-core/src/approval.ts, adapters/rules/src/preview.ts.
+ * The keys' table and the hash need the runtime; what a key means, what a
+ * refusal says and what of a preview is shown are decided here. */
+
+/** Why a destructive call was not run, as said to its caller. */
+var APPROVAL_MESSAGES = {
+  asked: function (operation, preview) {
+    return 'Operation "' + operation + '" is destructive and requires approval.' + (preview ? " What it would do is in `preview`." : "");
+  },
+  changed: function () {
+    return "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.";
+  },
+  spent: function () {
+    return "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.";
+  },
+  mismatch: function () {
+    return "Approval key does not match this exact call. Nothing was run: ask again.";
+  },
+};
+
+/** Why a call is not run, or null to run it. `presented` is the key it came with
+ *  ("" for none), `key` the one that would run it now, and `held` whether the
+ *  presented one was this caller's, for this call, and still good. */
+function approvalReason(presented, key, held) {
+  if (presented === "") return "asked";
+  if (held) return presented === key ? null : "changed";
+  return presented === key ? "spent" : "mismatch";
+}
+
+/** The name an issued key is kept under. It is the caller's that asked, for this
+ *  call (`call`: the hash of it without a preview): another caller's key, or the
+ *  same caller's key for another call, is not in the table under this name. */
+function approvalEntry(ctx, call, key) {
+  return ctx.credentialId + "|" + ctx.principal + "|" + call + "|" + key;
+}
+
+/** What a 428 carries: the key that works, why the call did not run, and the
+ *  preview (`{ operation, result }`, or null) cut to the budget. */
+function approvalRefusal(operation, reason, key, preview) {
+  var extra = { approvalKey: key, reason: reason };
+  if (preview) {
+    var fitted = fitPreview(preview.result, DESCRIBE_BUDGET_CHARS);
+    extra.preview = fitted.preview;
+    extra.previewOperation = preview.operation;
+    if (fitted.omitted > 0) extra.previewOmitted = fitted.omitted;
+  }
+  return { message: APPROVAL_MESSAGES[reason](operation, !!preview), extra: extra };
+}
+
+/** A preview's answer with anything JSON does not carry removed, so the key is
+ *  computed over what a caller is shown. */
+function plainJson(value) {
+  return value === undefined ? null : JSON.parse(JSON.stringify(value));
+}
+
+/** The arguments a preview is run with: those of the call it takes. */
+function previewArgs(target, args) {
+  var taken = (target && target.params) || {};
+  var out = {};
+  var keys = Object.keys(args);
+  for (var i = 0; i < keys.length; i++) if (Object.prototype.hasOwnProperty.call(taken, keys[i])) out[keys[i]] = args[keys[i]];
+  return out;
+}
+
+/** The size of one describe level, and of what is shown of a preview. */
+var DESCRIBE_BUDGET_CHARS = 2000;
+
+function jsonSize(v) {
+  var text = JSON.stringify(v);
+  return (text === undefined ? "null" : text).length;
+}
+
+/** A preview cut to the describe budget, with how many entries were left out.
+ *  The key always covers the whole of it: what is cut is only what is shown. */
+function fitPreview(result, budget) {
+  if (jsonSize(result) <= budget) return { preview: result, omitted: 0 };
+  /** The longest prefix of `list` that fits once `wrap` has placed it. */
+  function cut(list, wrap) {
+    var low = 0;
+    var high = list.length;
+    while (low < high) {
+      var mid = Math.ceil((low + high) / 2);
+      if (jsonSize(wrap(list.slice(0, mid))) <= budget) low = mid;
+      else high = mid - 1;
+    }
+    var preview = wrap(list.slice(0, low));
+    return jsonSize(preview) <= budget ? { preview: preview, omitted: list.length - low } : null;
+  }
+  if (Array.isArray(result)) {
+    return cut(result, function (kept) { return kept; }) || { preview: null, omitted: result.length };
+  }
+  if (result !== null && typeof result === "object") {
+    // The list in the answer is what grows, so it is what is cut.
+    var longest = null;
+    var names = Object.keys(result);
+    for (var i = 0; i < names.length; i++) {
+      if (!Array.isArray(result[names[i]])) continue;
+      if (longest === null || jsonSize(result[names[i]]) > jsonSize(result[longest])) longest = names[i];
+    }
+    if (longest !== null) {
+      var fitted = cut(result[longest], function (kept) {
+        var copy = {};
+        for (var j = 0; j < names.length; j++) copy[names[j]] = names[j] === longest ? kept : result[names[j]];
+        return copy;
+      });
+      if (fitted) return fitted;
+    }
+  }
+  return { preview: null, omitted: 1 };
+}
+
+/** Every problem with the previews these operations name, as `<operation>: …`. */
+function previewProblems(operations) {
+  var problems = [];
+  var byName = {};
+  for (var i = 0; i < operations.length; i++) byName["op " + operations[i].name] = operations[i];
+  for (var k = 0; k < operations.length; k++) {
+    var o = operations[k];
+    if (o.preview === undefined) continue;
+    var at = String(o.name) + ": preview";
+    if (typeof o.preview !== "string" || o.preview === "") {
+      problems.push(at + " is the name of a read-only operation, got " + JSON.stringify(o.preview));
+      continue;
+    }
+    if (o.destructive !== true) problems.push(at + " is for a destructive operation: nothing else is approved");
+    var target = byName["op " + o.preview];
+    if (target === undefined) {
+      problems.push(at + ' names "' + o.preview + '", which is not declared');
+      continue;
+    }
+    // It runs before anyone has approved anything, so it must change nothing.
+    if (target.readOnly !== true || target.destructive === true) {
+      problems.push(at + ' names "' + o.preview + '", which must be readOnly and not destructive');
+    }
+    // It is run with the call's own arguments, so it can ask for nothing else.
+    var own = declaredParams(o);
+    var takes = declaredParams(target);
+    var names = Object.keys(takes);
+    for (var n = 0; n < names.length; n++) {
+      var name = names[n];
+      var given = Object.prototype.hasOwnProperty.call(own, name) ? own[name] : undefined;
+      var param = takes[name] || {};
+      var label = at + ' "' + o.preview + '"';
+      if (given === undefined || given === null) problems.push(label + ' takes "' + name + '", which ' + String(o.name) + " does not");
+      else if (given.type !== param.type) problems.push(label + ' takes "' + name + '" as ' + String(param.type) + ", " + String(o.name) + " as " + String(given.type));
+      else if (param.required === true && given.required !== true) problems.push(label + ' requires "' + name + '", which ' + String(o.name) + " leaves optional");
+    }
+  }
+  return problems;
+}
+
+function declaredParams(o) {
+  return o.params !== null && typeof o.params === "object" ? o.params : {};
+}
+
+/* ---------------- transports (spec/v0_2/transports.md) ----------------
+ * Parity oracle: adapters/rules/src/transports.ts. A declaration names KINDS,
+ * never addresses: every transport is reached at the app's own origin. */
+
+/** The closed set of transports, and what an app that declares nothing asks for. */
+var TRANSPORTS = ["cli", "mcp", "http"];
+
+/** Why this is not a usable `transports` declaration, or null if it is one. */
+function transportsProblem(value) {
+  var rule = 'transports is an ordered list of "cli", "mcp", "http", each at most once (the first is the one agents try first)';
+  if (!Array.isArray(value)) return rule + ", got " + JSON.stringify(value);
+  if (value.length === 0) return rule + ", got an empty list";
+  var unknown = value.filter(function (t) { return TRANSPORTS.indexOf(t) === -1; });
+  if (unknown.length > 0) return rule + "; not a transport: " + unknown.map(function (t) { return JSON.stringify(t); }).join(", ");
+  for (var i = 0; i < value.length; i++) if (value.indexOf(value[i]) !== i) return rule + ", got " + JSON.stringify(value);
+  return null;
+}
+
+/** The order an app asks for: its declaration, or the default when it declares
+ *  nothing. A malformed one reads as none: pb-serve.mjs refuses to start on it,
+ *  and an edit made while the app runs must still leave an order to follow. */
+function transportsOf(declared) {
+  return (transportsProblem(declared) === null ? declared : TRANSPORTS).slice();
+}
+
+/** What of the app part this adapter will not serve: the launcher refuses to
+ *  start on it, and describe reports one that appears while the app runs. */
+function appPartProblems(manifest, operations) {
+  var problems = previewProblems(operations).map(function (p) { return "operation " + p; });
+  var unusable = manifest && manifest.transports !== undefined ? transportsProblem(manifest.transports) : null;
+  if (unusable !== null) problems.push(unusable);
+  return problems;
 }
 
 /** What a task's dedup key is the hash of. Keyed on the OCCURRENCE — the event
@@ -974,7 +1168,7 @@ function ownedByProblems(entities, ownedBy) {
   return problems;
 }
 
-module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, canonicalize: canonicalize, approvalText: approvalText, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
+module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, canonicalize: canonicalize, approvalText: approvalText, approvalReason: approvalReason, approvalEntry: approvalEntry, approvalRefusal: approvalRefusal, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
 
 /* -------- gate self-test: `node _a2app_rules.js --selftest` -------- */
 if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--selftest") !== -1) {
@@ -1059,6 +1253,72 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   if (sha(approvalText("complete-task", { task: "abc123" })) !== "8e779421bc9b0823c1c9e8f86228561e8091531fa830e5950985a7964f1fe223") {
     failures.push("approval key differs from adapter-core (with args)");
   }
+  if (sha(approvalText("clear-done", {}, { result: { tasks: [{ title: "A", id: "a" }] } })) !== sha('{"args":{},"operation":"clear-done","preview":{"tasks":[{"id":"a","title":"A"}]}}')) {
+    failures.push("an approval key covers the whole preview");
+  }
+  if (approvalText("clear-done", {}, { result: null }) === approvalText("clear-done", {}, null)) failures.push("a preview that answers nothing is still a preview");
+
+  // Approvals: what a key means, and what a refusal says (adapter-core vectors).
+  var reasons = [approvalReason("", "k", false), approvalReason("k", "k", true), approvalReason("old", "k", true), approvalReason("k", "k", false), approvalReason("x", "k", false)];
+  if (JSON.stringify(reasons) !== '["asked",null,"changed","spent","mismatch"]') failures.push("approval reasons: " + JSON.stringify(reasons));
+  var asks = { credentialId: "c1", principal: "owner" };
+  var entries = [approvalEntry(asks, "call", "k"), approvalEntry(Object.assign({}, asks, { credentialId: "c2" }), "call", "k"), approvalEntry(Object.assign({}, asks, { principal: "usr_1" }), "call", "k"), approvalEntry(asks, "other", "k")];
+  if (entries.some(function (x, i) { return entries.indexOf(x) !== i; })) failures.push("a key is its caller's, for its call");
+  var plainAsk = approvalRefusal("wipe", "asked", "k", null);
+  if (JSON.stringify(plainAsk) !== '{"message":"Operation \\"wipe\\" is destructive and requires approval.","extra":{"approvalKey":"k","reason":"asked"}}') failures.push("a 428 without a preview: " + JSON.stringify(plainAsk));
+  var shown = approvalRefusal("wipe", "asked", "k", { operation: "list", result: { tasks: [] } });
+  if (shown.message.indexOf("`preview`") === -1 || JSON.stringify(shown.extra) !== '{"approvalKey":"k","reason":"asked","preview":{"tasks":[]},"previewOperation":"list"}') failures.push("a 428 with a preview: " + JSON.stringify(shown));
+
+  // Previews: what is shown of them, and what may be declared.
+  var many = [];
+  for (var mi = 0; mi < 400; mi++) many.push({ id: "t" + mi, title: "Task number " + mi });
+  var fitted = approvalRefusal("wipe", "asked", "k", { operation: "list", result: { tasks: many, short: [1], total: 400 } }).extra;
+  if (JSON.stringify(fitted.preview).length > 2000 || fitted.preview.total !== 400 || fitted.preview.tasks.length + fitted.previewOmitted !== 400) failures.push("a long preview is cut to the budget, saying how much");
+  var asArray = fitPreview(many, 2000);
+  if (asArray.preview.length === 0 || asArray.preview.length + asArray.omitted !== 400) failures.push("a preview that is a list is cut");
+  if (JSON.stringify(fitPreview({ text: new Array(5001).join("x") }, 2000)) !== '{"preview":null,"omitted":1}') failures.push("a preview that can't be cut is left out");
+  if (JSON.stringify(fitPreview({ a: [1] }, 2000)) !== '{"preview":{"a":[1]},"omitted":0}') failures.push("a preview that fits is as it was");
+  if (JSON.stringify(plainJson({ at: new Date(0), gone: undefined, n: NaN })) !== '{"at":"1970-01-01T00:00:00.000Z","n":null}' || plainJson(undefined) !== null) failures.push("a preview is plain JSON");
+  if (JSON.stringify(previewArgs({ params: { tag: {} } }, { tag: "x", why: "y", constructor: 1 })) !== '{"tag":"x"}') failures.push("a preview takes the arguments it declares");
+  var declaredOps = function (change) {
+    return [
+      { name: "clear-done", destructive: true, preview: "list-done", params: { tag: { type: "string" }, why: { type: "string" } } },
+      { name: "list-done", destructive: false, readOnly: true, params: { tag: { type: "string" } } },
+      { name: "touch", destructive: false, params: {} },
+    ].map(function (o) { return Object.assign({}, o, change[o.name] || {}); });
+  };
+  if (previewProblems(declaredOps({})).length !== 0) failures.push("a good preview was refused: " + previewProblems(declaredOps({})));
+  [
+    [{ "clear-done": { preview: "nope" } }, 'clear-done: preview names "nope", which is not declared'],
+    [{ "list-done": { readOnly: false } }, 'clear-done: preview names "list-done", which must be readOnly and not destructive'],
+    [{ "clear-done": { preview: { path: "x" } } }, 'clear-done: preview is the name of a read-only operation, got {"path":"x"}'],
+    [{ touch: { preview: "list-done", params: { tag: { type: "string" } } } }, "touch: preview is for a destructive operation: nothing else is approved"],
+    [{ "list-done": { params: { since: { type: "datetime" } } } }, 'clear-done: preview "list-done" takes "since", which clear-done does not'],
+    [{ "list-done": { params: { tag: { type: "number" } } } }, 'clear-done: preview "list-done" takes "tag" as number, clear-done as string'],
+    [{ "list-done": { params: { tag: { type: "string", required: true } } } }, 'clear-done: preview "list-done" requires "tag", which clear-done leaves optional'],
+  ].forEach(function (c) {
+    var said = previewProblems(declaredOps(c[0]));
+    if (said.length !== 1 || said[0] !== c[1]) failures.push("preview problem: expected " + c[1] + ", got " + JSON.stringify(said));
+  });
+  if (schemaVersion(base, [{ name: "op", params: {}, preview: "p" }]) === schemaVersion(base, [{ name: "op", params: {} }])) failures.push("fingerprint ignores an operation's preview");
+  if (operationPrint({ name: "op", destructive: true, module: "m", entity: "e", preview: "p", params: { a: 1 } }) !== 'op:d:mod=m:on=e:preview=p:params={"a":1}') failures.push("a preview is in the fingerprint where @a2app/rules puts it");
+
+  // Transports: what may be declared, and what an app that declares nothing gets.
+  if (transportsProblem(["mcp", "cli"]) !== null || transportsProblem(TRANSPORTS) !== null) failures.push("a good transports declaration was refused");
+  [
+    [[], ", got an empty list"],
+    [["mcp", "mcp"], ', got ["mcp","mcp"]'],
+    [["https://evil.test/mcp"], '; not a transport: "https://evil.test/mcp"'],
+    ["mcp", ', got "mcp"'],
+    [null, ", got null"],
+  ].forEach(function (c) {
+    var said = transportsProblem(c[0]);
+    if (said !== 'transports is an ordered list of "cli", "mcp", "http", each at most once (the first is the one agents try first)' + c[1]) failures.push("transports problem: " + said);
+    if (transportsOf(c[0]).join() !== "cli,mcp,http") failures.push("a malformed declaration reads as none");
+  });
+  if (transportsOf(undefined).join() !== "cli,mcp,http" || transportsOf(["http", "mcp"]).join() !== "http,mcp") failures.push("the declared order is the order");
+  if (appPartProblems({}, declaredOps({})).length !== 0 || appPartProblems({ transports: [] }, declaredOps({ "list-done": { readOnly: false } })).length !== 2) failures.push("what the launcher refuses to start on");
+
   if (sha(occurrenceText("task.needs_triage", "triage", { task: "abc123" })) !== "d2d0fe3a22e6080c8c12cd4f064c8741243022ce19c1ab83aac097c8ce99f05e") {
     failures.push("dedup key differs from adapter-core");
   }
@@ -1314,6 +1574,6 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   }
 
   if (failures.length) console.log("a2app_rules selftest FAILED:\n  - " + failures.join("\n  - "));
-  else console.log("a2app_rules selftest: all rules pass (guard, predicates, fingerprint, referential deletes, operation args, read-only fields, canonical keys, task lifecycle, sweep, task principal, task reach, secrets, user codes, cookies, scopes and the ceiling, credentials, accounts, sign-in limits, device polling, device confirmation and loopback, capabilities, ownership)");
+  else console.log("a2app_rules selftest: all rules pass (guard, predicates, fingerprint, referential deletes, operation args, read-only fields, canonical keys, approvals, previews, transports, task lifecycle, sweep, task principal, task reach, secrets, user codes, cookies, scopes and the ceiling, credentials, accounts, sign-in limits, device polling, device confirmation and loopback, capabilities, ownership)");
   process.exit(failures.length ? 1 : 0);
 }

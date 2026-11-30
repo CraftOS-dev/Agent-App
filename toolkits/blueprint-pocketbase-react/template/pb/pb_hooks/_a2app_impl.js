@@ -28,6 +28,15 @@ const A2APP = {
 /* --------------------------------------------------------------- identity */
 
 function identity(e) {
+  const doc = identityDoc();
+  // Answering with an invented id would defeat the "verify the id before
+  // writing" contract more subtly than an error does.
+  if (doc === null) return e.json(500, { error: "manifest.json is unreadable or has no id — the app part is broken" });
+  return e.json(200, doc);
+}
+
+/** The identity document, or null when the manifest does not say who this is. */
+function identityDoc() {
   const rules = require(`${__hooks}/_a2app_rules.js`);
 
   // Map the live PocketBase collections onto protocol-typed fields. Reading the
@@ -50,11 +59,7 @@ function identity(e) {
   } catch (_e) {
     manifest = null;
   }
-  if (manifest === null || typeof manifest.id !== "string" || manifest.id === "") {
-    // Answering with an invented id would defeat the "verify the id before
-    // writing" contract more subtly than an error does.
-    return e.json(500, { error: "manifest.json is unreadable or has no id — the app part is broken" });
-  }
+  if (manifest === null || typeof manifest.id !== "string" || manifest.id === "") return null;
 
   const entityModule = {};
   const mods = manifest.modules || [];
@@ -72,17 +77,21 @@ function identity(e) {
     entities[col.name] = { fields: rules.markReadOnly(mapFields(col), readOnly[col.name]), module: entityModule[col.name] };
   }
 
-  return e.json(200, {
+  const doc = {
     a2app: true,
     protocol: A2APP.PROTOCOL_VERSION,
     adapterVersion: A2APP.ADAPTER_VERSION,
     app: { id: manifest.id, name: manifest.name || null },
-    schemaVersion: rules.schemaVersion(entities),
+    schemaVersion: rules.schemaVersion(entities, readDeclaredOperations()),
     serverNow: new Date().toISOString(),
     serverTzOffsetMinutes: 0,
     authMode: manifest.authMode === "multi-user" ? "multi-user" : "none",
     accountUrl: rules.AUTH.ACCOUNT_URL,
-  });
+  };
+  const transports = servedTransports(manifest);
+  if (transports.length > 0) doc.transports = transports;
+  if (transports.indexOf("mcp") !== -1) doc.mcpUrl = require(`${__hooks}/_a2app_mcp.js`).mcpPathFor(manifest.id);
+  return doc;
 
   function mapFields(col) {
     const out = [];
@@ -146,7 +155,7 @@ function identity(e) {
 
 function describe(e, segments) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
-  const BUDGET = 2000;
+  const BUDGET = rules.DESCRIBE_BUDGET_CHARS;
   const query = e.requestInfo().query || {};
 
   const appPart = readAppPart();
@@ -303,6 +312,8 @@ function describe(e, segments) {
         problems.push('operation "' + o.name + '" declares no typed params (declare {} if it takes none)');
       }
     }
+    const declared = rules.appPartProblems(manifest, ops);
+    for (let i = 0; i < declared.length; i++) problems.push(declared[i]);
     // The app's id and name come from the manifest, as in identity — never from
     // PocketBase's settings.meta.appName, which a fresh database answers "Acme".
     const app = manifest ? { id: manifest.id, name: manifest.name || null } : null;
@@ -373,6 +384,7 @@ function describe(e, segments) {
       if (o.description) decl.description = o.description;
       if (o.readOnly) decl.readOnly = true;
       if (o.idempotent) decl.idempotent = true;
+      if (o.preview) decl.preview = o.preview;
       return decl;
     });
     const level = {
@@ -796,6 +808,7 @@ function ensureStore(app) {
     // AUTOINCREMENT, not a plain rowid: a pruned seq must never be handed out
     // again, or a client holding an old cursor would skip the new event.
     "CREATE TABLE IF NOT EXISTS _a2app_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, body TEXT NOT NULL)",
+    // Keyed by who asked, for what, and the key they were given (rules.approvalEntry).
     "CREATE TABLE IF NOT EXISTS _a2app_approvals (key TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _a2app_idempotency (scope TEXT NOT NULL, key TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (scope, key))",
     // Credentials are found by the SHA-256 of their token, never the token.
@@ -839,11 +852,15 @@ function ensureStore(app) {
 
 /* ------------------------------------------------------------- envelopes */
 
-function fail(e, status, code, message, extra) {
+function envelope(code, message, extra) {
   const body = { a2app: true, ok: false, code: code, message: message };
   const more = extra || {};
   for (const k in more) if (Object.prototype.hasOwnProperty.call(more, k)) body[k] = more[k];
-  return e.json(status, body);
+  return body;
+}
+
+function fail(e, status, code, message, extra) {
+  return e.json(status, envelope(code, message, extra));
 }
 
 /** The request body as plain JS. PocketBase hands it over as a Go map; a JSON
@@ -884,6 +901,14 @@ function readDeclaredOperations() {
   } catch (_e) {
     return [];
   }
+}
+
+/** The declaration an operation's name means, or null. One answer for whatever
+ *  asks, so what a call is judged by is what it runs. */
+function declaredOperation(decls, name) {
+  let decl = null;
+  for (let i = 0; i < decls.length; i++) if (decls[i].name === name) decl = decls[i];
+  return decl;
 }
 
 /** The app-owned seam: `pb/pb_hooks/operations.js` exports `{ events, runners,
@@ -962,6 +987,8 @@ function inconsistentAppPart(e, problems) {
  *               evil.com whose DNS re-resolves to 127.0.0.1 is same-origin as
  *               far as the browser knows and sends no Origin on a GET; its
  *               Host header still says evil.com.
+ *   app         X-A2App-App, when the caller says which app it means: a call
+ *               for another app is refused (spec/v0_2/transports.md §5).
  *   origin      a foreign browser origin is refused.
  *   credential  X-A2App-Token, found by its SHA-256: unknown, revoked (or its
  *               task is over), expired, then whether its person may still act.
@@ -1027,8 +1054,12 @@ function presentedToken(e) {
  * account it acts for (null for the owner) and its effective scopes.
  */
 function credentialOf(e, env) {
+  return credentialFor(presentedToken(e), env);
+}
+
+/** The same for a token, however it was presented ("": none was). */
+function credentialFor(token, env) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
-  const token = presentedToken(e);
   if (token === "") return null;
   const db = $app.db();
   const grant = grantByTokenHash(db, $security.sha256(token));
@@ -1173,9 +1204,11 @@ function managerOf(e, write) {
  * checks; the accounts migration turns off sign-in on `users`, so the
  * adapter's session is the only way in.
  *
- * The adapter's own routes get the host and origin checks here too (identity
- * and describe would otherwise answer a rebound Host); their handlers decide
- * the caller with `authorize`. The static View passes untouched.
+ * The adapter's own routes get the host, app and origin checks here too
+ * (identity and describe would otherwise answer a rebound Host); their handlers
+ * decide the caller with `authorize`. The static View passes untouched. The MCP
+ * endpoint is one of them, so the `Authorization` a harness sends there is never
+ * taken for a PocketBase login: only `mcp` reads it, as an A2App credential.
  *
  * This middleware wraps the whole request, so a realtime connection holds a
  * hook runtime for as long as it is open; pb-serve.mjs sizes the pool for it.
@@ -1197,7 +1230,7 @@ function nativeGate(e) {
   else if (path === "/api/_a2app" || path.indexOf("/api/_a2app/") === 0 || path.indexOf("/api/ops/") === 0 || path === rules.AUTH.ACCOUNT_URL) kind = "adapter";
   if (kind === null) return e.next();
 
-  const early = refuseHost(e) || (originOf(e) === "foreign" ? FOREIGN_ORIGIN : null);
+  const early = refuseHost(e) || refuseApp(e, path) || (originOf(e) === "foreign" ? FOREIGN_ORIGIN : null);
   if (early) return failWith(e, early);
   if (kind === "adapter" || kind === "auth") return e.next();
 
@@ -1313,6 +1346,19 @@ function refuseHost(e) {
   const pub = publicOrigin();
   if (isLoopbackName(name) || (pub !== "" && name === hostnameOf(pub.slice(pub.indexOf("//") + 2)))) return null;
   return refusal(403, "forbidden_host", `Refused: this app answers only on its own host, not "${host}".`);
+}
+
+/** A refusal if the caller says it means another app (X-A2App-App), else null.
+ *  Identity answers whatever is named, since it is how a caller learns the id;
+ *  the account page is a person's, not the protocol's. */
+function refuseApp(e, path) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const meant = header(e, "X-A2App-App");
+  if (meant === "" || path === "/api/_a2app" || path === rules.AUTH.ACCOUNT_URL) return null;
+  const manifest = readManifest();
+  const actual = manifest && typeof manifest.id === "string" ? manifest.id : "";
+  if (meant === actual) return null;
+  return refusal(409, "app_mismatch", `This call is for app "${meant}", and the app here is "${actual}".`, { expected: meant, actual: actual });
 }
 
 /** "none" (a program, or a same-origin GET), "own" (this app's View) or "foreign".
@@ -1588,7 +1634,8 @@ function trigger(type, payload, capability, txApp) {
 
 /**
  * POST /api/ops/{name}: guard the arguments, gate a destructive call behind an
- * approval key, then run the app's own runner from `pb/pb_hooks/operations.js`.
+ * approval key (spec/v0_2/approvals.md), then run the app's own runner from
+ * `pb/pb_hooks/operations.js`.
  *
  * The runner runs inside ONE transaction with everything it writes — records
  * through `a2app.app`, tasks through `a2app.trigger` — so an operation either
@@ -1598,8 +1645,7 @@ function trigger(type, payload, capability, txApp) {
 function runOperation(e, name) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   const decls = readDeclaredOperations();
-  let decl = null;
-  for (let i = 0; i < decls.length; i++) if (decls[i].name === name) decl = decls[i];
+  const decl = declaredOperation(decls, name);
   if (!decl) return fail(e, 404, "unknown_operation", `No declared operation "${name}".`);
 
   const ctx = authorize(e, { scope: `op:${name}`, isWrite: decl.readOnly !== true });
@@ -1624,43 +1670,34 @@ function runOperation(e, name) {
   const idemScope = `op:${name}`;
   if (idemKey !== "" && idempotencySeen($app.db(), idemScope, idemKey)) return duplicateRequest(e, name);
 
-  if (decl.destructive) {
-    const key = $security.sha256(rules.approvalText(name, args));
-    const provided = header(e, "X-A2App-Approval") || header(e, "X-LUI-Approval");
-    const nowMs = Date.now();
-    if (provided === "") {
-      $app.runInTransaction((tx) => {
-        tx.db().newQuery("DELETE FROM _a2app_approvals WHERE expires < {:now}").bind({ now: nowMs }).execute();
-        tx.db().newQuery("INSERT OR REPLACE INTO _a2app_approvals (key, expires) VALUES ({:key}, {:expires})")
-          .bind({ key: key, expires: nowMs + rules.QUEUE.APPROVAL_TTL_MS })
-          .execute();
-      });
-      return fail(e, 428, "approval_required", `Operation "${name}" is destructive and requires approval.`, { approvalKey: key });
-    }
-    let consumed = false;
-    if (provided === key) {
-      $app.runInTransaction((tx) => {
-        const held = rows(tx.db(), "SELECT expires FROM _a2app_approvals WHERE key = {:key}", { key: key }, { expires: 0 });
-        if (held.length === 0) return;
-        tx.db().newQuery("DELETE FROM _a2app_approvals WHERE key = {:key}").bind({ key: key }).execute();
-        consumed = held[0].expires >= nowMs;
-      });
-    }
-    if (!consumed) {
-      return fail(e, 428, "approval_required", "Approval key does not match this exact call (or has expired).", { approvalKey: key });
-    }
-  }
-
   const code = appCode();
   if (code.problem !== null) {
     return fail(e, 500, "operation_failed", `pb/pb_hooks/operations.js could not be loaded: ${code.problem}`);
   }
   const runner = code.runners[name];
-  if (typeof runner !== "function") {
-    return fail(e, 501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
-  }
+  if (typeof runner !== "function") return noRunner(e, name);
   const manifest = readManifest();
   const env = { events: code.events, appId: manifest && manifest.id ? String(manifest.id) : "" };
+
+  // Approval: a destructive operation needs the key for this exact call, and for
+  // what the app says the call would do now.
+  if (decl.destructive) {
+    let preview = null;
+    if (decl.preview !== undefined) {
+      const problems = rules.appPartProblems(null, decls);
+      if (problems.length > 0) return inconsistentAppPart(e, problems);
+      const target = declaredOperation(decls, decl.preview);
+      const previewer = code.runners[decl.preview];
+      if (typeof previewer !== "function") return noRunner(e, decl.preview);
+      const shown = runPreview(previewer, rules.previewArgs(target, args), ctx, env);
+      // What cannot be previewed is not run: the person would be approving blind.
+      if (shown.thrown) return runnerFailed(e, shown.thrown, `The preview of "${name}" threw`);
+      preview = { operation: decl.preview, result: shown.result };
+    }
+    const presented = header(e, "X-A2App-Approval") || header(e, "X-LUI-Approval");
+    const refused = judgeApproval(name, args, ctx, presented, preview);
+    if (refused !== null) return fail(e, 428, "approval_required", refused.message, refused.extra);
+  }
 
   // A JS exception crossing runInTransaction comes back as a Go error and loses
   // its fields, so the runner's own failure is caught inside and carried out.
@@ -1681,25 +1718,8 @@ function runOperation(e, name) {
           .bind({ scope: idemScope, key: idemKey, now: Date.now() })
           .execute();
       }
-      const a2app = {
-        app: tx,
-        // The caller is who asked for the work, so the agent that takes the
-        // task acts as them (spec/v0_2/auth.md §6).
-        trigger: (type, payload, capability) => triggerWith(tx, env, type, payload, capability, ctx.principal),
-        task: (id) => {
-          const found = loadTask(tx.db(), String(id));
-          if (!found) return null;
-          // A claim abandoned since the last poll is settled here, so a dead
-          // run is not reported as open. (sweep() would open a second
-          // transaction and wait on this one forever.)
-          const swept = rules.sweepTask(found, Date.now(), rules.QUEUE.TASK_TIMEOUT_MS, rules.QUEUE.TASK_MAX_DELIVERIES);
-          if (swept) saveTask(tx.db(), swept);
-          return rules.taskWire(swept || found);
-        },
-        error: operationError,
-      };
       try {
-        result = runner(args, ctx, a2app);
+        result = runner(args, ctx, runnerHandle(tx, ctx, env));
       } catch (err) {
         thrown = err;
         throw new Error("a2app: rolled back");
@@ -1709,16 +1729,93 @@ function runOperation(e, name) {
     if (thrown === null) thrown = err;
   }
   if (duplicate) return duplicateRequest(e, name);
-  if (thrown !== null) {
-    if (thrown && thrown.a2appOperationError) {
-      return fail(e, thrown.status, thrown.code, thrown.message, thrown.extra);
-    }
-    return fail(e, 500, "operation_failed", `Operation "${name}" threw: ${thrown && thrown.message ? thrown.message : String(thrown)}`);
+  if (thrown !== null) return runnerFailed(e, thrown, `Operation "${name}" threw`);
+  return e.json(200, { a2app: true, ok: true, operation: name, result: rules.plainJson(result) });
+}
+
+/** What a runner is handed, inside its transaction. */
+function runnerHandle(tx, ctx, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  return {
+    app: tx,
+    // The caller is who asked for the work, so the agent that takes the
+    // task acts as them (spec/v0_2/auth.md §6).
+    trigger: (type, payload, capability) => triggerWith(tx, env, type, payload, capability, ctx.principal),
+    task: (id) => {
+      const found = loadTask(tx.db(), String(id));
+      if (!found) return null;
+      // A claim abandoned since the last poll is settled here, so a dead
+      // run is not reported as open. (sweep() would open a second
+      // transaction and wait on this one forever.)
+      const swept = rules.sweepTask(found, Date.now(), rules.QUEUE.TASK_TIMEOUT_MS, rules.QUEUE.TASK_MAX_DELIVERIES);
+      if (swept) saveTask(tx.db(), swept);
+      return rules.taskWire(swept || found);
+    },
+    error: operationError,
+  };
+}
+
+/**
+ * Run the operation a destructive one names as its preview, as the caller, so it
+ * shows what this caller's call would do. It needs no scope or approval of its
+ * own, and no idempotency key applies: it is part of asking. Its transaction is
+ * always rolled back, because nobody has approved anything yet.
+ *
+ * `{ result }` as plain JSON, or `{ thrown }`.
+ */
+function runPreview(runner, args, ctx, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  let outcome = null;
+  try {
+    $app.runInTransaction((tx) => {
+      try {
+        outcome = { result: rules.plainJson(runner(args, ctx, runnerHandle(tx, ctx, env))) };
+      } catch (err) {
+        outcome = { thrown: err || new Error("no reason given") };
+      }
+      throw new Error("a2app: rolled back");
+    });
+  } catch (err) {
+    if (outcome === null) outcome = { thrown: err };
   }
-  return e.json(200, {
-    a2app: true, ok: true, operation: name,
-    result: result === undefined ? null : JSON.parse(JSON.stringify(result)),
+  return outcome;
+}
+
+/**
+ * Judge one destructive call: null to run it, or the refusal to send.
+ *
+ * Every refusal carries a key that works, issued to this caller: one that did
+ * not would send a caller that retries with it round for ever. A key that is
+ * presented is spent, whether it runs the call or not, and one read-modify-write
+ * does both, so of two calls presenting it at once only one is run.
+ */
+function judgeApproval(name, args, ctx, presented, preview) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const call = $security.sha256(rules.approvalText(name, args, null));
+  const key = preview === null ? call : $security.sha256(rules.approvalText(name, args, preview));
+  const nowMs = Date.now();
+  let reason = null;
+  $app.runInTransaction((tx) => {
+    const db = tx.db();
+    db.newQuery("DELETE FROM _a2app_approvals WHERE expires < {:now}").bind({ now: nowMs }).execute();
+    const held = presented !== "" && deleteRow(db, "_a2app_approvals", rules.approvalEntry(ctx, call, presented)) === 1;
+    reason = rules.approvalReason(presented, key, held);
+    if (reason === null) return;
+    db.newQuery("INSERT OR REPLACE INTO _a2app_approvals (key, expires) VALUES ({:key}, {:expires})")
+      .bind({ key: rules.approvalEntry(ctx, call, key), expires: nowMs + rules.QUEUE.APPROVAL_TTL_MS })
+      .execute();
   });
+  return reason === null ? null : rules.approvalRefusal(name, reason, key, preview);
+}
+
+function noRunner(e, name) {
+  return fail(e, 501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
+}
+
+/** A runner's own refusal, or the error it threw. */
+function runnerFailed(e, thrown, what) {
+  if (thrown && thrown.a2appOperationError) return fail(e, thrown.status, thrown.code, thrown.message, thrown.extra);
+  return fail(e, 500, "operation_failed", `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`);
 }
 
 /** How long an operation's Idempotency-Key is remembered. A retry comes within
@@ -1898,6 +1995,119 @@ function whoami(e) {
     expiresAt: caller.grant ? caller.grant.expiresAt : null,
     scopes: scopes.slice().sort(),
   });
+}
+
+/* ------------------------------------------------------------------- MCP */
+
+/*
+ * The app's MCP endpoint (spec/v0_2/transports.md §6). The protocol is in
+ * `_a2app_mcp.js`; here is what it needs of this runtime, and one decision:
+ *
+ * EVERY TOOL CALL IS A REQUEST TO THE APP'S OWN ADDRESS (`loopback`). The other
+ * adapters hand a tool call to their router in process. This one has no router
+ * to hand it to: PocketBase serves records itself, behind the middleware
+ * (`nativeGate`) and the record hooks (`guard`, `deleteGuard`), none of which a
+ * handler can call. The adapter's own routes could be called as functions, but
+ * they answer by writing to the request they were given, and a second way in
+ * would be a second set of rules to keep. So every tool takes the one path every
+ * HTTP caller takes, and its answer is the JSON that caller would get.
+ *
+ * A nested request cannot starve: while it waits, the outer one holds hook
+ * runtimes, and PocketBase builds one more when its pool is empty rather than
+ * making a request wait for one (pb-serve.mjs sizes the pool). Nothing is sent
+ * from inside a transaction, so the write lock is never held across it either.
+ *
+ * It cannot leave the app: the address is the one pb-serve.mjs bound (never the
+ * caller's Host), and the path is fixed text with each value escaped as one
+ * segment (`segment` in _a2app_mcp.js). Both matter because $http.send follows
+ * redirects, credential and all: PocketBase redirects a path holding `..` or
+ * `//`, and no path made here holds one.
+ */
+
+const NO_ROUTE = "No such route. Operations are invoked with POST /api/ops/<name>; GET /api/_a2app/describe lists them.";
+
+/** How long a tool call may take. An operation's runner may be slow; a request
+ *  nothing answers must still end. */
+const LOOPBACK_TIMEOUT_SECONDS = 300;
+
+/** The app's own address, as pb-serve.mjs bound it: a loopback name, which is a
+ *  Host the app answers to. "" where it listens on one other address only, or
+ *  was not started by that launcher: the app can't call itself there. */
+function selfUrl() {
+  return String($os.getenv("A2APP_SELF_URL") || "");
+}
+
+/** The declared order, without MCP where this app cannot serve it. */
+function servedTransports(manifest) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  return rules.transportsOf(manifest.transports).filter((t) => t !== "mcp" || selfUrl() !== "");
+}
+
+/** POST /api/_a2app/mcp/{app id} (any other method: 405). */
+function mcp(e, named) {
+  const binding = require(`${__hooks}/_a2app_mcp.js`);
+  const manifest = readManifest();
+  if (manifest === null || typeof manifest.id !== "string" || servedTransports(manifest).indexOf("mcp") === -1) {
+    return fail(e, 404, "not_found", NO_ROUTE);
+  }
+  const reply = binding.answer(
+    {
+      appId: manifest.id,
+      appName: manifest.name,
+      adapterVersion: A2APP.ADAPTER_VERSION,
+      identity: identityDoc,
+      modules: () => (manifest.modules || []).map((m) => m.name),
+      operationReadOnly: (name) => {
+        const decl = declaredOperation(readDeclaredOperations(), name);
+        return decl ? decl.readOnly === true : null;
+      },
+      // A credential that is not good is refused at once, as on every other
+      // route; on an app with accounts, so is having none. Elsewhere a caller
+      // with no credential reads, and its writes meet their own refusal.
+      refusal: (token) => {
+        const env = accessEnv();
+        const presented = credentialFor(token, env);
+        let r = presented === null ? null : presented.refusal || null;
+        if (presented === null && env.multiUser) r = refusal(401, "agent_token_required", "This app needs a credential.", { how: CREDENTIAL_HINT });
+        return r === null ? null : { status: r.status, json: envelope(r.code, r.message, r.extra) };
+      },
+      send: loopback,
+    },
+    { method: String(e.request.method).toUpperCase(), named: named, headers: plainHeaders(e), text: readerToString(e.request.body) },
+  );
+  const headers = reply.headers || {};
+  for (const name in headers) e.response.header().set(name, headers[name]);
+  return reply.json === undefined ? e.noContent(reply.status) : e.json(reply.status, reply.json);
+}
+
+/** One request to the app's own routes: `{ status, text }`, the text being the
+ *  JSON it answered. */
+function loopback(method, path, headers, body) {
+  const res = $http.send({
+    method: method,
+    url: selfUrl() + path,
+    headers: headers,
+    body: body === undefined ? "" : body,
+    timeout: LOOPBACK_TIMEOUT_SECONDS,
+  });
+  const text = toString(res.body).trim();
+  // An answer with no body (a deleted record's) is JSON's null, which is what
+  // the HTTP clients make of it too.
+  if (text === "") return { status: res.statusCode, text: "null" };
+  // Not the adapter's: where no route takes the path, PocketBase answers with
+  // the View's own page.
+  const type = String((res.headers["Content-Type"] || [])[0] || "");
+  if (type.indexOf("application/json") !== 0) return { status: 404, json: envelope("not_found", NO_ROUTE) };
+  return { status: res.statusCode, text: text };
+}
+
+/** The request's headers by lower-case name; one sent more than once is joined,
+ *  so no reader is left to choose which of them was meant. */
+function plainHeaders(e) {
+  const sent = JSON.parse(toString(e.request.header));
+  const out = {};
+  for (const name in sent) out[name.toLowerCase()] = sent[name].join(", ");
+  return out;
 }
 
 /* -------------------------------------------------------------- accounts */
@@ -2487,7 +2697,7 @@ module.exports = {
   ensureStore: ensureStore, runOperation: runOperation, trigger: trigger,
   listTasks: listTasks, getTask: getTask, taskAction: taskAction,
   listEvents: listEvents, context: context, operationMethod: operationMethod,
-  whoami: whoami,
+  whoami: whoami, mcp: mcp,
   session: session, createInvite: createInvite, invite: invite, users: users,
   listCredentials: listCredentials, issueCredential: issueCredential, revokeCredential: revokeCredential,
   startDevice: startDevice, reviewDevice: reviewDevice, decideDevice: decideDevice, pollDevice: pollDevice,

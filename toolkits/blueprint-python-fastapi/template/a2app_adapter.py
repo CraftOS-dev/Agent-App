@@ -2348,7 +2348,13 @@ def _named(raw: str) -> str:
 
 
 def _path_segment(raw: str) -> str:
-    """The path segment that names it: the router decodes it to just that name."""
+    """A value as one path segment, exactly as given: an id, an entity or an
+    operation is what the app calls it, and `p%41` is not `pA`."""
+    return encode_uri_component(raw)
+
+
+def _place_segment(raw: str) -> str:
+    """A segment of a describe path, which a `next` move may write escaped."""
     return encode_uri_component(_named(raw))
 
 
@@ -2411,7 +2417,7 @@ class _McpEndpoint:
         segments = [s for s in head.split("/") if s != ""]
         if segments[:1] == ["describe"] and not any(m["name"] == "describe" for m in self.app.modules):
             segments = segments[1:]
-        return "/".join(_path_segment(s) for s in segments), rest[:1] == ["all=true"]
+        return "/".join(_place_segment(s) for s in segments), rest[:1] == ["all=true"]
 
     def _call_tool(self, name: str, args: dict, headers: dict):
         records = f"/api/collections/{_path_segment(args.get('entity') or '')}/records"
@@ -2441,7 +2447,7 @@ class _McpEndpoint:
         if name == "query_operation":
             # Marked read-only to the harness, so it may run unasked: held to it,
             # by the name the router will run.
-            operation = _named(args["operation"])
+            operation = args["operation"]
             decl = self.app.op_by_name.get(operation)
             if decl is not None and decl.get("readOnly") is not True:
                 return self.app._err(400, "not_read_only", f'"{operation}" is not declared read-only: run_operation runs it.')
@@ -5808,7 +5814,7 @@ def _selftest() -> int:
     named_so = desk(modules=[{"name": "desk"}, {"name": "describe"}])
     check("…a module called `describe` is one", tool(named_so, "describe", {"path": "describe"})[1]["path"], "describe")
     check("an id that would leave its place does not", [tool(mcp, "get_record", {"entity": "notes", "id": i})[1]["message"] for i in ("../../../api/ops/wipe", "a%2Fb")],
-          ['No notes record "../../../api/ops/wipe".', 'No notes record "a/b".'])
+          ['No notes record "../../../api/ops/wipe".', 'No notes record "a%2Fb".'])
     check("list_records", [tool(mcp, "list_records", {"entity": "notes", "filter": 'title = "First"', "sort": "-title", "page": 1.0, "perPage": 5})[1][k] for k in ("totalItems", "page", "perPage")], [1, 1, 5])
     bad_fields = {"title": "x", "kind": "chore", "due": "tomorrow", "nope": 1}
     guarded = tool(mcp, "create_record", {"entity": "notes", "fields": bad_fields}, "tok")
@@ -5839,17 +5845,17 @@ def _selftest() -> int:
     stamped = {"operation": "stamp", "args": {"note": "n1"}}
     check("…and no other: a harness may run it unasked", [tool(mcp, "query_operation", stamped, "tok")[1]["code"], len(desk_ran)], ["not_read_only", 1])
     check("…nor one the app never declared", tool(mcp, "query_operation", {"operation": "nope"}, "tok")[1]["code"], "unknown_operation")
-    # An escaped name is the operation the router would run, so it is judged as that.
+    # An escaped name is another name, which nothing has: what is judged is what would run.
     held_keys = dict(mcp.store.approvals)
     check(
         "…nor one whose name is escaped, however often",
         [tool(mcp, "query_operation", {"operation": o, "args": a}, "tok")[1]["code"] for o, a in (
             ("%77ipe", {}), ("st%61mp", {"note": "n1"}), ("%73%74%61%6D%70", {"note": "n1"}), ("st%2561mp", {"note": "n1"}), ("st%61mp%", {"note": "n1"}))]
         + [len(desk_ran)],
-        ["not_read_only"] * 3 + ["unknown_operation"] * 2 + [1],
+        ["unknown_operation"] * 5 + [1],
     )
     check("…and no approval was asked for", mcp.store.approvals, held_keys)
-    check("…while a read-only one runs by either", [tool(mcp, "query_operation", {"operation": o}, "reader")[0] for o in ("count", "c%6Funt")], [False, False])
+    check("…and a read-only one runs by its own name only", [tool(mcp, "query_operation", {"operation": o}, "reader")[0] for o in ("count", "c%6Funt")], [False, True])
     check("run_operation, its parameters guarded", [tool(mcp, "run_operation", stamped, "tok")[1]["ok"], tool(mcp, "run_operation", {"operation": "stamp"}, "tok")[1]["code"]], [True, "missing_required"])
     wipe = {"operation": "wipe", "args": {"reason": "spring"}}
     wants = tool(mcp, "run_operation", wipe, "tok")

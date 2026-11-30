@@ -2396,9 +2396,15 @@ module A2appAdapter
         Js.decode_uri_component(raw) || raw
       end
 
-      # …as one path segment.
-      def segment(raw)
+      # A segment of a describe path, which a `next` move may write escaped.
+      def place_segment(raw)
         Js.encode_uri_component(named(raw))
+      end
+
+      # A value as one path segment, exactly as given: an id, an entity or an
+      # operation is what the app calls it, and `p%41` is not `pA`.
+      def segment(raw)
+        Js.encode_uri_component(raw)
       end
 
       # A string that is not empty, or nil.
@@ -2620,7 +2626,7 @@ module A2appAdapter
       head, query = raw.split("?", -1)
       segments = head.to_s.split("/").reject(&:empty?)
       segments.shift if segments[0] == "describe" && !@modules.call.include?("describe")
-      [segments.map { |s| self.class.segment(s) }.join("/"), query == "all=true"]
+      [segments.map { |s| self.class.place_segment(s) }.join("/"), query == "all=true"]
     end
 
     def call_tool(name, args, headers)
@@ -2653,7 +2659,7 @@ module A2appAdapter
         # The name the route will look up, not the one that was written: judged
         # on anything else, an encoded name would be run without being
         # read-only.
-        operation = self.class.named(args["operation"])
+        operation = args["operation"]
         # Marked read-only to the harness, so it may run unasked: held to it.
         if @operation_read_only.call(operation) == false
           return @err.call(400, "not_read_only", "\"#{operation}\" is not declared read-only: run_operation runs it.")
@@ -6069,12 +6075,12 @@ module A2appAdapter
                [tool.call("query_operation", { "operation" => "list-done" })[1]["result"],
                 told.call("query_operation", { "operation" => "wipe" }), told.call("query_operation", { "operation" => "nope" }), ran],
                [{ "tasks" => [{ "id" => "a", "title" => "A" }] }, "not_read_only", "unknown_operation", []])
-    check.call("…judging the operation the route will run, whatever way its name is written",
+    check.call("…and an escaped name is another name, which nothing has",
                [%w[w%69pe %77ipe %74ouch clear%2Ddone].map { |name| tool.call("query_operation", { "operation" => name })[1].values_at("code", "message") },
                 told.call("query_operation", { "operation" => "w%2569pe" }), told.call("query_operation", { "operation" => "wipe%" }), ran,
                 tool.call("query_operation", { "operation" => "list%2Ddone" })[0]],
-               [%w[wipe wipe touch clear-done].map { |name| ["not_read_only", "\"#{name}\" is not declared read-only: run_operation runs it."] },
-                "unknown_operation", "unknown_operation", [], false])
+               [%w[w%69pe %77ipe %74ouch clear%2Ddone].map { |name| ["unknown_operation", "No declared operation \"#{name}\"."] },
+                "unknown_operation", "unknown_operation", [], true])
     wants = { "operation" => "wipe", "args" => { "reason" => "spring" } }
     key = tool.call("run_operation", wants)[1]["approvalKey"]
     check.call("a destructive operation asks with the key HTTP gives, and a header does not approve it",

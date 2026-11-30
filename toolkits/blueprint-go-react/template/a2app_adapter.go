@@ -6906,9 +6906,14 @@ func mcpSegmentName(raw string) string {
 	return raw
 }
 
-// mcpSegment is that as one path segment: whatever it holds, it stays one, so
-// no argument reaches another route.
-func mcpSegment(raw string) string { return encodeURIComponent(mcpSegmentName(raw)) }
+// mcpPlaceSegment is a segment of a describe path, which a next move may write
+// escaped.
+func mcpPlaceSegment(raw string) string { return encodeURIComponent(mcpSegmentName(raw)) }
+
+// mcpSegment is a value as one path segment, exactly as given: an id, an entity
+// or an operation is what the app calls it, and p%41 is not pA. Whatever it
+// holds, it stays one segment, so no argument reaches another route.
+func mcpSegment(raw string) string { return encodeURIComponent(raw) }
 
 func mcpError(status int, id any, code int, message string, data M) (int, M, map[string]string) {
 	failure := M{"code": code, "message": message}
@@ -7227,7 +7232,7 @@ func (c mcpCall) run(tool string) (int, M) {
 	case "query_operation":
 		// Marked read-only to the harness, so it may run unasked: held to it, by
 		// the name the request it makes will carry (an encoded one included).
-		if decl, known := c.adapter.opByName[mcpSegmentName(c.text("operation"))]; known && !getBool(decl, "readOnly") {
+		if decl, known := c.adapter.opByName[c.text("operation")]; known && !getBool(decl, "readOnly") {
 			return errEnv(400, "not_read_only", `"`+c.text("operation")+`" is not declared read-only: run_operation runs it.`, nil)
 		}
 		args, keys := c.object("args")
@@ -7265,7 +7270,7 @@ func (c mcpCall) describePath(raw string) (path string, all bool) {
 		}
 	}
 	for i, s := range segments {
-		segments[i] = mcpSegment(s)
+		segments[i] = mcpPlaceSegment(s)
 	}
 	return strings.Join(segments, "/"), len(parts) > 1 && parts[1] == "all=true"
 }
@@ -8511,7 +8516,7 @@ func selftest() int {
 		// Operations and approval.
 		check("query_operation runs a read-only one", answerOf(tool(app, "query_operation", `{"operation":"count"}`, reader))["result"], M{"count": 1.0})
 		check("…and no other: a harness may run it unasked", ofTool(tool(app, "query_operation", `{"operation":"stamp-it","args":{"note":"n1"}}`, adminBearer)), "not_read_only")
-		check("…its name encoded or not", ofTool(tool(app, "query_operation", `{"operation":"stamp%2Dit","args":{"note":"n1"}}`, adminBearer)), "not_read_only")
+		check("…and an escaped name is another name", ofTool(tool(app, "query_operation", `{"operation":"stamp%2Dit","args":{"note":"n1"}}`, adminBearer)), "unknown_operation")
 		check("…nor one the app never declared", ofTool(tool(app, "query_operation", `{"operation":"nope"}`, adminBearer)), "unknown_operation")
 		check("…and none of them ran", ranOps, []string{})
 		check("run_operation", answerOf(tool(app, "run_operation", `{"operation":"stamp-it","args":{"note":"n1"}}`, adminBearer))["ok"], true)

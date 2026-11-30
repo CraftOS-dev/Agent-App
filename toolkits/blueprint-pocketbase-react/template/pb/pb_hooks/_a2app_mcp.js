@@ -426,7 +426,7 @@ function answer(deps, req) {
   const isLimited = (headers) => {
     if (!headers["x-a2app-token"]) return false;
     const who = send(headers, "GET", "/api/_a2app/whoami");
-    return who.status < 300 && who.json.limited === true;
+    return who.status < 300 && JSON.parse(who.text).limited === true;
   };
 
   function err(status, code, message, extra) {

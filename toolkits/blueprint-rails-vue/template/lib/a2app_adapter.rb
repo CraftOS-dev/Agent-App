@@ -2376,9 +2376,14 @@ module A2appAdapter
         kept
       end
 
-      # A path segment from a caller who may have encoded it already.
+      # A name from a caller who may have encoded it already.
+      def named(raw)
+        Js.decode_uri_component(raw) || raw
+      end
+
+      # …as one path segment.
       def segment(raw)
-        Js.encode_uri_component(Js.decode_uri_component(raw) || raw)
+        Js.encode_uri_component(named(raw))
       end
 
       # A string that is not empty, or nil.
@@ -2438,8 +2443,8 @@ module A2appAdapter
     # for a path that is not the endpoint's. Header names are lower-case.
     def call(method, path, headers, body)
       return nil unless path.start_with?("#{PREFIX}/")
-      named = Js.decode_uri_component(path[(PREFIX.length + 1)..])
-      return nil if named.nil?
+      addressed = Js.decode_uri_component(path[(PREFIX.length + 1)..])
+      return nil if addressed.nil?
       if @foreign_origin.call(headers)
         return @err.call(403, "forbidden_origin", "Refused: request Origin is not this app's own.")
       end
@@ -2452,10 +2457,10 @@ module A2appAdapter
       id = body.is_a?(Hash) ? body["id"] : nil
       # The pin, before anything is read or run: the client's address says
       # which app it was given for.
-      if named != @app_id
+      if addressed != @app_id
         mismatch = @err.call(
-          409, ERROR_CODES["APP_MISMATCH"], "This address is for app \"#{named}\", and the app here is \"#{@app_id}\".",
-          "expected" => named, "actual" => @app_id
+          409, ERROR_CODES["APP_MISMATCH"], "This address is for app \"#{addressed}\", and the app here is \"#{@app_id}\".",
+          "expected" => addressed, "actual" => @app_id
         )[1]
         return rpc_error(409, id, APP_MISMATCH, mismatch["message"], mismatch)
       end
@@ -2629,12 +2634,15 @@ module A2appAdapter
       when "delete_record"
         send_request(headers, "DELETE", record)
       when "query_operation"
-        operation = args["operation"]
+        # The name the route will look up, not the one that was written: judged
+        # on anything else, an encoded name would be run without being
+        # read-only.
+        operation = self.class.named(args["operation"])
         # Marked read-only to the harness, so it may run unasked: held to it.
         if @operation_read_only.call(operation) == false
           return @err.call(400, "not_read_only", "\"#{operation}\" is not declared read-only: run_operation runs it.")
         end
-        send_request(headers, "POST", "/api/ops/#{segment.call(operation)}", body: args["args"] || {})
+        send_request(headers, "POST", "/api/ops/#{Js.encode_uri_component(operation)}", body: args["args"] || {})
       when "run_operation"
         send_request(headers, "POST", "/api/ops/#{segment.call(args["operation"])}", body: args["args"] || {},
                      extra: keyed.merge("x-a2app-approval" => str.call(args["approval"])))
@@ -6029,6 +6037,12 @@ module A2appAdapter
                [tool.call("query_operation", { "operation" => "list-done" })[1]["result"],
                 told.call("query_operation", { "operation" => "wipe" }), told.call("query_operation", { "operation" => "nope" }), ran],
                [{ "tasks" => [{ "id" => "a", "title" => "A" }] }, "not_read_only", "unknown_operation", []])
+    check.call("…judging the operation the route will run, whatever way its name is written",
+               [%w[w%69pe %77ipe %74ouch clear%2Ddone].map { |name| tool.call("query_operation", { "operation" => name })[1].values_at("code", "message") },
+                told.call("query_operation", { "operation" => "w%2569pe" }), told.call("query_operation", { "operation" => "wipe%" }), ran,
+                tool.call("query_operation", { "operation" => "list%2Ddone" })[0]],
+               [%w[wipe wipe touch clear-done].map { |name| ["not_read_only", "\"#{name}\" is not declared read-only: run_operation runs it."] },
+                "unknown_operation", "unknown_operation", [], false])
     wants = { "operation" => "wipe", "args" => { "reason" => "spring" } }
     key = tool.call("run_operation", wants)[1]["approvalKey"]
     check.call("a destructive operation asks with the key HTTP gives, and a header does not approve it",

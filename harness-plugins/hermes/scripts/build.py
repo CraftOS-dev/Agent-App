@@ -34,6 +34,7 @@ RUNTIME_FILES = (
     "plugin.yaml",
     "__init__.py",
     "engine.py",
+    "wire.py",
     "webui_backend.py",
     "README.md",
     "dashboard/manifest.json",

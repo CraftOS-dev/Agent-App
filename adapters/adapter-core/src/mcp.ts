@@ -24,7 +24,8 @@
  * session. No SDK: the surface is a dozen messages, and an adapter's dependencies
  * are every app's dependencies.
  */
-import { AGENT_TEXT, boundAppText } from "./agentText.js";
+import type { Transport } from "@a2app/rules";
+import { AGENT_TEXT, boundAppText, transportOrderText } from "./agentText.js";
 import type { A2AppReply, A2AppRequest } from "./types.js";
 
 /** Where the endpoint lives; the app's id is the next segment. */
@@ -67,6 +68,8 @@ export interface McpDeps {
   adapterVersion: string;
   /** the identity document, for `whoami` */
   identity: () => Record<string, unknown>;
+  /** the order the app asks agents to try (spec §2) */
+  transports: readonly Transport[];
   modules: () => string[];
   /** the adapter's router: where every tool call goes */
   route: (req: A2AppRequest) => Promise<A2AppReply | null>;
@@ -291,7 +294,7 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
   const name = boundAppText(deps.appName, NAME_MAX) ?? deps.appId;
   const serverInfo = { name, version: deps.adapterVersion };
   const capabilities = { tools: {} };
-  const instructions = AGENT_TEXT.mcpInstructions;
+  const instructions = `${AGENT_TEXT.mcpInstructions} ${transportOrderText(deps.transports)}`;
 
   const rpcError = (status: number, id: unknown, code: number, message: string, data?: Json): A2AppReply => ({
     status,
@@ -377,13 +380,13 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
         const caller = await send(headers, "GET", "/api/_a2app/whoami");
         if (caller.status >= 300) return caller;
         const viewing = await send(headers, "GET", "/api/_a2app/context");
-        const { app, protocol, schemaVersion, serverNow, serverTzOffsetMinutes, authMode } = deps.identity();
+        const { app, protocol, schemaVersion, serverNow, serverTzOffsetMinutes, authMode, transports } = deps.identity();
         const { view, selected } = (viewing.status < 300 ? viewing.json : {}) as Json;
         return {
           status: 200,
           json: {
             ...(caller.json as Json),
-            app, protocol, schemaVersion, serverNow, serverTzOffsetMinutes, authMode,
+            app, protocol, schemaVersion, serverNow, serverTzOffsetMinutes, authMode, transports,
             context: viewing.status < 300 ? { view, selected } : null,
           },
         };

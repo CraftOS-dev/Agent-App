@@ -178,7 +178,7 @@ RENEW_HINT = (
 # The default `how` on a `401 agent_token_required` (adapter-core's
 # AGENT_TEXT.credentialHint), and the cap on an app's own hint: app text that
 # reaches an agent is one line and at most this long (`bound_app_text`).
-CREDENTIAL_HINT = "Read the app's .agent-token file (mode 0600) in the project directory."
+CREDENTIAL_HINT = "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
 APP_TEXT_MAX = 300
 
 # ------------------------------------------------- JavaScript value semantics

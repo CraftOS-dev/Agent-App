@@ -50,9 +50,13 @@ The identity document (`GET /.well-known/a2app.json`, `GET /api/_a2app`) carries
 
 Both are optional. An app that publishes neither serves no MCP, and its order is its manifest's where a client has the files, else `cli`, `http`.
 
+The order also reaches an agent that came by MCP or HTTP and read neither: describe's root says it in `conventions.transports`, and an MCP server in its `instructions` and in `whoami`. The text names kinds only.
+
 A client resolves `mcpUrl` against the origin it reached the app at. It refuses a value that is not an absolute path (`//host/…` and full URLs included).
 
 ## 4. Choosing (clients)
+
+A client chooses before its first call. A transport being at hand (an MCP server already connected) does not put it first.
 
 1. A transport named by the person, or by the task, is used.
 2. Otherwise the client takes the app's order and uses the first transport it can reach.
@@ -62,7 +66,7 @@ A client resolves `mcpUrl` against the origin it reached the app at. It refuses 
 |---|---|
 | `cli` | `a2app version` runs |
 | `mcp` | the app serves it (`mcpUrl`), and the harness already has that endpoint connected. One that answers `app_mismatch` is another app's, and so not this one's. An agent does not change its own harness's configuration to connect one; the bridge connects one for the run it starts (`auth.md` §6.2) |
-| `http` | the agent can send requests to the app's origin |
+| `http` | the agent can send requests to the app's origin and, where the work changes anything, already holds a credential for it. Holding none is a transport it cannot reach; a credential the app refused is a refusal |
 
 With no order, `mcp` comes before `http`: a harness holds the credential for `mcp`, while with `http` it passes through the agent's context.
 
@@ -77,6 +81,8 @@ A caller that stored an address may reach another app there later. Every transpo
 | `http` | `X-A2App-App: <app id>` on any call. Optional | `409 app_mismatch` with `expected` and `actual` |
 | `mcp` | the app id in the endpoint's path (§6.1). Always | `409`, a JSON-RPC error whose `data` is the same envelope |
 | `cli` | the client pins the id an origin first returned (`auth.md` §11) and names it on every call | as `http` |
+
+A harness that stored an MCP address sends its bearer token with the call, so the app that refuses it has seen the token. The person revokes that credential.
 
 An app that publishes `transports` enforces this. A client does not rely on it from one that does not, and checks `app.id` itself.
 
@@ -115,7 +121,7 @@ Ten, the same in every app, word for word those of [`mcp-tools.json`](mcp-tools.
 | `delete_record {entity, id}` | `DELETE …/{id}` |
 | `query_operation {operation, args?}` | `POST /api/ops/{operation}`, only for an operation declared `readOnly`; otherwise `not_read_only` |
 | `run_operation {operation, args?, approval?, idempotencyKey?}` | `POST /api/ops/{operation}` |
-| `whoami {}` | `GET /api/_a2app/whoami`, with identity's `app`, `protocol`, `schemaVersion`, `serverNow`, `serverTzOffsetMinutes` and `authMode`, and `context` |
+| `whoami {}` | `GET /api/_a2app/whoami`, with identity's `app`, `protocol`, `schemaVersion`, `serverNow`, `serverTzOffsetMinutes`, `authMode` and `transports`, and `context` |
 | `tasks {action, …}` | `GET /api/_a2app/tasks[/{id}]` (a list is of `submitted` tasks unless `status` says otherwise), `POST …/{id}/{claim, progress, complete, cancel}` |
 
 - Every value placed in a path is one path segment. No argument reaches another route.

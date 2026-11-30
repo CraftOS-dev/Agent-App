@@ -47,14 +47,19 @@ needs code changes, that's the modify skill.
 ## Choosing the transport
 
 An app is reached by CLI, by MCP or by HTTP. All three end at the same checks, so
-none of them lets you do more than another.
+none of them lets you do more than another. **Choose before your first call to the
+app**, and don't let what is at hand choose for you: having this app's MCP tools in
+your tool list, or its address in front of you, doesn't put that one first.
 
 1. The person or the task names one → use it.
-2. Otherwise take the app's own order and use the **first you can reach**: the
-   `transports` of its identity document (`a2app <dir> identity`, or
-   `GET /.well-known/a2app.json`), or of its `manifest.json`. No list means
-   `cli`, then `mcp`, then `http`.
-3. Stay on it for the task. Move down the list only when it can no longer be
+2. Otherwise take the app's own order: `transports` in its `manifest.json`. For an
+   app whose files you don't have, its identity document
+   (`GET /.well-known/a2app.json`) or its MCP `whoami`. No list means `cli`, then
+   `mcp`, then `http`.
+3. Go down that order and use the **first you can reach** (below). With `cli` first
+   and MCP tools at hand, that means: run `a2app version`, and if it answers, use
+   the CLI.
+4. Stay on it for the task. Move down the list only when it can no longer be
    reached — the binary is missing, the MCP server disconnected, the app stopped
    answering there.
 
@@ -62,12 +67,21 @@ none of them lets you do more than another.
 |---|---|
 | `cli` | `a2app version` runs. It is not installed? Don't install it on your own; go to the next one, and tell the person |
 | `mcp` | your tool list already has this app's MCP tools. Check with its `whoami` tool that `app.id` is the app you mean. Don't edit your harness's configuration to add it: give the person the `mcpUrl` and let them |
-| `http` | you can send requests to the app's address |
+| `http` | you can send requests to the app's address and, where the work changes anything, you hold a credential: **look whether `A2APP_TOKEN` is set** in your environment, or the person gave you one. Holding none, `http` is not one you can reach: take the next |
 
-**A refusal is an answer, not a missing transport.** A `401`, `403`, `428`, a
-blocked operation or a guard error is what the app says on every transport. Never
-try another one, or another credential you happen to find, to get a different
-answer. What to do instead:
+Nothing left in the list? Say which you tried and what each was missing, and ask:
+for HTTP that is a credential, which the person creates on the app's account page
+(`/_a2app/account`).
+
+**Trying out a candidate (`agent-app dev`) is the CLI's, whatever the order.** While
+a dev instance is up, `a2app` goes to it. MCP tools connected to the app, and HTTP
+to its usual address, still go to the live app, so test data sent there lands in the
+person's data. Use `a2app`, or the address `dev` printed.
+
+**A refusal is an answer, not a missing transport.** A `403`, a `428`, a `401` for a
+credential you sent, a blocked operation or a guard error is what the app says on
+every transport. Never try another one, or another credential you happen to find, to
+get a different answer. What to do instead:
 
 - `insufficient_scope` names the scope you lack in `required`. Tell the person: they
   give it on the app's account page (`/_a2app/account`), or approve a new sign-in.
@@ -98,7 +112,7 @@ operation is preferred over a raw write wherever one does the job.
 - A `401` is the harness's credential: the person renews it in their connection
   settings (they create one on the app's account page, `/_a2app/account`).
 
-## Operating over HTTP (no CLI, no MCP)
+## Operating over HTTP
 
 The same protocol the CLI speaks, one request at a time:
 
@@ -106,11 +120,13 @@ The same protocol the CLI speaks, one request at a time:
    `a2app: true`, a `protocol` you know, and the `app.id` you expect. Send it on
    every later call as `X-A2App-App`: an app that is not that one answers
    `409 app_mismatch`, and you stop.
-2. Send `X-A2App-Token: <credential>` on calls that need one, and
+2. Send `X-A2App-Token: <credential>` from the first call on, and
    `X-A2App-Agent: <your name>`. The credential is `A2APP_TOKEN` from your
-   environment, or one the person created for you on the app's account page
+   environment (`X-A2App-Token: $A2APP_TOKEN` in a shell; look, it is often set), or
+   one the person created for you on the app's account page
    (`{base}/_a2app/account`). Never read it from the app's files, never ask for a
-   password, and never print it.
+   password, and never print it. `401 agent_token_required` means you sent none: send
+   the one you hold. Holding none, see "Choosing the transport".
 3. `GET {base}/api/_a2app/whoami` — who you act for, and your scopes.
 4. `GET {base}/api/_a2app/describe`, then `/describe/{module}`,
    `/describe/{module}/{entity}`, `/describe/{module}/{entity}/{id}`; or

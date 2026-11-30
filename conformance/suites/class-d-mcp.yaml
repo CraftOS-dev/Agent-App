@@ -76,7 +76,14 @@ checks:
     expect:
       status: 200
       match: { isError: false, answer.app.id: conformance_kanban, answer.credentialId: cred_ro, answer.principal: owner }
-      has: [answer.scopes, answer.schemaVersion, answer.serverNow]
+      has: [answer.scopes, answer.schemaVersion, answer.serverNow, answer.transports]
+
+  - name: the order the app asks for is in the first answer an agent reads
+    mcp: { tool: describe, token: readonly }
+    expect:
+      status: 200
+      match: { isError: false, answer.level: root }
+      has: [answer.conventions.transports]
 
   # --- Credential and ceiling (guarantee 2) -----------------------------------
   - name: a credential this app never issued is 401 at the endpoint

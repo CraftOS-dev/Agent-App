@@ -237,7 +237,7 @@ export async function startSidecar(options: SidecarOptions): Promise<Sidecar> {
         allowedOrigins: [`http://localhost:${port}`, `http://127.0.0.1:${port}`],
         publicUrl: network.publicUrl,
         ...(manifest.transports !== undefined ? { transports: manifest.transports } : {}),
-        credentialHint: "Read the app's .agent-token file (mode 0600) in the project directory.",
+        credentialHint: "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.",
         // Adapter-owned state lives inside the toolkit's declared lifecycle
         // dataDir. It MUST survive a restart: a restart is exactly when a
         // retried write arrives, and accounts and credentials live here too.

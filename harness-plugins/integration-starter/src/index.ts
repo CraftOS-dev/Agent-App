@@ -203,7 +203,7 @@ export function a2appTools(cliBin = "a2app", frameworkBin = "agent-app"): Harnes
   // the CLI is not installed.
   const operate = (call: OperateCall): Promise<CliResult> => runOperate(cliBin, call);
   const build = (argv: string[]): Promise<CliResult> => runA2App(frameworkBin, argv);
-  return [
+  const tools: HarnessTool[] = [
     {
       // ONE describe tool taking a path, not a tool per operation. A tool list
       // that grows with the app reproduces exactly the cost and the selection
@@ -566,6 +566,17 @@ export function a2appTools(cliBin = "a2app", frameworkBin = "agent-app"): Harnes
       handler: (a) => build(a.out != null ? [String(a.dir), "export", "--out", String(a.out)] : [String(a.dir), "export"]),
     },
   ];
+  // A name or id no address can hold (empty, `.`, `..`) is this call's answer.
+  return tools.map((tool) => ({
+    ...tool,
+    handler: async (a) => {
+      try {
+        return await tool.handler(a);
+      } catch (err) {
+        return { code: 2, ok: false, stdout: "", stderr: (err as Error).message, json: null };
+      }
+    },
+  }));
 }
 
 /**

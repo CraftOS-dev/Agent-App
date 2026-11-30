@@ -51,19 +51,6 @@ An app is reached by CLI, by MCP or by HTTP. All three end at the same checks.
 you: having this app's MCP tools in your tool list, or its address in front of you,
 doesn't put that one first.
 
-**Whose access do you have?** What a person gave you for this app is the access you
-were given: MCP tools they connected, or `A2APP_TOKEN`. The order never raises it. MCP
-carries its own credential; the CLI and HTTP carry `A2APP_TOKEN`; and **without it, the
-CLI in the app's folder acts as the app's owner**. So if you have this app's MCP tools,
-call their `whoami` first: `limited: true` means you were given less than the owner has.
-Then stay on MCP (or on the CLI or HTTP if `A2APP_TOKEN` holds that same credential:
-its `whoami` shows the same `credentialId`). Anything else is doing as the owner what
-you were not allowed to do. `limited: false`, or no MCP tools: follow the order.
-
-`A2APP_TOKEN` is **one app's**. `A2APP_APP` names it: never send the token to an app
-with another id. Where `A2APP_APP` isn't set, it is for the app you were given it for;
-if you can't tell, ask.
-
 1. The person or the task names one → use it.
 2. Otherwise take the app's own order: `transports` in its `manifest.json` (a list
    over several lines: read the file, don't grep a line of it). For an app whose
@@ -71,19 +58,31 @@ if you can't tell, ask.
    (`GET /.well-known/a2app.json`) or its MCP `whoami`. No list means `cli`, then
    `mcp`, then `http`.
 3. Go down that order and use the **first you can reach** (below). With `cli` first
-   and MCP tools at hand, that means: run `a2app version`, and if it answers, use
-   the CLI. With `http` or `mcp` first, the CLI being installed changes nothing.
-   A transport that would act with more than the access you were given is not one
-   you can reach.
+   that is: run `a2app version`, and if it answers, use the CLI, MCP tools at hand or
+   not. With `http` or `mcp` first, the CLI being installed changes nothing.
 4. Stay on it for the task. Move down the list only when it can no longer be
    reached — the binary is missing, the MCP server disconnected, the app stopped
    answering there.
 
 | Transport | You can reach it when |
 |---|---|
-| `cli` | `a2app version` runs. It is not installed? Don't install it on your own; go to the next one, and tell the person |
+| `cli` | `a2app version` runs, and it acts with **the access you were given** (next paragraph). It is not installed? Don't install it on your own; go to the next one, and tell the person |
 | `mcp` | your tool list already has this app's MCP tools. Check with its `whoami` tool that `app.id` is the app you mean. Don't edit your harness's configuration to add it: give the person the `mcpUrl` and let them |
-| `http` | you can send requests to the app's address and, where the work changes anything, you hold a credential: **look whether `A2APP_TOKEN` is set** in your environment, or the person gave you one. Holding none, `http` is not one you can reach: take the next |
+| `http` | you can send requests to the app's address and, where the work changes anything, you hold a credential for this app: **look whether `A2APP_TOKEN` is set** in your environment, or the person gave you one. Holding none, `http` is not one you can reach: take the next |
+
+**The order never raises your access.** Without `A2APP_TOKEN`, the CLI in the app's
+folder acts as the app's **owner**. Where a person connected you with less, that is not
+yours. So before the CLI is the one you use, and only if you also have this app's MCP
+tools and no `A2APP_TOKEN`: call their `whoami`.
+
+- `limited: false` → the connection is as good as the owner's. Use the CLI: `cli` first
+  means the CLI, not the MCP tools you just called.
+- `limited: true` → the CLI is not one you can reach. Use MCP, with the access it has. A
+  refusal there is the answer.
+
+`A2APP_TOKEN` is **one app's**, and the CLI and HTTP act with it. `A2APP_APP` names the
+app: never send the token to one with another id. Where `A2APP_APP` isn't set, it is
+for the app you were given it for; if you can't tell, ask.
 
 Nothing left in the list? Say which you tried and what each was missing, and ask:
 for HTTP that is a credential, which the person creates on the app's account page

@@ -260,8 +260,11 @@ export function operationCall(path: string[], operation: string, fields: Record<
         mcp: { tool: "describe", args: { path: path.join("/") } },
       });
       if (!screen.ok) return screen;
-      const list = (screen.json as { operations?: { name?: unknown; targetParam?: unknown }[] } | null)?.operations ?? [];
-      const target = list.find((o) => o.name === operation)?.targetParam;
+      const list = (screen.json as { operations?: { name?: unknown; targetParam?: unknown; available?: unknown; blocked?: unknown }[] } | null)?.operations ?? [];
+      const found = list.find((o) => o.name === operation);
+      // What the record's own screen says, as the CLI says it.
+      if (found?.available === false) return answer(409, { ok: false, code: "operation_blocked", message: `${operation} is blocked here: ${String(found.blocked ?? "its condition does not hold")}` });
+      const target = found?.targetParam;
       if (typeof target === "string" && args[target] === undefined) args = { ...args, [target]: path[2] };
     }
     return send({

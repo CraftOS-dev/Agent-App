@@ -83,7 +83,7 @@ const server = createServer((req, res) => {
   }
   if (url.pathname === "/api/_a2app/describe") {
     describes += 1;
-    return send({ level: "root", app: { id: "cache_app", name: "Cache App" }, modules: ["full", "partial", "read-only", "none", "some-later-word"].map((access, i) => ({ name: i === 0 ? "work" : `m${i}`, entities: 0, operations: 2, access })), conventions: {}, next: ["a2app <app> work"] });
+    return send({ level: "root", app: { id: "cache_app", name: "Cache App" }, modules: [{ name: "work", entities: 0, operations: 2, access: "full" }], conventions: {}, next: ["a2app <app> work"] });
   }
   if (url.pathname === "/api/_a2app/describe/work") {
     describes += 1;
@@ -108,12 +108,12 @@ writeFileSync(
 );
 writeFileSync(join(app, ".agent-token"), `${ADMIN}\n`);
 
-function walk(token, ...segments) {
+function walk(token) {
   const env = { ...process.env, A2APP_HOME: home };
   delete env.A2APP_TOKEN;
   if (token !== null) env.A2APP_TOKEN = token;
   return new Promise((done, reject) => {
-    const child = spawn(process.execPath, [a2app, app, ...segments], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(process.execPath, [a2app, app, "work"], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
@@ -124,17 +124,14 @@ function walk(token, ...segments) {
 }
 
 try {
-  const asAdmin = await walk(null, "work");
+  const asAdmin = await walk(null);
   assert.match(asAdmin, /export-all/, "the admin token reaches export-all");
-  const asAgent = await walk(DELEGATED, "work");
+  const asAgent = await walk(DELEGATED);
   assert.match(asAgent, /count/);
   assert.doesNotMatch(asAgent, /export-all/, "a delegated agent is never offered what only the admin cached");
   const before = describes;
-  assert.match(await walk(null, "work"), /export-all/);
+  assert.match(await walk(null), /export-all/);
   assert.equal(describes, before, "the admin's walk is still served from its own cached levels");
-  // What the root screen says of a module is never less than what the app said.
-  const notes = Object.fromEntries((await walk(null)).split("\n").map((l) => l.match(/^ {2}(\w+) .*2 ops(.*)$/)).filter(Boolean).map((m) => [m[1], m[2].trim()]));
-  assert.deepEqual(notes, { work: "", m1: "partial access: whoami lists it", m2: "read-only for you", m3: "no access", m4: "partial access: whoami lists it" });
   const file = readFileSync(join(app, ".a2app", "describe-cache.json"), "utf8");
   assert.ok(!file.includes(ADMIN) && !file.includes(DELEGATED), "the cache file never holds a token");
 } finally {

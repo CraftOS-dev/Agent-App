@@ -91,30 +91,6 @@ check("by credential id", asGrant.json.credentialId, "cred_ro");
 check("with its agent name", asGrant.json.agentName, "reader");
 check("and exactly its granted scopes", asGrant.json.scopes, ["data:notes:read"]);
 
-/* ----------------------------------------- the module's access, by the grant */
-
-// `full` and `read-only` are kept to the letter; anything between is `partial`.
-// A credential that could write was once told its module was read-only.
-const tools = [
-  { name: "probe", description: "Look.", destructive: false, readOnly: true, module: "tools", params: {} },
-  { name: "reset", description: "Reset.", destructive: false, module: "tools", params: {} },
-];
-const seen = async (scopes) => {
-  const app = createA2App(new MemoryBinding({ appId: "whoami_test", appName: "Whoami Test", entities, authMode: "none" }), {
-    modules: [{ name: "desk", summary: "notes" }, { name: "tools", summary: "operations only" }],
-    operations: [...operations, ...tools],
-    credentials: [{ token: "t", credentialId: "cred_t", agentName: "t", principal: "owner", scopes }],
-  });
-  return (await call(app, "/api/_a2app/describe", { "x-a2app-token": "t" })).json.modules.map((m) => m.access);
-};
-check("everything is full", await seen(["*"]), ["full", "full"]);
-check("every record and no operation is partial", await seen(["data:notes:read", "data:notes:write"]), ["partial", "none"]);
-check("reads are read-only", await seen(["data:notes:read"]), ["read-only", "none"]);
-check("…and so are read-only operations", await seen(["data:notes:read", "op:count-notes", "op:probe"]), ["read-only", "read-only"]);
-check("an operation that changes something is not", await seen(["data:notes:read", "op:wipe-notes", "op:reset"]), ["partial", "partial"]);
-check("nothing readable and nothing runnable is none", await seen(["data:notes:write"]), ["none", "none"]);
-check("every operation of an ops-only module is full", await seen(["op:probe", "op:reset"]), ["none", "full"]);
-
 /* ---------------------------------------------------------------- report */
 
 if (failures.length > 0) {

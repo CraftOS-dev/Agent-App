@@ -3117,9 +3117,15 @@ fn mcp_decoded(raw: &str) -> String {
     decode_uri_component(raw).unwrap_or_else(|| raw.to_string())
 }
 
-/// …as one path segment.
-fn mcp_segment(raw: &str) -> String {
+/// A segment of a describe path, which a `next` move may write escaped.
+fn mcp_place_segment(raw: &str) -> String {
     encode_uri_component(&mcp_decoded(raw))
+}
+
+/// A value as one path segment, exactly as given: an id, an entity or an
+/// operation is what the app calls it, and `p%41` is not `pA`.
+fn mcp_segment(raw: &str) -> String {
+    encode_uri_component(raw)
 }
 
 /// A mirrored header's value, decoded when it was sent in MCP's base64 form
@@ -5315,7 +5321,7 @@ impl Adapter {
         if segments.first() == Some(&"describe") && !is_module("describe") {
             segments.remove(0);
         }
-        let path: String = segments.iter().map(|s| format!("/{}", mcp_segment(s))).collect();
+        let path: String = segments.iter().map(|s| format!("/{}", mcp_place_segment(s))).collect();
         (format!("/api/_a2app/describe{path}"), all)
     }
 
@@ -5326,7 +5332,7 @@ impl Adapter {
         let records = format!("/api/collections/{}/records", mcp_segment(word("entity")));
         let record = format!("{records}/{}", mcp_segment(word("id")));
         // Decoded once: what is judged here is the name the route looks up.
-        let operation = mcp_decoded(word("operation"));
+        let operation = word("operation").to_string();
         let op_path = format!("/api/ops/{}", encode_uri_component(&operation));
         // Passed on as given: the approval key is over them, and the guard
         // reports a body's violations in the order it was written.
@@ -7352,7 +7358,7 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         ("list_records: a filter", "list_records", json!({ "entity": "notes", "filter": "tag = \"y\"" }), "totalItems", json!(1)),
         ("list_records: 2.0 is an integer", "list_records", json!({ "entity": "notes", "page": 2.0, "perPage": 2 }), "page", json!(2)),
         ("get_record", "get_record", json!({ "entity": "notes", "id": "a" }), "title", json!("A")),
-        ("get_record: an id already encoded", "get_record", json!({ "entity": "notes", "id": "%61" }), "title", json!("A")),
+        ("get_record: an id is what it says", "get_record", json!({ "entity": "notes", "id": "%61" }), "code", json!("record_not_found")),
         ("an id that would leave its place does not", "get_record", json!({ "entity": "notes", "id": "../../../api/ops/wipe" }), "code", json!("record_not_found")),
     ] {
         check(failures, &format!("MCP {label}"), &tool(&mut app, name, args, &[])[at], &expected);
@@ -7466,24 +7472,24 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         failures,
         "query_operation runs a read-only operation and no other: a harness may run it unasked",
         &json!([
-            query(&mut app, "count")["result"], query(&mut app, "coun%74")["result"], query(&mut app, "stamp")["code"],
+            query(&mut app, "count")["result"], query(&mut app, "coun%74")["code"], query(&mut app, "stamp")["code"],
             query(&mut app, "nope")["code"], ran(&app),
         ]),
-        &json!([{ "count": 1 }, { "count": 1 }, "not_read_only", "unknown_operation", ["count", "count"]]),
+        &json!([{ "count": 1 }, "unknown_operation", "not_read_only", "unknown_operation", ["count"]]),
     );
-    // The route decodes a name, so the encoded one is judged as what it runs.
+    // An escaped name is another name, which nothing has: what is judged is what would run.
     let disguised = query(&mut app, "clear%2Ddone");
     check(
         failures,
-        "query_operation: an encoded name is the operation it names; a destructive one is refused, and nothing runs",
+        "query_operation: an escaped name is another name, and nothing runs",
         &json!([
             disguised["_error"], disguised["code"], disguised["message"], query(&mut app, "stam%70")["code"],
             query(&mut app, "clear%252Ddone")["code"], query(&mut app, "clear%2")["code"], ran(&app).len(),
             app.store.rows("approvals").len(),
         ]),
         &json!([
-            true, "not_read_only", "\"clear-done\" is not declared read-only: run_operation runs it.", "not_read_only",
-            "unknown_operation", "unknown_operation", 2, 0,
+            true, "unknown_operation", "No declared operation \"clear%2Ddone\".", "unknown_operation",
+            "unknown_operation", "unknown_operation", 1, 0,
         ]),
     );
     let run = |app: &mut Adapter, args: Value, approval: Option<&Value>, extra: &[(&str, &str)]| {
@@ -7504,7 +7510,7 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         failures,
         "MCP: a destructive operation asks first, with HTTP's key; an approval sent as a header is not one",
         &json!([asked["_error"], asked["code"], body_of(&http_asked)["approvalKey"] == key, by_header["reason"], ran(&app).len()]),
-        &json!([true, "approval_required", true, "asked", 2]),
+        &json!([true, "approval_required", true, "asked", 1]),
     );
     check(
         failures,

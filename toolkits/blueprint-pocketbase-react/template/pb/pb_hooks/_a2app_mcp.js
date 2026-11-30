@@ -337,7 +337,14 @@ function encoded(name) {
   return out === "." || out === ".." ? out.replace(/\./g, "%2E") : out;
 }
 
+/** A value as one path segment, exactly as given: an id, an entity or an
+ *  operation is what the app calls it, and `p%41` is not `pA`. */
 function segment(raw) {
+  return encoded(raw);
+}
+
+/** A segment of a describe path, which a `next` move may write escaped. */
+function placeSegment(raw) {
   return encoded(decoded(raw));
 }
 
@@ -452,7 +459,7 @@ function answer(deps, req) {
     const split = raw.split("?", 2);
     let segments = split[0].split("/").filter((s) => s !== "");
     if (segments[0] === "describe" && deps.modules().indexOf("describe") === -1) segments = segments.slice(1);
-    return { path: segments.map(segment).join("/"), all: split[1] === "all=true" };
+    return { path: segments.map(placeSegment).join("/"), all: split[1] === "all=true" };
   }
 
   function callTool(tool, args, headers) {
@@ -488,7 +495,7 @@ function answer(deps, req) {
       case "query_operation": {
         // Decoded once, for the check and for the path: the route decodes the
         // name it is given, so one judged as written could be another that runs.
-        const operation = decoded(String(args.operation));
+        const operation = String(args.operation);
         // Marked read-only to the harness, so it may run unasked: held to it.
         if (deps.operationReadOnly(operation) === false) {
           return err(400, "not_read_only", `"${operation}" is not declared read-only: run_operation runs it.`);
@@ -810,8 +817,8 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   check("list_records", at("list_records", { entity: "tasks", filter: 'a = "b"', sort: "-x", page: 2, perPage: 5 }), "GET /api/collections/tasks/records?filter=a%20%3D%20%22b%22&sort=-x&page=2&perPage=5");
   check("get_record", at("get_record", { entity: "tasks", id: "t1" }), "GET /api/collections/tasks/records/t1");
   check("an id is one segment", at("get_record", { entity: "tasks", id: "../../ops/wipe" }), "GET /api/collections/tasks/records/..%2F..%2Fops%2Fwipe");
-  check("…encoded already or not", at("get_record", { entity: "tasks", id: "a%2Fb" }), "GET /api/collections/tasks/records/a%2Fb");
-  check("…and dots alone go nowhere", [at("get_record", { entity: "..", id: "." }), at("get_record", { entity: "tasks", id: "%2e%2E" }), at("run_operation", { operation: ".." })], ["GET /api/collections/%2E%2E/records/%2E", "GET /api/collections/tasks/records/%2E%2E", "POST /api/ops/%2E%2E"]);
+  check("…exactly as given", at("get_record", { entity: "tasks", id: "a%2Fb" }), "GET /api/collections/tasks/records/a%252Fb");
+  check("…and dots alone go nowhere", [at("get_record", { entity: "..", id: "." }), at("get_record", { entity: "tasks", id: "%2e%2E" }), at("run_operation", { operation: ".." })], ["GET /api/collections/%2E%2E/records/%2E", "GET /api/collections/tasks/records/%252e%252E", "POST /api/ops/%2E%2E"]);
   check("…a query or a fragment neither", at("get_record", { entity: "tasks", id: "a?b#c" }), "GET /api/collections/tasks/records/a%3Fb%23c");
   const made = tool("create_record", { entity: "tasks", fields: { b: 1, a: [true, null] }, idempotencyKey: "k1" }).sent[0];
   check("create_record: the fields as written, the key as a header", [made.method, made.path, made.body, made.headers["idempotency-key"]], ["POST", "/api/collections/tasks/records", '{"b":1,"a":[true,null]}', "k1"]);
@@ -820,9 +827,9 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   check("query_operation", at("query_operation", { operation: "count" }), "POST /api/ops/count");
   const refusedRead = tool("query_operation", { operation: "wipe" });
   check("query_operation runs no other", [refusedRead.isError, refusedRead.answer.code, refusedRead.sent.length], [true, "not_read_only", 0]);
-  const hidden = tool("query_operation", { operation: "w%69pe" });
-  check("…however its name is encoded", [hidden.isError, hidden.answer.code, hidden.sent.length], [true, "not_read_only", 0]);
-  check("…one encoded twice being a name nothing has", at("query_operation", { operation: "w%2569pe" }), "POST /api/ops/w%2569pe");
+  // The route decodes once, so an escaped name reaches it as another name, which
+  // nothing has.
+  check("…an escaped name being another one", at("query_operation", { operation: "w%69pe" }), "POST /api/ops/w%2569pe");
   check("…and one that does not decode the name it is", at("query_operation", { operation: "w%6" }), "POST /api/ops/w%256");
   check("…the app says what it does not declare", at("query_operation", { operation: "nope" }), "POST /api/ops/nope");
   const ran = tool("run_operation", { operation: "wipe", args: { why: "x" }, approval: "key", idempotencyKey: "k" }).sent[0];

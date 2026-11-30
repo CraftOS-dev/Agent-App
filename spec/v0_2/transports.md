@@ -20,7 +20,7 @@ A transport is conforming when a caller using it gets all of these, from the app
 2. **Credential and ceiling.** Every call is checked against `credential scopes ∩ what the principal may do now` (`auth.md` §3).
 3. **Describe.** One level per request, within the describe budget. A transport never publishes the whole model at once.
 4. **The guard.** Raw input is validated before the backend sees it, and what was stored is read back.
-5. **Approval.** A destructive operation answers `approval_required` with a key bound to that exact call.
+5. **Approval.** A destructive operation answers `approval_required` with a key bound to that exact call ([`approvals.md`](approvals.md)).
 6. **Idempotency.** A write can carry a key, and a replay of it is `duplicate_request`.
 7. **Errors.** The app's own envelope, with its machine `code`, unchanged.
 8. **Audit.** The call is recorded against the credential, the agent's name and the principal.
@@ -125,8 +125,6 @@ Ten, the same in every app, word for word those of [`mcp-tools.json`](mcp-tools.
 ### 6.4 Answers
 
 A tool's answer is the app's own JSON, as one text block, with `isError` true when the request it made was refused (status 300 or above). JSON-RPC errors are for the protocol only: an unknown tool or method, a malformed request, a version, another app's address.
-
-An approval key is returned to the caller, on every transport. It says which call was approved. That a person did the approving is the harness's and the agent's to ensure.
 
 ## 7. Errors added
 

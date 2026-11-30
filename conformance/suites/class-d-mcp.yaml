@@ -225,6 +225,41 @@ checks:
       status: 200
       match: { isError: true, answer.code: approval_required }
 
+  - name: a list, for it
+    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: To clear over MCP } }
+    expect:
+      status: 200
+      save: { mcpClearList: id }
+
+  - name: a done card, to clear
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done over MCP, done: true, list: "${mcpClearList}" } }
+    expect: { status: 200 }
+
+  - name: what an operation would do comes with the ask
+    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" } }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.reason: asked, answer.previewOperation: list-done, answer.preview.cards.0.title: Done over MCP }
+      save: { mcpCleared: answer.approvalKey }
+
+  - name: another done card
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done since, done: true, list: "${mcpClearList}" } }
+    expect: { status: 200 }
+
+  - name: an approval ends when what it covers changes
+    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" }, approval: "${mcpCleared}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: approval_required, answer.reason: changed }
+      len: { answer.preview.cards: 2 }
+      save: { mcpCleared: answer.approvalKey }
+
+  - name: and the new one runs
+    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" }, approval: "${mcpCleared}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.result.removed: 2 }
+
   # --- Tasks ------------------------------------------------------------------
   - name: tasks lists what the app queued
     mcp: { tool: tasks, args: { action: list, status: completed }, token: full }

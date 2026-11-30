@@ -261,6 +261,15 @@ human approval). Also set `"readOnly": true` when an operation has no side
 effects, and `"idempotent": true` when repeating it is safe — an agent uses both
 to plan and to retry, and neither is assumed when absent.
 
+**A destructive operation whose arguments don't say what it touches gets a
+`preview`** ("clear what is done", "reset", "prune old entries", "delete the first
+n"): `"preview": "list-done"` names a `readOnly` operation of yours that answers
+what it would do, with the same arguments. The person approves that list, and the
+approval ends if the list changes, so nothing goes that they were not shown. Return
+only what decides the call, in a stable order (ids and labels, sorted; no clock),
+and share the selection with the destructive operation so the two can't disagree.
+One that names its record (`delete-invoice { invoice }`) does not need it.
+
 **Naming: kebab-case, and every place the name appears must agree** — the
 `operations.json` name, the route, and every frontend call. Pick the names once,
 before writing any of them.

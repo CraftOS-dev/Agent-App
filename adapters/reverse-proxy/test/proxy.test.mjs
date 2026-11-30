@@ -228,6 +228,28 @@ try {
   await mcall("PATCH", `/api/_a2app/users/${signup.json.id}`, { headers: admin, body: { active: false } });
   check("once she is deactivated, her agent can do nothing (the ceiling)", (await op(mcall, "add-note", { text: "x" }, agent)).json.code, "principal_inactive");
 
+  /* ------------------------------------------------------------- previews */
+  // An adopted app's own read route says what its destructive one would do.
+  const previewed = createReverseProxy(
+    {
+      appId: "proxy_preview", appName: "P", authMode: "none", upstreamBaseUrl: upstreamUrl, modules: MODULES, timeoutMs: 400,
+      operations: [
+        { name: "delete-note", module: "notes", destructive: true, preview: "get-note", params: { id: string(true) }, method: "DELETE", path: "/notes/{id}" },
+        { name: "get-note", module: "notes", destructive: false, readOnly: true, params: { id: string(true) }, method: "GET", path: "/notes/{id}" },
+      ],
+    },
+    { credentials: [{ token: ADMIN, credentialId: "cred_local", agentName: "local", principal: "owner", scopes: ["*"], admin: true }], rateLimits: { data: 0, ops: 0 } },
+  );
+  const pcall = caller(previewed);
+  notes.set("p1", { id: "p1", text: "as shown" });
+  const showed = (await op(pcall, "delete-note", { id: "p1" }, admin)).json;
+  check("what an adopted app's operation would do comes from its own route", [showed.code, showed.preview, showed.previewOperation], ["approval_required", { id: "p1", text: "as shown" }, "get-note"]);
+  notes.set("p1", { id: "p1", text: "edited since" });
+  const stale = await op(pcall, "delete-note", { id: "p1" }, { ...admin, "x-a2app-approval": showed.approvalKey });
+  check("a change there ends the approval", [stale.status, stale.json.reason, notes.has("p1")], [428, "changed", true]);
+  check("…and the new one runs", [(await op(pcall, "delete-note", { id: "p1" }, { ...admin, "x-a2app-approval": stale.json.approvalKey })).status, notes.has("p1")], [200, false]);
+  check("what is not there can't be previewed, so it is not run", (await op(pcall, "delete-note", { id: "p1" }, admin)).status, 404);
+
   /* ------------------------------------------------------------------ MCP */
   // An adopted app is reached over MCP like any other: the endpoint is the
   // adapter's, and each tool call is the request it always was.

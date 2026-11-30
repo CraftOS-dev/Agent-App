@@ -201,11 +201,17 @@ checks:
       status: 200
       match: { isError: true, answer.code: not_read_only }
 
-  - name: nor one under an encoded name
+  - name: nor one under an encoded name, which is another name
     mcp: { tool: query_operation, args: { operation: "archive%2Dboard" }, token: full }
     expect:
       status: 200
-      match: { isError: true, answer.code: not_read_only }
+      match: { isError: true, answer.code: unknown_operation }
+
+  - name: an id is what it says, not what it would decode to
+    mcp: { tool: get_record, args: { entity: cards, id: "card%5Fseed" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: record_not_found }
 
   - name: an operation's required parameter is enforced
     mcp: { tool: run_operation, args: { operation: finish-card, args: {} }, token: full }

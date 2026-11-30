@@ -612,7 +612,7 @@ export function buildKickoffPrompt(body: Record<string, unknown>, opts: { checkp
     const prompt =
       `Operate the Agent App at \`${dir}\`.\n\n` +
       `Task:\n${requirement}\n\n` +
-      `Load the **operator** skill: read state and act through the A2App adapter (the \`a2app\` CLI). No code changes.`;
+      `Load the **operator** skill: read state and act through the A2App adapter (the \`a2app\` CLI, or the app's MCP server or HTTP where the skill says so). No code changes.`;
     return { kind: "kickoff", activity: "operator", dir, prompt, message: "Kickoff prompt for operating with the operator skill:" };
   }
   if (action === "install" || action === "import" || action === "adopt") return importerKickoff(action, body, requirement);

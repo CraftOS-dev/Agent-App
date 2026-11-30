@@ -61,7 +61,7 @@ A client resolves `mcpUrl` against the origin it reached the app at. It refuses 
 | Transport | Reachable when |
 |---|---|
 | `cli` | `a2app version` runs |
-| `mcp` | the app serves it (`mcpUrl`), and the harness already has that endpoint connected. One that answers `app_mismatch` is another app's, and so not this one's. An agent does not change its own harness's configuration to connect one |
+| `mcp` | the app serves it (`mcpUrl`), and the harness already has that endpoint connected. One that answers `app_mismatch` is another app's, and so not this one's. An agent does not change its own harness's configuration to connect one; the bridge connects one for the run it starts (`auth.md` §6.2) |
 | `http` | the agent can send requests to the app's origin |
 
 With no order, `mcp` comes before `http`: a harness holds the credential for `mcp`, while with `http` it passes through the agent's context.

@@ -87,7 +87,8 @@ TESTED_CLI_VERSION = "0.2.4"
 
 INSTALL_HINT = (
     f"Install the framework CLIs with `npm i -g agent-app-framework@{TESTED_CLI_VERSION}`, or set "
-    "A2APP_CLI / AGENT_APP_CLI to the binaries (a path ending in .js runs with Node)."
+    "A2APP_CLI / AGENT_APP_CLI to the binaries (a path ending in .js runs with Node). "
+    "A running app can be operated without them, over its MCP server or HTTP: the operator skill says how."
 )
 
 
@@ -1239,7 +1240,8 @@ def build_kickoff_prompt(body: dict, *, checkpoints: str | None = None) -> dict:
         prompt = (
             f"Operate the Agent App at `{directory}`.\n\n"
             f"Task:\n{requirement}\n\n"
-            "Load the **operator** skill: read state and act through the A2App adapter (the `a2app` CLI). "
+            "Load the **operator** skill: read state and act through the A2App adapter (the `a2app` CLI, "
+            "or the app's MCP server or HTTP where the skill says so). "
             "No code changes."
         )
         return {"kind": "kickoff", "activity": "operator", "dir": directory, "prompt": prompt}

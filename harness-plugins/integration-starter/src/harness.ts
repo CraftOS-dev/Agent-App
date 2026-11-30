@@ -24,8 +24,18 @@ import { dirname, join, resolve } from "node:path";
 /** The `{prompt}` placeholder a headless route substitutes the task prompt into. */
 export const PROMPT_PLACEHOLDER = "{prompt}";
 
+/** Where a route's `mcpArgs` gets the path of the run's MCP configuration. */
+export const MCP_CONFIG_PLACEHOLDER = "{mcpConfig}";
+
+/** What a harness started by a route can operate an app by. The app's own order
+ *  decides which is used. Default: `cli`, and `mcp` on a headless route that has
+ *  `mcpArgs`. */
+interface Operates {
+  transports?: ("cli" | "mcp" | "http")[];
+}
+
 /** Rung 1: an HTTP endpoint the harness already serves. */
-export interface InboundRoute {
+export interface InboundRoute extends Operates {
   mode: "inbound";
   url: string;
   method?: string;
@@ -36,18 +46,22 @@ export interface InboundRoute {
 }
 
 /** Rung 2: the harness's one-shot headless CLI. */
-export interface HeadlessRoute {
+export interface HeadlessRoute extends Operates {
   mode: "headless";
   command: string;
   /** exactly one element carries {@link PROMPT_PLACEHOLDER}, unless `input` is "stdin" */
   args: string[];
+  /** the arguments for a run over MCP, in place of `args`: one carries
+   *  {@link MCP_CONFIG_PLACEHOLDER}, the path of a file the bridge writes for that
+   *  run, in the common `{"mcpServers": {"agent-app": …}}` form */
+  mcpArgs?: string[];
   input?: "arg" | "stdin";
   cwd?: string;
   timeoutMs?: number;
 }
 
 /** Rung 3: a local gateway the bridge starts, then posts to. */
-export interface GatewayRoute {
+export interface GatewayRoute extends Operates {
   mode: "gateway";
   url: string;
   start: string;

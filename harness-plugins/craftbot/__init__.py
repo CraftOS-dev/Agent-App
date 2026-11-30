@@ -27,7 +27,10 @@ CLI = os.environ.get("A2APP_CLI", "a2app")
 # inferred from the argv would misroute an app with a module called `validate`.
 FRAMEWORK_CLI = os.environ.get("AGENT_APP_CLI", "agent-app")
 
-INSTALL_HINT = "Install with `npm i -g agent-app-framework`, or set A2APP_CLI / AGENT_APP_CLI."
+INSTALL_HINT = (
+    "Install with `npm i -g agent-app-framework`, or set A2APP_CLI / AGENT_APP_CLI. "
+    "A running app can be operated without them, over its MCP server or HTTP: the operator skill says how."
+)
 
 _OUT = {
     "status": {"type": "string", "example": "success", "description": "'success' or 'error' (mirrors the CLI exit code)."},

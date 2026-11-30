@@ -23,6 +23,18 @@ Set `A2APP_CLI` (operate client, default `a2app`) and `AGENT_APP_CLI` (build/evo
 
 A call whose CLI exits non-zero (1 rejected, 2 usage, 3 unreachable, or a CLI that could not start) comes back with `isError: true`, and its text still carries what the CLI said: the result document and its stderr message. `pnpm test` drives the server over stdio against fake CLIs.
 
+## An app's own MCP server
+
+This server wraps the framework CLIs and works with every app on the machine. An Agent App also
+serves its own MCP endpoint, with no CLI involved: ten tools, for that one app, as the person who
+created the token. Use it for an app whose `transports` puts `mcp` first, or where the CLIs are
+not installed. Create a token on the app's account page (`/_a2app/account`), which shows the
+address beside it:
+
+```sh
+claude mcp add --transport http my-app <MCP address> --header "Authorization: Bearer <token>"
+```
+
 ## Taking work from an app
 
 `agent-app <dir> bridge` (the service that starts a harness when an app queues work) runs Claude Code through the framework's built-in `claude` profile:
@@ -31,4 +43,10 @@ A call whose CLI exits non-zero (1 rejected, 2 usage, 3 unreachable, or a CLI th
 claude --allowedTools "Bash(a2app:*)" -p {prompt}
 ```
 
-Print mode denies any tool call that would prompt, so the route grants the CLI the bridge's prompt names; every other tool follows your own Claude Code permissions. The app is operated as the person who asked, with the task's own credential. This server registers nothing. A `claude` profile in `$A2APP_HOME/harnesses.json` (your own, or one an earlier version of this server wrote) replaces the built-in entirely; delete it to go back to the built-in.
+or, for an app that puts `mcp` first (or where `a2app` is not installed), over the app's own MCP server:
+
+```
+claude --mcp-config {mcpConfig} --allowedTools mcp__agent-app -p {prompt}
+```
+
+Print mode denies any tool call that would prompt, so the route grants what the bridge's prompt names, the CLI or that server; every other tool follows your own Claude Code permissions. The app is operated as the person who asked, with the task's own credential. This server registers nothing. A `claude` profile in `$A2APP_HOME/harnesses.json` (your own, or one an earlier version of this server wrote) replaces the built-in entirely; delete it to go back to the built-in.

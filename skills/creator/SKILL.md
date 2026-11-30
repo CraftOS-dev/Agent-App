@@ -55,10 +55,12 @@ gate hashes them (the ownership canon) and **fails the build** if they changed,
 naming the file. Need a variant of a kit component? Wrap it in your own app
 code; never edit the locked original.
 
-**`transports` stays as scaffolded: `cli` first.** It is the order agents try to
-reach the app by (`cli`, `mcp`, `http`). Change it only when the person asks for
-their agents to use MCP or HTTP, by moving that one to the front (or scaffold with
-`--transport mcp`). Taking `mcp` out of the list turns the app's MCP endpoint off.
+**`transports` stays as scaffolded: the CLI first.** It is the order agents try to
+reach the app by; with no such key, that is `cli`, then `mcp`, then `http`. Set it
+only when the person asks for their agents to use MCP or HTTP: scaffold with
+`--transport mcp` (or `http`), or add the key with that one at the front. MCP needs a
+blueprint that serves it (`agent-app blueprints` says which). A list without `mcp`
+turns the app's MCP endpoint off.
 
 ## Commit as you go
 
@@ -365,7 +367,9 @@ someone leave the screen and come back.
    database created purely from your migrations — nothing is copied; the tree
    you just wrote IS the running candidate, and its log is at the path `dev`
    prints. While this instance is up, every `a2app` operate command and
-   `validate` target it automatically. Then **`agent-app <dir> validate`** runs
+   `validate` target it automatically. Only those do: MCP tools connected to the
+   app, and HTTP to its usual address, still reach the live app, so try the
+   candidate with `a2app`. Then **`agent-app <dir> validate`** runs
    the gate (app-part consistency → build → migrations-on-a-fresh-db →
    operations resolve → ownership canon → describe budget, measured on the dev
    instance). On errors: read ALL of them, fix ALL of them, re-run `dev` (a

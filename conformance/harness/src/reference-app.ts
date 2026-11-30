@@ -137,7 +137,6 @@ export function buildReferenceApp(): A2App {
     // the CLI's listen primitive. An undeclared type is refused at `trigger`,
     // which is the app's own rule and worth exercising by obeying it.
     events: [{ type: "card.due_soon" }, { type: "card.handoff" }],
-    credentialHint: "Read the app's .agent-token file (mode 0600).",
   });
 }
 

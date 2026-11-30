@@ -757,7 +757,7 @@ function deleteGuard(e) {
  */
 
 const TOKEN_FILE = ".agent-token";
-const CREDENTIAL_HINT = "Read the app's .agent-token file (mode 0600) in the project directory, and send it as X-A2App-Token.";
+const CREDENTIAL_HINT = "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.";
 /** Said to an agent whose credential stopped working (revoked, expired, or its
  *  person deactivated): a new one is the person's to give. */
 const RENEW_HINT = "Ask the person this agent acts for to approve it again (a2app <app> login), or the app's owner for a new credential.";

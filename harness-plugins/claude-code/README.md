@@ -31,8 +31,10 @@ created the token. Use it for an app whose `transports` puts `mcp` first, or whe
 not installed. Create a token on the app's account page (`/_a2app/account`), which shows the
 address beside it:
 
-```sh
-claude mcp add --transport http my-app <MCP address> --header "Authorization: Bearer <token>"
+```jsonc
+// .mcp.json, with MY_APP_TOKEN set in the environment: the token is in no file and no command line
+{ "mcpServers": { "my-app": { "type": "http", "url": "<MCP address>",
+  "headers": { "Authorization": "Bearer ${MY_APP_TOKEN}" } } } }
 ```
 
 ## Taking work from an app

@@ -86,7 +86,7 @@ PROMPT_PLACEHOLDER = "{prompt}"
 TESTED_CLI_VERSION = "0.2.4"
 
 INSTALL_HINT = (
-    f"Install the framework CLIs with `npm i -g agent-app-framework@{TESTED_CLI_VERSION}`, or set "
+    f"The person installs the framework CLIs with `npm i -g agent-app-framework@{TESTED_CLI_VERSION}`, or sets "
     "A2APP_CLI / AGENT_APP_CLI to the binaries (a path ending in .js runs with Node). "
     "A running app can be operated without them, over its MCP server or HTTP: the operator skill says how."
 )

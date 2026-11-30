@@ -106,6 +106,16 @@ export async function run(args: string[], app: string): Promise<number> {
     // An unknown blueprint is a usage mistake (exit 2), not a rejection.
     throw new UsageError(err instanceof Error ? err.message : String(err));
   }
+  // An app whose first transport is one its adapter cannot serve sends agents
+  // nowhere. A toolkit with no runtime of its own is judged once the app has one.
+  if (transport === "mcp" && tk.manifest.mcp !== true && tk.manifest.appWritesPipeline !== true) {
+    const serving = availableToolkits().filter((t) => t.manifest.mcp === true).map((t) => t.manifest.id);
+    throw new UsageError(
+      `--transport mcp: ${tk.manifest.id} does not serve MCP, so agents would be sent to an endpoint it does not have. ` +
+        `Use a blueprint that does (${serving.join(", ")}), or --transport cli or http. ` +
+        `(A toolkit whose adapter serves it says "mcp": true in its a2app.toolkit.json.)`,
+    );
+  }
 
   mkdirSync(dir, { recursive: true });
 
@@ -138,9 +148,11 @@ export async function run(args: string[], app: string): Promise<number> {
       throw new UsageError(`--auth-mode is "none" or "multi-user" (got "${String(authMode)}")`);
     }
     manifest.authMode = authMode;
-    // Written out even when it is the default, so the choice is in the file its
-    // builder edits. Placed beside authMode; a blueprint's own order gives way.
-    manifest.transports = transportsFirst(transport);
+    // Only a choice is written: an app without the key has the default order
+    // (CLI, MCP, HTTP), and an older agent-app does not know the key. A
+    // blueprint's own order gives way to either.
+    if (transport === "cli") delete manifest.transports;
+    else manifest.transports = transportsFirst(transport);
     // Every app needs at least one module before it can declare an entity, so a
     // blueprint that ships none gets a single starter to rename. Seeding it here
     // rather than leaving the key absent means a freshly scaffolded app serves a

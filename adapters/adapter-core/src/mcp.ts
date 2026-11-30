@@ -269,18 +269,21 @@ function asProgram(req: A2AppRequest): Record<string, string | undefined> {
   return headers;
 }
 
-/** A name from a caller who may have encoded it already. */
-function named(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+/**
+ * A value as one path segment, exactly as given: an id, an entity or an operation
+ * is what the app calls it, and `p%41` is not `pA`.
+ */
+function segment(raw: string): string {
+  return encodeURIComponent(raw);
 }
 
-/** …as one path segment. */
-function segment(raw: string): string {
-  return encodeURIComponent(named(raw));
+/** A segment of a describe path, which a `next` move may write escaped. */
+function placeSegment(raw: string): string {
+  try {
+    return encodeURIComponent(decodeURIComponent(raw));
+  } catch {
+    return encodeURIComponent(raw);
+  }
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
@@ -327,7 +330,7 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
     const [head = "", query = ""] = raw.split("?", 2);
     let segments = head.split("/").filter((s) => s !== "");
     if (segments[0] === "describe" && !deps.modules().includes("describe")) segments = segments.slice(1);
-    return { path: segments.map(segment).join("/"), all: query === "all=true" };
+    return { path: segments.map(placeSegment).join("/"), all: query === "all=true" };
   }
 
   async function callTool(tool: Tool, args: Json, headers: Record<string, string | undefined>): Promise<A2AppReply> {
@@ -363,7 +366,7 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
       case "query_operation": {
         // The name the route will look up, not the one that was written: judged
         // on anything else, an encoded name would be run without being read-only.
-        const operation = named(String(args["operation"]));
+        const operation = String(args["operation"]);
         // Marked read-only to the harness, so it may run unasked: held to it.
         if (deps.operationReadOnly(operation) === false) {
           return deps.err(400, "not_read_only", `"${operation}" is not declared read-only: run_operation runs it.`);

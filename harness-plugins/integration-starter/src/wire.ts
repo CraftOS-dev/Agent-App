@@ -79,8 +79,11 @@ function directoryOf(dir: string): string | null {
   if (/^https?:\/\//i.test(dir)) return null;
   if (existsSync(join(dir, "manifest.json")) && statSync(dir).isDirectory()) return resolve(dir);
   const apps = readJson(join(home(), "registry.json"))?.["apps"];
-  const hit = Array.isArray(apps) ? apps.find((a: { id?: unknown; name?: unknown }) => a?.id === dir || a?.name === dir) : undefined;
-  return typeof hit?.path === "string" ? hit.path : null;
+  if (!Array.isArray(apps)) return null;
+  const byId = apps.filter((a: { id?: unknown }) => a?.id === dir);
+  // A name two apps have names neither.
+  const hits = byId.length > 0 ? byId : apps.filter((a: { name?: unknown }) => a?.name === dir);
+  return hits.length === 1 && typeof hits[0]?.path === "string" ? hits[0].path : null;
 }
 
 function storedToken(origin: string, appId: string): string | null {
@@ -116,8 +119,9 @@ async function find(dir: string): Promise<App | { problem: string }> {
     // A candidate takes all operate traffic while it is up, as it does for the
     // CLI: test data never reaches the live app.
     const dev = readJson(join(local, ".a2app", "dev.json"));
-    if (dev === null && typeof manifest["port"] !== "number") return { problem: `${dir} has no port: serve it first` };
-    baseUrl = typeof dev?.["url"] === "string" ? dev["url"] : `http://127.0.0.1:${String(manifest["port"])}`;
+    const port = dev === null ? manifest["port"] : dev["port"];
+    if (typeof dev?.["url"] !== "string" && typeof port !== "number") return { problem: `${dir} has no port: serve it first` };
+    baseUrl = typeof dev?.["url"] === "string" ? dev["url"] : `http://127.0.0.1:${String(port)}`;
     try {
       own = readFileSync(join(local, ".agent-token"), "utf8").trim() || null;
     } catch {
@@ -277,7 +281,7 @@ export function operationCall(path: string[], operation: string, fields: Record<
 /** Take the next task the app queued, waiting up to `waitMs` (`tasks next`). */
 export function nextTaskCall(waitMs: number, capability: string | null): (send: Send) => Promise<CliResult> {
   return async (send) => {
-    const until = Date.now() + waitMs;
+    const until = Date.now() + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0);
     for (;;) {
       const listed = await send({ http: { method: "GET", path: "/api/_a2app/tasks", query: { status: "submitted" } }, mcp: { tool: "tasks", args: { action: "list" } } });
       if (!listed.ok) return listed;

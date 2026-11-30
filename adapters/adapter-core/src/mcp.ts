@@ -267,13 +267,18 @@ function asProgram(req: A2AppRequest): Record<string, string | undefined> {
   return headers;
 }
 
-/** A path segment from a caller who may have encoded it already. */
-function segment(raw: string): string {
+/** A name from a caller who may have encoded it already. */
+function named(raw: string): string {
   try {
-    return encodeURIComponent(decodeURIComponent(raw));
+    return decodeURIComponent(raw);
   } catch {
-    return encodeURIComponent(raw);
+    return raw;
   }
+}
+
+/** …as one path segment. */
+function segment(raw: string): string {
+  return encodeURIComponent(named(raw));
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
@@ -354,12 +359,14 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
       case "delete_record":
         return send(headers, "DELETE", record);
       case "query_operation": {
-        const operation = String(args["operation"]);
+        // The name the route will look up, not the one that was written: judged
+        // on anything else, an encoded name would be run without being read-only.
+        const operation = named(String(args["operation"]));
         // Marked read-only to the harness, so it may run unasked: held to it.
         if (deps.operationReadOnly(operation) === false) {
           return deps.err(400, "not_read_only", `"${operation}" is not declared read-only: run_operation runs it.`);
         }
-        return send(headers, "POST", `/api/ops/${segment(operation)}`, { body: args["args"] ?? {} });
+        return send(headers, "POST", `/api/ops/${encodeURIComponent(operation)}`, { body: args["args"] ?? {} });
       }
       case "run_operation":
         return send(headers, "POST", `/api/ops/${segment(String(args["operation"]))}`, {
@@ -448,9 +455,9 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
 
   return async (req, path) => {
     if (!path.startsWith(`${MCP_PREFIX}/`)) return null;
-    let named: string;
+    let addressed: string;
     try {
-      named = decodeURIComponent(path.slice(MCP_PREFIX.length + 1));
+      addressed = decodeURIComponent(path.slice(MCP_PREFIX.length + 1));
     } catch {
       return null;
     }
@@ -467,9 +474,9 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
     const id = isObject(body) ? body["id"] : null;
     // The pin, before anything is read or run: the client's address says which
     // app it was given for.
-    if (named !== deps.appId) {
-      const mismatch = deps.err(409, "app_mismatch", `This address is for app "${named}", and the app here is "${deps.appId}".`, {
-        expected: named,
+    if (addressed !== deps.appId) {
+      const mismatch = deps.err(409, "app_mismatch", `This address is for app "${addressed}", and the app here is "${deps.appId}".`, {
+        expected: addressed,
         actual: deps.appId,
       });
       return rpcError(409, id, RPC.APP_MISMATCH, (mismatch.json as { message: string }).message, mismatch.json as Json);

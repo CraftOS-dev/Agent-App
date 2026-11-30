@@ -194,6 +194,12 @@ checks:
       status: 200
       match: { isError: true, answer.code: not_read_only }
 
+  - name: nor one under an encoded name
+    mcp: { tool: query_operation, args: { operation: "archive%2Dboard" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: not_read_only }
+
   - name: an operation's required parameter is enforced
     mcp: { tool: run_operation, args: { operation: finish-card, args: {} }, token: full }
     expect:

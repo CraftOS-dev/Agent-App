@@ -157,6 +157,12 @@ routerUse((e) => require(`${__hooks}/_a2app_impl.js`).nativeGate(e));
 onRecordCreateRequest((e) => require(`${__hooks}/_a2app_impl.js`).guard(e));
 onRecordUpdateRequest((e) => require(`${__hooks}/_a2app_impl.js`).guard(e));
 
+// Around the statement that writes a record: one that came with an
+// Idempotency-Key puts the key in the same transaction (see keyedWrite). Every
+// other save passes straight through.
+onRecordCreateExecute((e) => require(`${__hooks}/_a2app_impl.js`).keyedWrite(e));
+onRecordUpdateExecute((e) => require(`${__hooks}/_a2app_impl.js`).keyedWrite(e));
+
 // Delete was the unhooked one. An app that guards deletion inside an operation
 // guards its own UI; the native records route is the other way in, and it went
 // straight to the store — so the rule held until an agent took the path it did

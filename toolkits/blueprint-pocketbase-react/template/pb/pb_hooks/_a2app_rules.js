@@ -337,6 +337,15 @@ function validateArgs(params, args) {
   return out;
 }
 
+/** What an Idempotency-Key on a record write belongs to: the entity on a create,
+ *  the record on an update (so the two can't meet: a collection's name holds no
+ *  `#`); null on anything else, which takes no key. */
+function recordKeyScope(method, collection, id) {
+  if (method === "POST" && !id) return collection;
+  if (method === "PATCH" && id) return collection + "#" + id;
+  return null;
+}
+
 /* ---------------- canonical JSON (RFC 8785) ----------------
  * Parity oracle: adapters/adapter-core/src/canon.ts. The approval key and the
  * task dedup key are hashes of this text, so two adapters that canonicalize the
@@ -1168,7 +1177,7 @@ function ownedByProblems(entities, ownedBy) {
   return problems;
 }
 
-module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, canonicalize: canonicalize, approvalText: approvalText, approvalReason: approvalReason, approvalEntry: approvalEntry, approvalRefusal: approvalRefusal, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
+module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, recordKeyScope: recordKeyScope, canonicalize: canonicalize, approvalText: approvalText, approvalReason: approvalReason, approvalEntry: approvalEntry, approvalRefusal: approvalRefusal, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
 
 /* -------- gate self-test: `node _a2app_rules.js --selftest` -------- */
 if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--selftest") !== -1) {
@@ -1240,6 +1249,9 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   if (argCodes({ task: "" }) !== "missing_required:task") failures.push("a blank required arg: " + argCodes({ task: "" }));
   if (argCodes({ task: "t1", bogus: 1 }) !== "unknown_field:bogus") failures.push("an undeclared arg: " + argCodes({ task: "t1", bogus: 1 }));
   if (validateArgs({}, { x: 1 }).length !== 1) failures.push("an op with no params must refuse an arg");
+
+  var scopes = [recordKeyScope("POST", "tasks", undefined), recordKeyScope("PATCH", "tasks", "t1"), recordKeyScope("PATCH", "tasks", undefined), recordKeyScope("POST", "tasks", "t1"), recordKeyScope("DELETE", "tasks", "t1")];
+  if (JSON.stringify(scopes) !== '["tasks","tasks#t1",null,null,null]') failures.push("a record key's scope: " + JSON.stringify(scopes));
 
   // Canonical JSON and the keys hashed from it must match adapter-core byte for
   // byte, or "approve this exact call" stops being portable between stacks.

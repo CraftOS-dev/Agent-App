@@ -10,7 +10,7 @@
  * delegated credentials held to their scopes, device sign-in approved by the
  * View and confirmed by the agent, whose records), operations, approval and
  * previews, the MCP endpoint (in both auth modes) and the app a call names,
- * idempotency, the task queue (claim contention, progress, completion, who
+ * idempotency (operations and record writes), the task queue (claim contention, progress, completion, who
  * asked, the task's own credential and the one task it reaches, asking again
  * once a task is done), one open run per record, a runner that
  * throws, writes paused while operations.js cannot load, a restart, a rotated
@@ -106,6 +106,40 @@ try {
   // A built View, whose page PocketBase answers with where no route matches.
   mkdirSync(join(dir, "pb", "pb_public"), { recursive: true });
   writeFileSync(join(dir, "pb", "pb_public", "index.html"), "<!doctype html><title>the View</title>");
+  // …and, for the idempotency checks, an app's own record hooks: one that writes
+  // through `$app` before a record is saved, one that refuses at the statement
+  // itself, one that looks after it, and a unique index.
+  writeFileSync(
+    join(dir, "pb", "pb_hooks", "e2e.pb.js"),
+    `onRecordCreate((e) => {
+      if (e.record.getString("title") === "hooked") {
+        const rec = new Record($app.findCollectionByNameOrId("tasks"));
+        rec.set("title", "by a hook");
+        $app.save(rec);
+        require(\`\${__hooks}/_a2app_impl.js\`).trigger("task.needs_triage", { task: rec.id }, "triage");
+      }
+      e.next();
+    }, "tasks");
+    onRecordCreateExecute((e) => {
+      if (e.record.getString("title") === "refused late") throw new BadRequestError("Refused late.", { title: new ValidationError("too_late", "Too late.") });
+      e.next();
+    }, "tasks");
+    onRecordAfterCreateSuccess((e) => {
+      if (e.record.getString("title") === "seen after") {
+        e.record.set("notes", "after " + e.app.isTransactional());
+        e.app.save(e.record);
+      }
+      e.next();
+    }, "tasks");`,
+  );
+  writeFileSync(
+    join(dir, "pb", "pb_migrations", "1759622500_e2e.js"),
+    `migrate((app) => {
+      const tasks = app.findCollectionByNameOrId("tasks");
+      tasks.addIndex("idx_e2e_notes", true, "notes", "notes != ''");
+      app.save(tasks);
+    }, () => {});`,
+  );
   const opsJs = join(dir, "pb", "pb_hooks", "operations.js");
   const opsSource = readFileSync(opsJs, "utf8").replace(
     "  runners: {",
@@ -304,6 +338,7 @@ try {
     return { status: r.status, ...r.json };
   };
   let survivor;
+  let keyedBefore;
   console.log("what an approval covers");
   {
     const asked = await op("wipe", { why: "spring" });
@@ -537,6 +572,87 @@ try {
     check("a call that threw does not use up its key", thrown, [500, 500]);
   }
 
+  console.log("idempotent record writes");
+  {
+    const create = (key, json, headers = agent, at = records) => http("POST", at, { headers: key ? { ...headers, "Idempotency-Key": key } : headers, json });
+    const change = (id, key, json, headers = agent) => http("PATCH", `${records}/${id}`, { headers: { ...headers, "Idempotency-Key": key }, json });
+    const titled = async (title) => (await http("GET", `${records}?filter=${encodeURIComponent(`title = "${title}"`)}`)).json?.items ?? [];
+    const named = (r) => [r.status, r.json?.status, r.json?.code, r.json?.id, r.json?.data?.code, r.json?.data?.id];
+    const duplicateOf = (id) => [409, 409, "duplicate_request", id, "duplicate_request", id];
+
+    const first = await create("rec-1", { title: "keyed" });
+    check("a keyed create is made", [first.status, first.json?.title], [200, "keyed"]);
+    ok("…and serves nothing of the key", !JSON.stringify(first.json).includes("rec-1") && !JSON.stringify(first.json).includes("keyedWrite"));
+    check("its replay is refused, naming the record", named(await create("rec-1", { title: "keyed" })), duplicateOf(first.json?.id));
+    check("…before the guard: whatever the body", named(await create("rec-1", { nope: 1 })), duplicateOf(first.json?.id));
+    check("…under the collection's id too", named(await create("rec-1", { title: "keyed" }, agent, `${base}/api/collections/${first.json?.collectionId}/records`)), duplicateOf(first.json?.id));
+    check("…so there is one", (await titled("keyed")).length, 1);
+    check("another key is another write", (await create("rec-2", { title: "keyed" })).status, 200);
+    check("no key is none", [(await create(null, { title: "unkeyed" })).status, (await create(null, { title: "unkeyed" })).status], [200, 200]);
+
+    const readers = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "keyed reader", scopes: ["data:tasks:read"] } });
+    const reader = { "X-A2App-Token": readers.json?.token };
+    check("a replay is answered only to a caller who may write", [(await create("rec-1", { title: "x" }, reader)).json?.code, (await create("rec-1", { title: "x" }, {})).json?.code], ["insufficient_scope", "agent_token_required"]);
+    check("…and a refused caller uses no key", [(await create("rec-3", { title: "refused" }, reader)).status, (await create("rec-3", { title: "refused" })).status], [403, 200]);
+    check("the View's own writes: keyed, and not", [(await create("rec-view", { title: "view" }, own)).status, (await create("rec-view", { title: "view" }, own)).json?.code, (await create(null, { title: "view" }, own)).status], [200, "duplicate_request", 200]);
+
+    /* an update's key is the record's */
+    const patched = await change(first.json?.id, "rec-1", { status: "doing" });
+    check("the create's key is free for an update", [patched.status, patched.json?.status], [200, "doing"]);
+    check("…whose replay is refused, naming the record", named(await change(first.json?.id, "rec-1", { status: "done" })), duplicateOf(first.json?.id));
+    check("…and changed nothing", (await http("GET", `${records}/${first.json?.id}`)).json?.status, "doing");
+    check("…while another record's is its own", (await change(welcome.id, "rec-1", { status: "todo" })).status, 200);
+    const same = [await change(first.json?.id, "rec-same", { status: "doing" }), await change(first.json?.id, "rec-same", { status: "doing" })];
+    check("an update that changes nothing is still a write", same.map((r) => r.status), [200, 409]);
+
+    /* a write that fails uses no key */
+    check("a write the guard refuses does not use its key", [(await create("rec-4", { title: "guarded", nope: 1 })).status, (await create("rec-4", { title: "guarded" })).status], [400, 200]);
+    check("…nor one PocketBase refuses", [(await create("rec-5", { title: "" })).status, (await create("rec-5", { title: "validated" })).status], [400, 200]);
+    const late = [await create("rec-6", { title: "refused late" }), await create(null, { title: "refused late" })];
+    check("…nor one refused at the statement itself, which says what it says without a key", [late[0].status, late[0].json, (await create("rec-6", { title: "in time" })).status], [late[1].status, late[1].json, 200]);
+    await create(null, { title: "has the notes", notes: "taken" });
+    const unique = [await create("rec-7", { title: "unique", notes: "taken" }), await create(null, { title: "unique", notes: "taken" })];
+    check("…nor one a unique index refuses", [unique[0].status, unique[0].json, (await create("rec-7", { title: "unique", notes: "free" })).status], [400, unique[1].json, 200]);
+    check("…nor an update that fails", [(await change(welcome.id, "rec-8", { notes: "taken" })).status, (await change(welcome.id, "rec-8", { notes: "" })).status, (await change(welcome.id, "rec-8", { notes: "" })).status], [400, 200, 409]);
+    check("…nor one of a record that is not there", [(await change("nosuchrecord000", "rec-9", { status: "todo" })).status, (await change("nosuchrecord000", "rec-9", { status: "todo" })).status], [404, 404]);
+
+    /* an app's own hooks */
+    check("a hook that writes through $app does not wait on a keyed write", [(await create("rec-10", { title: "hooked" })).status, (await titled("by a hook")).length], [200, 1]);
+    const after = await create("rec-11", { title: "seen after" });
+    check("a hook that saves the record again, after it, is not a replay", [after.status, (await titled("seen after"))[0]?.notes], [200, "after false"]);
+
+    /* at once */
+    const raced = await Promise.all(Array.from({ length: 12 }, () => create("rec-12", { title: "raced" })));
+    const won = raced.filter((r) => r.status === 200);
+    check("of twelve at once with one key, one is made", [won.length, (await titled("raced")).length], [1, 1]);
+    check("…and the rest name it", raced.filter((r) => r.status !== 200).map(named), Array(11).fill(duplicateOf(won[0]?.json?.id)));
+
+    /* over MCP: one key, one table */
+    const made = await tool("create_record", { entity: "tasks", fields: { title: "by mcp" }, idempotencyKey: "rec-13" });
+    const again = await tool("create_record", { entity: "tasks", fields: { title: "by mcp" }, idempotencyKey: "rec-13" });
+    check("create_record: a replay is refused, naming the record", [made.isError, again.isError, again.answer?.code, again.answer?.id], [false, true, "duplicate_request", made.answer?.id]);
+    check("…and over HTTP, where the key is the same key", named(await create("rec-13", { title: "by mcp" })), duplicateOf(made.answer?.id));
+    check("…and the other way round", (await tool("create_record", { entity: "tasks", fields: { title: "keyed" }, idempotencyKey: "rec-1" })).answer?.id, first.json?.id);
+    const updating = { entity: "tasks", id: made.answer?.id, fields: { status: "doing" }, idempotencyKey: "rec-14" };
+    check("update_record", [(await tool("update_record", updating)).isError, (await tool("update_record", updating)).answer?.code, (await change(made.answer?.id, "rec-14", { status: "done" })).status], [false, "duplicate_request", 409]);
+
+    /* a batch takes none */
+    const su = JSON.parse(readFileSync(join(dir, ".superuser"), "utf8"));
+    const login = await http("POST", `${base}/api/collections/_superusers/auth-with-password`, { json: { identity: su.email, password: su.password } });
+    const asOwner = { Authorization: login.json?.token };
+    check("(the owner turns PocketBase's batch on)", (await http("PATCH", `${base}/api/settings`, { headers: asOwner, json: { batch: { enabled: true, maxRequests: 50, timeout: 3 } } })).status, 200);
+    const batch = (headers) =>
+      http("POST", `${base}/api/batch`, { headers: { ...agent, ...headers }, json: { requests: [1, 2].map(() => ({ method: "POST", url: "/api/collections/tasks/records", headers: { "Idempotency-Key": "rec-1" }, body: { title: "batched" } })) } });
+    const batches = [await batch({ "Idempotency-Key": "rec-1" }), await batch({ "Idempotency-Key": "rec-1" })];
+    check("a batch is made as it was", [batches.map((r) => r.status), (await titled("batched")).length], [[200, 200], 4]);
+    const halves = await http("POST", `${base}/api/batch`, { headers: agent, json: { requests: [{ method: "POST", url: "/api/collections/tasks/records", body: { title: "half" } }, { method: "POST", url: "/api/collections/tasks/records", body: { title: "half", nope: 1 } }] } });
+    check("…or not at all", [halves.status, (await titled("half")).length], [400, 0]);
+    check("the dashboard's writes are as they were", [(await create("rec-1", { title: "dashboard" }, asOwner)).status, (await create("rec-1", { title: "dashboard" }, asOwner)).status], [200, 200]);
+    const kept = await create("rec-1", { title: "dashboard", "a2app.keyedWrite": '{"scope":"tasks","key":"planted"}' }, asOwner);
+    check("a client plants no key", [kept.status, (await create("planted", { title: "not a replay" })).status], [400, 200]);
+    keyedBefore = first.json?.id;
+  }
+
   console.log("queue");
   let firstRun;
   {
@@ -610,6 +726,7 @@ try {
     const open = all.find((t) => t.request?.payload?.task === welcome.id && t.status === "submitted");
     const repeat = await http("POST", `${base}/api/ops/request-triage`, { headers: agent, json: { task: welcome.id } });
     check("an open run is still recognised after a restart", repeat.json?.result?.queued, open?.id);
+    check("…and so does a record's key", (await http("POST", records, { headers: { ...agent, "Idempotency-Key": "rec-1" }, json: { title: "keyed" } })).json?.id, keyedBefore);
     check("an approval key outlives a restart, for the same data", (await op("clear-done", {}, survivor.approvalKey)).status, 200);
 
     // The admin credential is the .agent-token file: a rotated file replaces it

@@ -124,6 +124,12 @@ version (v0.39.7) rather than guessing. The framework rules on top of it:
   `list<enum>`, `relation` (single) → `ref` / (multi) → `list<ref>`. A short
   `text` field (max ≤ 12) named like `due`/`day`/`date`/`*_date`/`*_day` is
   advertised as a `YYYY-MM-DD` day key automatically.
+- **Retries.** A record create or update carrying an `Idempotency-Key` that was
+  already applied (within a day) is refused with 409 `duplicate_request` naming
+  the record, instead of being written twice. The key is recorded with the row,
+  so a write that is refused or fails does not use it up. A batch takes none. If
+  you hook `onRecordCreateExecute` or `onRecordUpdateExecute`, write through
+  `e.app` there: a keyed write runs them in its transaction.
 - **Seeding:** seed starter rows in a migration so they survive a fresh build.
 
 ## Operations — anything beyond plain CRUD

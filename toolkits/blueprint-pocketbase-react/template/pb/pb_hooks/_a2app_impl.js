@@ -572,6 +572,9 @@ function describe(e, segments) {
  * `nativeGate` made `e.auth`, or `owner`. PocketBase's collection rules then
  * decide who sees it. The create rule itself was checked before this hook ran
  * (PocketBase 0.27+), so it cannot depend on the owner set here.
+ *
+ * A write that came with an Idempotency-Key is marked on its record here, for
+ * `keyedWrite` to record the key with the row it writes.
  */
 function guard(e) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
@@ -646,7 +649,115 @@ function guard(e) {
     e.record.set(ownerField, auth && auth.collection().name === ACCOUNTS ? auth.id : OWNER);
   }
 
-  e.next();
+  // Only `nativeGate` marks a write: a mark in the body is an unknown field.
+  const keyed = e.get(KEYED_WRITE);
+  if (!keyed) return e.next();
+  e.record.set(KEYED_WRITE, String(keyed));
+  try {
+    e.next();
+  } catch (err) {
+    // Another write with the same key got there first, after `nativeGate` looked.
+    const taken = takenBy(e.record);
+    if (taken === null) throw err;
+    return duplicateRecord(e, taken);
+  }
+}
+
+/* ---------------------------------------------- idempotent record writes */
+
+/*
+ * An Idempotency-Key on a record create or update, as adapter-core: a key that
+ * already made a write is a 409 naming the record, scoped to the entity on a
+ * create and to the record on an update.
+ *
+ * PocketBase makes these writes itself, so it takes three steps. `nativeGate`
+ * refuses a key already used and marks the request; `guard` moves the mark to
+ * the record; and `keyedWrite`, around the statement that writes the row, puts
+ * the key in the same transaction. A write that is refused or fails on the way
+ * there never holds a key, and of two at once with one key, the second finds it
+ * taken. Only that statement is in the transaction: an app's own record hooks
+ * run outside it, as they do without a key, so one that writes through `$app`
+ * does not wait on it forever.
+ *
+ * A batch, and the PocketBase dashboard, go without: neither is marked.
+ */
+
+/** Where a write's mark is kept: on the request, then on its record (as data
+ *  PocketBase neither stores nor serves, since it is no field of it). */
+const KEYED_WRITE = "a2app.keyedWrite";
+const RECORD_WRITE_PATH = /^\/api\/collections\/([^/]+)\/records(?:\/([^/]+))?$/;
+
+/** The key this record write came with, as `{ scope, key }`, or null. */
+function keyOf(e, method, path) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const key = header(e, "Idempotency-Key");
+  const at = path.match(RECORD_WRITE_PATH);
+  if (key === "" || !at) return null;
+  const name = collectionName(at[1]);
+  const scope = name === null ? null : rules.recordKeyScope(method, name, at[2]);
+  return scope === null ? null : { scope: scope, key: key };
+}
+
+/** The record a key made or changed, or null when it is not in use. */
+function keyHolder(db, keyed) {
+  const found = rows(
+    db,
+    "SELECT record FROM _a2app_record_keys WHERE scope = {:scope} AND key = {:key} AND created >= {:cutoff}",
+    { scope: keyed.scope, key: keyed.key, cutoff: Date.now() - IDEMPOTENCY_TTL_MS },
+    { record: "" },
+  );
+  return found.length ? found[0].record : null;
+}
+
+/** Around the statement that writes a record, created or updated. */
+function keyedWrite(e) {
+  const mark = e.record.get(KEYED_WRITE);
+  if (!mark) return e.next();
+  // Once: an app's hook may save the same record again.
+  e.record.set(KEYED_WRITE, null);
+  const keyed = JSON.parse(String(mark));
+  const app = e.app;
+  let taken = null;
+  let failed = null;
+  try {
+    app.runInTransaction((tx) => {
+      const db = tx.db();
+      taken = keyHolder(db, keyed);
+      if (taken !== null) throw new Error("a2app: rolled back");
+      db.newQuery("DELETE FROM _a2app_record_keys WHERE created < {:cutoff}").bind({ cutoff: Date.now() - IDEMPOTENCY_TTL_MS }).execute();
+      db.newQuery("INSERT INTO _a2app_record_keys (scope, key, record, created) VALUES ({:scope}, {:key}, {:record}, {:now})")
+        .bind({ scope: keyed.scope, key: keyed.key, record: e.record.id, now: Date.now() })
+        .execute();
+      e.app = tx;
+      try {
+        e.next();
+      } catch (err) {
+        failed = err; // crossing runInTransaction would lose its fields
+        throw err;
+      }
+    });
+  } catch (err) {
+    if (taken !== null) e.record.set(KEYED_WRITE, JSON.stringify({ taken: taken }));
+    throw failed || err;
+  } finally {
+    e.app = app;
+  }
+}
+
+/** The record that has the key this one's write came with, or null when that is
+ *  not why the write failed. */
+function takenBy(record) {
+  const mark = record.get(KEYED_WRITE);
+  const held = mark ? JSON.parse(String(mark)).taken : undefined;
+  return held === undefined ? null : held;
+}
+
+/** In PocketBase's shape, which clients of its records read, and the adapter's
+ *  own, as every refusal `nativeGate` makes. Written, not thrown: PocketBase
+ *  rewrites the data of an error. */
+function duplicateRecord(e, id) {
+  const said = envelope("duplicate_request", "This idempotency key was already applied.", { id: id });
+  return e.json(409, Object.assign(said, { status: 409, data: { code: "duplicate_request", id: id } }));
 }
 
 /**
@@ -811,6 +922,8 @@ function ensureStore(app) {
     // Keyed by who asked, for what, and the key they were given (rules.approvalEntry).
     "CREATE TABLE IF NOT EXISTS _a2app_approvals (key TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _a2app_idempotency (scope TEXT NOT NULL, key TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (scope, key))",
+    // The same for record writes (see keyedWrite), which name the record.
+    "CREATE TABLE IF NOT EXISTS _a2app_record_keys (scope TEXT NOT NULL, key TEXT NOT NULL, record TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (scope, key))",
     // Credentials are found by the SHA-256 of their token, never the token.
     "CREATE TABLE IF NOT EXISTS _a2app_grants (credential_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, body TEXT NOT NULL)",
     // Keyed by the SHA-256 of the session secret, invite code or device code.
@@ -1210,6 +1323,9 @@ function managerOf(e, write) {
  * endpoint is one of them, so the `Authorization` a harness sends there is never
  * taken for a PocketBase login: only `mcp` reads it, as an A2App credential.
  *
+ * Last, a record write whose Idempotency-Key was already applied is refused here,
+ * once the caller is known and before PocketBase or the guard look at it.
+ *
  * This middleware wraps the whole request, so a realtime connection holds a
  * hook runtime for as long as it is open; pb-serve.mjs sizes the pool for it.
  */
@@ -1256,6 +1372,12 @@ function nativeGate(e) {
       return fail(e, 503, "owner_unavailable", "The app's superuser (.superuser) cannot be found, so a credential acting for the owner cannot be served.");
     }
     e.auth = superuser;
+  }
+  const keyed = kind === "write" ? keyOf(e, method, path) : null;
+  if (keyed !== null) {
+    const held = keyHolder($app.db(), keyed);
+    if (held !== null) return duplicateRecord(e, held);
+    e.set(KEYED_WRITE, JSON.stringify(keyed));
   }
   return e.next();
 }
@@ -1818,8 +1940,8 @@ function runnerFailed(e, thrown, what) {
   return fail(e, 500, "operation_failed", `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`);
 }
 
-/** How long an operation's Idempotency-Key is remembered. A retry comes within
- *  seconds; a day covers a harness that retries after being restarted. */
+/** How long an Idempotency-Key is remembered. A retry comes within seconds; a
+ *  day covers a harness that retries after being restarted. */
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 function idempotencySeen(db, scope, key) {
@@ -2692,7 +2814,7 @@ function updateScript(e) {
 }
 
 module.exports = {
-  identity: identity, describe: describe, guard: guard, deleteGuard: deleteGuard,
+  identity: identity, describe: describe, guard: guard, deleteGuard: deleteGuard, keyedWrite: keyedWrite,
   nativeGate: nativeGate,
   ensureStore: ensureStore, runOperation: runOperation, trigger: trigger,
   listTasks: listTasks, getTask: getTask, taskAction: taskAction,

@@ -34,7 +34,8 @@ import {
   type DescribeDeps,
 } from "./describe.js";
 import { AGENT_TEXT, boundAppText } from "./agentText.js";
-import { approvalKey, canonicalize, sha256Prefixed } from "./canon.js";
+import { judgeApproval, plainJson, type Preview } from "./approval.js";
+import { canonicalize, sha256Prefixed } from "./canon.js";
 import { FileStateStore, InMemoryStateStore, knownEventTypes, type StateStore, type StoredTask } from "./store.js";
 import { RateLimiter, DEFAULT_RATE_LIMITS, type RouteClass } from "./rate.js";
 import { hostnameOf, isLoopbackName } from "./network.js";
@@ -1170,26 +1171,33 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       }
     }
 
-    // Approval: a destructive op needs a content-addressed key.
-    if (decl.destructive) {
-      const key = approvalKey(name, args);
-      const provided = req.headers["x-a2app-approval"] ?? req.headers["x-lui-approval"];
-      if (!provided) {
-        store.approvalIssue(key);
-        return err(428, ERROR_CODES.APPROVAL_REQUIRED, `Operation "${name}" is destructive and requires approval.`, {
-          approvalKey: key,
-        });
-      }
-      if (provided !== key || !store.approvalConsume(key)) {
-        return err(428, ERROR_CODES.APPROVAL_REQUIRED, "Approval key does not match this exact call (or has expired).", {
-          approvalKey: key,
-        });
-      }
-    }
-
     if (!binding.runOperation) {
       return err(501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
     }
+
+    // Approval: a destructive op needs the key for this exact call, and for what
+    // the app says the call would do now.
+    if (decl.destructive) {
+      let preview: Preview | null = null;
+      if (decl.preview !== undefined) {
+        // Read-only and run with the caller's own reach, so it shows what this
+        // caller's call would do. It takes no approval and is not audited: it is
+        // part of asking.
+        const taken = opByName.get(decl.preview)?.params ?? {};
+        const previewArgs = Object.fromEntries(Object.entries(args).filter(([k]) => Object.hasOwn(taken, k)));
+        try {
+          preview = { operation: decl.preview, result: plainJson(await binding.runOperation(decl.preview, previewArgs, ctx)) };
+        } catch (e) {
+          // What cannot be previewed is not run: the person would be approving blind.
+          if (e instanceof OperationError) return err(e.httpStatus, e.code, e.message, e.extra ?? {});
+          return err(500, "operation_failed", `The preview of "${name}" threw: ${(e as Error).message}`);
+        }
+      }
+      const presented = req.headers["x-a2app-approval"] ?? req.headers["x-lui-approval"];
+      const refusal = judgeApproval(store, { operation: name, args, ctx, presented, preview });
+      if (refusal) return err(428, ERROR_CODES.APPROVAL_REQUIRED, refusal.message, refusal.extra);
+    }
+
     try {
       const result = await binding.runOperation(name, args, ctx);
       if (idemKey) store.idempotencyPut(idemScope, idemKey, name);

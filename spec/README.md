@@ -6,6 +6,7 @@ This directory holds the **machine-readable normative schemas** and version snap
 |---|---|
 | `v0_2/schema/` | **Current.** JSON Schemas (Draft 2020-12) for protocol `0.2`: everything in 0.1, plus `credential`, `issued-credential`, `device-authorization`, `account` and `invite`, and the 0.2 changes to `identity`, `whoami`, `task`, `describe` and `manifest`. **Authoritative:** an implementation conforms by validating against these. |
 | `v0_2/auth.md` | **Normative** for 0.2: principals, delegated agent credentials, the user ceiling, accounts, record ownership, task credentials, device-code sign-in, and reaching an app from elsewhere. |
+| `v0_2/approvals.md` | **Normative** for 0.2: how a destructive operation asks for approval, what an approval covers, and previews. |
 | `v0_2/transports.md` | **Normative** for 0.2: the transports an agent reaches an app by (`cli`, `mcp`, `http`), how an app declares and publishes them, and how a client chooses. |
 | `v0_2/mcp-tools.json` | **Normative** for 0.2: the ten tools of the MCP binding, word for word as every app serves them. |
 | `v0_1/schema/` | Protocol `0.1`, frozen. |

@@ -111,7 +111,7 @@ checks:
       status: 200
       # `finish-card` is attached to cards, so the module screen shows only the
       # module-level operations. Two, not three.
-      len: { operations: 2 }
+      len: { operations: 4 }
 
   - name: describe carries the optional operation flags (readOnly / idempotent)
     request: { method: GET, path: /api/_a2app/describe/board, token: full }
@@ -312,7 +312,7 @@ checks:
 
   - name: that caller's scopes are reads and readOnly operations, nothing more
     # `scopes` is sorted, so these ordinals are stable. The point is the SET:
-    # both entities readable, the readOnly operation runnable, and no write and
+    # both entities readable, the readOnly operations runnable, and no write and
     # no state-changing operation -- which is exactly what authorize enforces.
     request: { method: GET, path: /api/_a2app/whoami }
     expect:
@@ -321,7 +321,8 @@ checks:
         scopes.0: "data:cards:read"
         scopes.1: "data:lists:read"
         scopes.2: "op:count-cards"
-      len: { scopes: 3 }
+        scopes.3: "op:list-done"
+      len: { scopes: 4 }
 
   - name: describe tells that caller read-only, not full
     # It used to say "full", then answer the write it had just promised with a
@@ -392,6 +393,112 @@ checks:
     expect:
       status: 200
       match: { ok: true, operation: archive-board }
+
+  - name: the first ask says it is one
+    request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
+    expect:
+      status: 428
+      match: { code: approval_required, reason: asked }
+      absent: [preview]
+      save: { callerKey: approvalKey }
+
+  - name: a key works only for the credential that asked
+    request:
+      method: POST
+      path: /api/ops/archive-board
+      token: a2app_conformance_second
+      headers: { x-a2app-approval: "${callerKey}" }
+      body: {}
+    expect:
+      status: 428
+      match: { code: approval_required, reason: spent }
+
+  - name: a key is for one call
+    request:
+      method: POST
+      path: /api/ops/clear-done
+      token: full
+      headers: { x-a2app-approval: "${callerKey}" }
+      body: { list: list_todo }
+    expect:
+      status: 428
+      match: { code: approval_required, reason: mismatch }
+
+  - name: a refused key comes with one that works
+    request:
+      method: POST
+      path: /api/ops/archive-board
+      token: full
+      headers: { x-a2app-approval: not-a-key }
+      body: {}
+    expect:
+      status: 428
+      match: { reason: mismatch }
+      save: { handedBack: approvalKey }
+
+  - name: and it does
+    request:
+      method: POST
+      path: /api/ops/archive-board
+      token: full
+      headers: { x-a2app-approval: "${handedBack}" }
+      body: {}
+    expect:
+      status: 200
+      match: { ok: true }
+
+  # --- Previews (spec/v0_2/approvals.md section 3) ---------------------------
+  - name: a list for it
+    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: To clear } }
+    expect:
+      status: 200
+      save: { clearList: id }
+
+  - name: one done card
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done first, done: true, list: "${clearList}" } }
+    expect:
+      status: 200
+      save: { firstDone: id }
+
+  - name: an operation that names a preview answers what it would do
+    request: { method: POST, path: /api/ops/clear-done, token: full, body: { list: "${clearList}" } }
+    expect:
+      status: 428
+      match: { code: approval_required, reason: asked, previewOperation: list-done, preview.cards.0.title: Done first }
+      len: { preview.cards: 1 }
+      save: { approvedOne: approvalKey }
+
+  - name: an unrelated write
+    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: Unrelated } }
+    expect: { status: 200 }
+
+  - name: and one more done card, which is not unrelated
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done second, done: true, list: "${clearList}" } }
+    expect:
+      status: 200
+      save: { secondDone: id }
+
+  - name: what it would do has changed, so nothing runs
+    request: { method: POST, path: /api/ops/clear-done, token: full, headers: { x-a2app-approval: "${approvedOne}" }, body: { list: "${clearList}" } }
+    expect:
+      status: 428
+      match: { code: approval_required, reason: changed }
+      len: { preview.cards: 2 }
+      save: { approvedTwo: approvalKey }
+
+  - name: both are still there
+    request: { method: GET, path: "/api/collections/cards/records/${firstDone}", token: full }
+    expect: { status: 200 }
+
+  - name: an unrelated write does not end an approval
+    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: Unrelated too } }
+    expect: { status: 200 }
+
+  - name: approved as it now is, it runs
+    request: { method: POST, path: /api/ops/clear-done, token: full, headers: { x-a2app-approval: "${approvedTwo}" }, body: { list: "${clearList}" } }
+    expect:
+      status: 200
+      match: { result.removed: 2 }
 
   - name: a non-destructive op runs without approval
     request: { method: POST, path: /api/ops/count-cards, token: full, body: {} }

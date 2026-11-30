@@ -25,6 +25,7 @@ import {
   indexFields,
   labelFieldOf,
   predicateFields,
+  previewProblems,
   type NormalizedField,
 } from "@a2app/rules";
 import type { Binding, EntityDef, ModuleDecl, OperationDecl, StoredRecord } from "./types.js";
@@ -139,6 +140,7 @@ function operationDoc(o: OperationDecl): Record<string, unknown> {
   if (o.readOnly) decl.readOnly = true;
   if (o.idempotent) decl.idempotent = true;
   if (o.entity) decl.entity = o.entity;
+  if (o.preview) decl.preview = o.preview;
   return decl;
 }
 
@@ -579,5 +581,6 @@ export function modelProblems(deps: DescribeDeps): string[] {
       problems.push(`operation "${o.name}" declares appliesWhen but no entity: there is no record to evaluate it against`);
     }
   }
+  problems.push(...previewProblems(deps.operations).map((p) => `operation ${p}`));
   return problems;
 }

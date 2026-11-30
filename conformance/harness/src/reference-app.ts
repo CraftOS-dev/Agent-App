@@ -32,6 +32,7 @@ const cardFields: NormalizedField[] = [
 
 export const FULL_TOKEN = "a2app_conformance_full";
 export const READONLY_TOKEN = "a2app_conformance_readonly";
+export const SECOND_TOKEN = "a2app_conformance_second";
 
 const grants: SeedCredential[] = [
   { token: FULL_TOKEN, credentialId: "cred_full", agentName: "conformance", principal: "owner", scopes: ["*"] },
@@ -42,6 +43,9 @@ const grants: SeedCredential[] = [
     principal: "owner",
     scopes: ["data:cards:read", "data:lists:read"],
   },
+  // A second caller with the destructive operation's scope: an approval key is
+  // for the credential that asked, and this is the one that did not.
+  { token: SECOND_TOKEN, credentialId: "cred_second", agentName: "second", principal: "owner", scopes: ["op:archive-board"] },
 ];
 
 export interface ReferenceApp {
@@ -55,7 +59,13 @@ export interface ReferenceApp {
 }
 
 export function buildReferenceApp(): A2App {
-  const binding = new MemoryBinding({
+  const doneCards = async (list: unknown): Promise<{ id: string; title: string }[]> =>
+    (await binding.listRecords("cards", {})).items
+      .filter((card) => card["done"] === true && card["list"] === list)
+      .map((card) => ({ id: card.id, title: String(card["title"]) }))
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+
+  const binding: MemoryBinding = new MemoryBinding({
     appId: "conformance_kanban",
     appName: "Conformance Kanban",
     adapterVersion: "0.1.0",
@@ -82,6 +92,14 @@ export function buildReferenceApp(): A2App {
       // Echoes its target: the record id reaches an operation only when the
       // caller's path was bound to the declared parameter, and a runner that
       // returned a bare ok would make that indistinguishable from a no-op.
+      // Destructive, and its arguments do not say which cards go: so it names a
+      // preview that does.
+      "clear-done": async (args) => {
+        const done = await doneCards((args as { list?: unknown }).list);
+        for (const card of done) await binding.deleteRecord("cards", card.id);
+        return { removed: done.length };
+      },
+      "list-done": async (args) => ({ cards: await doneCards((args as { list?: unknown }).list) }),
       "finish-card": (args) => ({ ok: true, card: String((args as { card?: unknown }).card ?? "") }),
     },
   });
@@ -100,6 +118,8 @@ export function buildReferenceApp(): A2App {
         module: "board",
         params: {},
       },
+      { name: "clear-done", description: "Delete every done card of a list.", destructive: true, preview: "list-done", module: "board", params: { list: { type: "ref", entity: "lists", required: true } } },
+      { name: "list-done", description: "The done cards of a list.", destructive: false, readOnly: true, module: "board", params: { list: { type: "ref", entity: "lists", required: true } } },
       // Attached to an entity and gated on that record's state, so the record
       // level has both an available and a blocked operation to report.
       {

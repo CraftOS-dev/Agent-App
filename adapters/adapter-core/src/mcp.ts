@@ -168,7 +168,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "run_operation",
     description:
-      "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call: a person approves it, and the same call is made again with `approval`.",
+      "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what it would do in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
     properties: {
       operation: { type: "string" },
       args: { type: "object", description: "Its declared parameters." },

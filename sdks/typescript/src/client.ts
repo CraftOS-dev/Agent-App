@@ -150,7 +150,10 @@ export class A2AppClient {
     if (this.appId !== null) headers["X-A2App-App"] = this.appId;
     if (extraHeaders) Object.assign(headers, extraHeaders);
 
-    const init: RequestInit = { method, headers };
+    // A redirect would carry the credential to wherever it points: `fetch` drops
+    // only Authorization on another origin. Nothing else is worth following it for.
+    const carriesToken = headers["X-A2App-Token"] !== undefined;
+    const init: RequestInit = { method, headers, redirect: carriesToken ? "manual" : "follow" };
     if (body !== undefined) init.body = JSON.stringify(body);
 
     // Per-request timeout: without it a bare fetch to a black-hole port hangs
@@ -180,6 +183,12 @@ export class A2AppClient {
       throw new A2AppUnreachableError(describeFetchError(err), { cause: err });
     } finally {
       if (timer) clearTimeout(timer);
+    }
+
+    if (carriesToken && res.status >= 300 && res.status < 400) {
+      const message = `${this.baseUrl} redirects to ${res.headers.get("location") ?? "another address"}. The credential was not sent there: address the app where it answers.`;
+      const json = { ok: false, code: "redirected", message };
+      return { status: res.status, body: JSON.stringify(json), json, ok: false };
     }
 
     let text: string;

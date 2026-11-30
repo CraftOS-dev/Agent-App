@@ -57,10 +57,10 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_TRANSPORTS, type Transport } from "@a2app/rules";
+import { DEFAULT_TRANSPORTS, TRANSPORT_TABLE, type Transport } from "@a2app/rules";
 import { mcpEndpoint, PROTOCOL_VERSION, transportOrder, type A2AppClient, type Identity, type Task } from "@a2app/sdk";
 import type { HarnessProfile, Route } from "./harness.js";
-import { launchSpec, MCP_CONFIG_PLACEHOLDER, MCP_SERVER_NAME, PROMPT_PLACEHOLDER, resolveOnPath, routeTransports } from "./harness.js";
+import { launchSpec, MCP_CONFIG_PLACEHOLDER, MCP_CONFIG_TEMPLATE, MCP_SERVER_NAME, PROMPT_PLACEHOLDER, resolveOnPath, routeTransports } from "./harness.js";
 import { fetchWithTimeout, pollHealth } from "./net.js";
 import { killTreeForce, spawnBackgroundShell } from "./proc.js";
 import { homePath, writeFileAtomic } from "./home.js";
@@ -186,28 +186,47 @@ export interface PromptContext {
   appAsksFor?: Transport;
   /** where the app answers; needed for a run over HTTP */
   baseUrl?: string;
+  /** what the harness knows the app's MCP server by */
+  mcpServer?: string;
 }
 
-/** How to operate the app and report on the task, for the run's transport. */
-function instructionsFor(task: Task, ctx: PromptContext, ref: string): { operate: string[]; report: string[]; wholePayload: string } {
-  const id = task.id;
-  if (ctx.transport === "mcp") {
-    return {
-      operate: [
-        `Operate the app through the tools of the MCP server \`${MCP_SERVER_NAME}\`, never by driving its UI.`,
-        `\`whoami\` must answer app id ${ctx.appId}. Start at \`describe\` with no path: it lists the`,
-        `app's modules, and each answer's \`next\` names the legal moves. Entities and operations`,
-        `go by their own names. Read the app's own state before acting on it.`,
-      ],
-      report: [
-        `  tasks {"action":"progress","id":"${id}","step":"what you are doing","percent":40}`,
-        `  tasks {"action":"complete","id":"${id}","status":"completed","result":{"summary":"what changed"}}`,
-        `  tasks {"action":"complete","id":"${id}","status":"failed","reason":"machine_code"}   (on failure)`,
-      ],
-      wholePayload: `\`tasks\` {"action":"get","id":"${id}"}`,
-    };
-  }
-  if (ctx.transport === "http") {
+/** How to operate the app and report on the task. */
+interface Instructions {
+  operate: string[];
+  report: string[];
+  wholePayload: string;
+}
+
+/** Keyed by transport, so a new one does not compile until it has its own. */
+const INSTRUCTIONS: Record<Transport, (id: string, ctx: PromptContext, ref: string) => Instructions> = {
+  cli: (id, _ctx, ref) => ({
+    operate: [
+      `Operate the app with the a2app CLI, never by driving its UI. Start at`,
+      `\`a2app ${ref}\`: the root screen lists the app's modules, and every screen ends`,
+      `by naming the legal next moves. Read the app's own state before acting on it.`,
+    ],
+    report: [
+      `  a2app ${ref} tasks progress ${id} --step "what you are doing" --percent 40`,
+      `  a2app ${ref} tasks complete ${id} --summary "what changed"`,
+      `  a2app ${ref} tasks complete ${id} --reason <machine_code>   (on failure)`,
+    ],
+    wholePayload: `\`a2app ${ref} tasks get ${id}\``,
+  }),
+  mcp: (id, ctx) => ({
+    operate: [
+      `Operate the app through the tools of the MCP server \`${ctx.mcpServer ?? MCP_SERVER_NAME}\`, never by driving its UI.`,
+      `\`whoami\` must answer app id ${ctx.appId}. Start at \`describe\` with no path: it lists the`,
+      `app's modules, and each answer's \`next\` names the legal moves. Entities and operations`,
+      `go by their own names. Read the app's own state before acting on it.`,
+    ],
+    report: [
+      `  tasks {"action":"progress","id":"${id}","step":"what you are doing","percent":40}`,
+      `  tasks {"action":"complete","id":"${id}","status":"completed","result":{"summary":"what changed"}}`,
+      `  tasks {"action":"complete","id":"${id}","status":"failed","reason":"machine_code"}   (on failure)`,
+    ],
+    wholePayload: `\`tasks\` {"action":"get","id":"${id}"}`,
+  }),
+  http: (id, ctx) => {
     const tasks = `${ctx.baseUrl ?? ""}/api/_a2app/tasks/${id}`;
     return {
       operate: [
@@ -225,21 +244,8 @@ function instructionsFor(task: Task, ctx: PromptContext, ref: string): { operate
       ],
       wholePayload: `GET ${tasks}`,
     };
-  }
-  return {
-    operate: [
-      `Operate the app with the a2app CLI, never by driving its UI. Start at`,
-      `\`a2app ${ref}\`: the root screen lists the app's modules, and every screen ends`,
-      `by naming the legal next moves. Read the app's own state before acting on it.`,
-    ],
-    report: [
-      `  a2app ${ref} tasks progress ${id} --step "what you are doing" --percent 40`,
-      `  a2app ${ref} tasks complete ${id} --summary "what changed"`,
-      `  a2app ${ref} tasks complete ${id} --reason <machine_code>   (on failure)`,
-    ],
-    wholePayload: `\`a2app ${ref} tasks get ${id}\``,
-  };
-}
+  },
+};
 
 /**
  * Render one task as a prompt.
@@ -258,9 +264,10 @@ export function renderPrompt(task: Task, ctx: PromptContext): string {
   const payload = JSON.stringify(task.request.payload ?? {}, null, 2);
   const truncated = payload.length > PAYLOAD_BUDGET;
   const shown = truncated ? payload.slice(0, PAYLOAD_BUDGET) : payload;
-  const how = instructionsFor(task, ctx, ref);
+  const transport = ctx.transport ?? "cli";
+  const how = INSTRUCTIONS[transport](task.id, ctx, ref);
   // Only the CLI addresses the app by where the run is standing.
-  const byPath = ctx.transport === undefined || ctx.transport === "cli";
+  const byPath = transport === "cli";
 
   return [
     `An Agent App has work for you. Do it, then report the outcome back to the app.`,
@@ -274,7 +281,7 @@ export function renderPrompt(task: Task, ctx: PromptContext): string {
     ``,
     ...(ctx.cwdIsApp && byPath ? [`You are already in the app's directory, so it is addressed below as \`.\`.`, ``] : []),
     ...how.operate,
-    ...(ctx.appAsksFor === undefined ? [] : [`The app asks for ${ctx.appAsksFor.toUpperCase()} first; this run cannot use it, so stay on the above.`]),
+    ...(ctx.appAsksFor === undefined ? [] : [`The app asks for ${TRANSPORT_TABLE[ctx.appAsksFor].label} first; this run cannot use it, so stay on the above.`]),
     `A refusal from the app is its answer: never look for another way round it.`,
     ``,
     `Report as you work, and finish with exactly one terminal call:`,
@@ -341,8 +348,8 @@ export function chooseTransport(
   const mcpUrl = mcpEndpoint(baseUrl, identity);
   const can = routeTransports(route);
   const cli = has.cli ?? (route.mode !== "headless" || resolveOnPath("a2app") !== null);
-  const reachable = (t: Transport): boolean =>
-    can.includes(t) && (t === "cli" ? cli : t === "mcp" ? has.credential && mcpUrl !== null : has.credential);
+  const here: Record<Transport, boolean> = { cli, mcp: has.credential && mcpUrl !== null, http: has.credential };
+  const reachable = (t: Transport): boolean => can.includes(t) && here[t];
   const transport = order.find(reachable) ?? DEFAULT_TRANSPORTS.find(reachable);
   return { transport: transport ?? "cli", order, mcpUrl, reachable: transport !== undefined };
 }
@@ -354,6 +361,7 @@ function promptFor(ctx: BridgeContext, via: RunTransport): PromptContext {
     ...ctx.prompt,
     transport: via.transport,
     baseUrl: ctx.client.baseUrl,
+    ...(ctx.route.mode === "headless" && ctx.route.mcpServer !== undefined ? { mcpServer: ctx.route.mcpServer } : {}),
     ...(first !== undefined && first !== via.transport ? { appAsksFor: first } : {}),
   };
 }
@@ -361,7 +369,7 @@ function promptFor(ctx: BridgeContext, via: RunTransport): PromptContext {
 /** What the bridge's log says about a run's transport, or null when it is what
  *  the app asks for first and there is nothing to say. */
 function transportNote(via: RunTransport, profile: string): string | null {
-  const name = (t: Transport): string => t.toUpperCase();
+  const name = (t: Transport): string => TRANSPORT_TABLE[t].label;
   if (!via.reachable) return `nothing ${profile} can operate this app by was found (no \`a2app\` on PATH); told to use the CLI anyway`;
   const first = via.order[0] ?? via.transport;
   if (via.transport !== first) return `operated over ${name(via.transport)} (the app asks for ${name(first)} first, which this run cannot use)`;
@@ -377,7 +385,7 @@ const MCP_CONFIG_STALE_MS = 24 * 3_600_000;
  * because it holds that token; removed when the run ends, when the token is dead
  * anyway. A bridge killed mid-run leaves its file, so each write clears old ones.
  */
-function writeMcpConfig(taskId: string, mcpUrl: string, token: string): string {
+function writeMcpConfig(taskId: string, mcpUrl: string, token: string, route: { mcpConfig?: string; mcpServer?: string }): string {
   const dir = homePath("bridge");
   try {
     for (const name of readdirSync(dir).filter((n) => n.endsWith(".mcp.json"))) {
@@ -388,9 +396,34 @@ function writeMcpConfig(taskId: string, mcpUrl: string, token: string): string {
     /* no such directory yet, or another bridge got there first */
   }
   const file = join(dir, `${taskId.replace(/[^A-Za-z0-9_-]/g, "_")}-${randomBytes(6).toString("hex")}.mcp.json`);
-  const server = { type: "http", url: mcpUrl, headers: { Authorization: `Bearer ${token}` } };
-  writeFileAtomic(file, JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: server } }, null, 2) + "\n", undefined, 0o600);
+  const values: Record<string, string> = { mcpUrl, token, mcpServer: route.mcpServer ?? MCP_SERVER_NAME };
+  const text = (route.mcpConfig ?? MCP_CONFIG_TEMPLATE).replace(/\{(mcpUrl|token|mcpServer)\}/g, (_, key: string) => values[key]!);
+  writeFileAtomic(file, text + "\n", undefined, 0o600);
   return file;
+}
+
+/**
+ * The task as data: what an inbound harness is posted, and what a headless one
+ * gets in place of instructions when its route says `"prompt": "json"`. Never
+ * the credential, which a prompt may carry into a log or an argument list.
+ */
+function envelope(task: Task, ctx: PromptContext, via: RunTransport): Record<string, unknown> {
+  return {
+    a2app: true,
+    protocol: PROTOCOL_VERSION,
+    app: {
+      id: ctx.appId,
+      name: ctx.appName,
+      ref: ctx.appRef,
+      // For a harness that operates the app its own way: where it answers, and
+      // the order it asks for.
+      url: ctx.baseUrl,
+      transports: via.order,
+      ...(via.mcpUrl !== null ? { mcpUrl: via.mcpUrl } : {}),
+    },
+    transport: via.transport,
+    task,
+  };
 }
 
 /* -------------------------------------------------------------- delivery */
@@ -456,20 +489,8 @@ async function deliverHttp(
         ...(route.headers ?? {}),
       },
       body: JSON.stringify({
-        a2app: true,
-        protocol: PROTOCOL_VERSION,
-        app: {
-          id: ctx.appId,
-          name: ctx.appName,
-          ref: ctx.appRef,
-          // For a harness that operates the app its own way: where it answers,
-          // and the order it asks for. `prompt` is written for `transport`.
-          url: ctx.baseUrl,
-          transports: via.order,
-          ...(via.mcpUrl !== null ? { mcpUrl: via.mcpUrl } : {}),
-        },
-        transport: via.transport,
-        task,
+        ...envelope(task, ctx, via),
+        // Written for `transport`.
         prompt,
         // What the harness runs this task's agent with, as A2APP_TOKEN.
         ...(credential !== null ? { credential: { token: credential.token, expiresAt: credential.expiresAt } } : {}),
@@ -527,8 +548,8 @@ async function deliverHeadless(
   timeoutMs: number,
   onHeartbeat: () => Promise<Heartbeat>,
   heartbeatMs: number = HEARTBEAT_MS,
-  /** the path of the run's MCP configuration, for a run over MCP */
-  mcpConfig: string | null = null,
+  /** what this run is: its transport, and what its arguments and environment name */
+  run: { transport: Transport; mcpConfig: string | null; values: Record<string, string> } = { transport: "cli", mcpConfig: null, values: {} },
 ): Promise<Delivery> {
   const started = Date.now();
   const resolved = resolveOnPath(route.command);
@@ -546,13 +567,12 @@ async function deliverHeadless(
     return { ok: false, code: "harness_spawn_failed", completes: true, detail: launch.error, ms: 0 };
   }
   const useStdin = route.input === "stdin";
-  const template = mcpConfig !== null && route.mcpArgs !== undefined ? route.mcpArgs : route.args;
   // The prompt goes in last, so nothing it says is taken for a placeholder.
+  const values: Record<string, string> = { ...run.values, ...(run.mcpConfig !== null ? { mcpConfig: run.mcpConfig } : {}) };
+  const fill = (arg: string): string => arg.replace(/\{(task|app|url|mcpUrl|mcpConfig)\}/g, (whole, key: string) => values[key] ?? whole);
   const args = [
     ...launch.prefixArgs,
-    ...template
-      .map((a) => (mcpConfig !== null ? a.split(MCP_CONFIG_PLACEHOLDER).join(mcpConfig) : a))
-      .map((a) => (useStdin ? a : a.split(PROMPT_PLACEHOLDER).join(prompt))),
+    ...(route.argsFor?.[run.transport] ?? route.args).map(fill).map((a) => (useStdin ? a : a.split(PROMPT_PLACEHOLDER).join(prompt))),
   ];
 
   // spawn() can throw synchronously (EINVAL, ENAMETOOLONG) before any 'error'
@@ -573,6 +593,9 @@ async function deliverHeadless(
       env: {
         ...process.env,
         A2APP_AGENT: `bridge:${route.command}`,
+        // What the prompt says, for a harness that does not read prose.
+        A2APP_TRANSPORT: run.transport,
+        ...Object.fromEntries(Object.entries({ A2APP_TASK: "task", A2APP_APP: "app", A2APP_URL: "url", A2APP_MCP_URL: "mcpUrl" }).flatMap(([name, key]) => (run.values[key] === undefined ? [] : [[name, run.values[key]]]))),
         ...(credential !== null ? { A2APP_TOKEN: credential.token } : {}),
       },
       // The bridge runs with no console of its own, so on Windows every
@@ -829,7 +852,7 @@ async function runAndSettle(ctx: BridgeContext, task: Task, credential: TaskCred
   const identity = await ctx.client.identity().catch(() => null);
   const via = chooseTransport(ctx.route, identity, ctx.project.manifest.transports, ctx.client.baseUrl, { credential: credential !== null });
   const promptCtx = promptFor(ctx, via);
-  const prompt = renderPrompt(task, promptCtx);
+  const prompt = ctx.route.mode === "headless" && ctx.route.prompt === "json" ? JSON.stringify(envelope(task, promptCtx, via)) : renderPrompt(task, promptCtx);
   const note = transportNote(via, ctx.profile.id);
   if (note !== null) (via.reachable ? log.info : log.warn)(`task ${task.id}: ${note}`);
 
@@ -864,7 +887,7 @@ async function runAndSettle(ctx: BridgeContext, task: Task, credential: TaskCred
   switch (ctx.route.mode) {
     case "headless": {
       const mcpConfig =
-        via.transport === "mcp" && via.mcpUrl !== null && credential !== null ? writeMcpConfig(task.id, via.mcpUrl, credential.token) : null;
+        via.transport === "mcp" && via.mcpUrl !== null && credential !== null ? writeMcpConfig(task.id, via.mcpUrl, credential.token, ctx.route) : null;
       try {
         delivery = await deliverHeadless(
           ctx.route,
@@ -874,7 +897,11 @@ async function runAndSettle(ctx: BridgeContext, task: Task, credential: TaskCred
           ctx.route.timeoutMs ?? ctx.taskTimeoutMs,
           heartbeat,
           ctx.heartbeatMs,
-          mcpConfig,
+          {
+            transport: via.transport,
+            mcpConfig,
+            values: { task: task.id, app: ctx.prompt.appId, url: ctx.client.baseUrl, ...(via.mcpUrl !== null ? { mcpUrl: via.mcpUrl } : {}) },
+          },
         );
       } finally {
         if (mcpConfig !== null) rmSync(mcpConfig, { force: true });
@@ -1029,7 +1056,7 @@ export async function pumpOnce(
         task: task.id,
         capability: task.request.capability,
         transport: via.transport,
-        prompt: renderPrompt(task, promptFor(ctx, via)),
+        prompt: ctx.route.mode === "headless" && ctx.route.prompt === "json" ? JSON.stringify(envelope(task, promptFor(ctx, via), via)) : renderPrompt(task, promptFor(ctx, via)),
       });
       continue;
     }

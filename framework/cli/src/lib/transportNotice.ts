@@ -4,19 +4,26 @@
  * weigh, on stderr: the command it ran still works, and whether it can reach
  * the other transport is something only it knows.
  */
+import { TRANSPORT_TABLE } from "@a2app/rules";
 import { mcpEndpoint, transportOrder, type A2AppClient, type Identity } from "@a2app/sdk";
 import { log } from "./log.js";
 import type { Target } from "./target.js";
 
-/** The line, or null when the CLI is what the app asks for. */
-export function transportNotice(identity: Identity | null, target: Target): string | null {
+/**
+ * The line, or null when there is nothing to say: the CLI is what the app asks
+ * for, or the answers come from a dev candidate (`baseUrl` is where they come
+ * from). Only `a2app` goes to the candidate; the app's own address is the live
+ * app, and sending an agent there would put its test data in the person's.
+ */
+export function transportNotice(identity: Identity | null, target: Target, baseUrl: string): string | null {
+  if (baseUrl !== target.baseUrl) return null;
   const order = transportOrder(identity, target.kind === "local" ? target.project.manifest.transports : undefined);
   const first = order[0]!;
   if (first === "cli") return null;
   const rest = order.slice(1);
   const where = first === "mcp" ? mcpEndpoint(target.baseUrl, identity) : target.baseUrl;
   return (
-    `This app asks agents to use ${first === "mcp" ? "MCP" : "HTTP"} first (${where}), ` +
+    `This app asks agents to use ${TRANSPORT_TABLE[first].label} first (${where}), ` +
     `${rest.length > 0 ? `then ${rest.join(", ")}` : "and lists no other transport"}. The CLI is for when that one can't be reached.`
   );
 }
@@ -26,6 +33,6 @@ export function transportNotice(identity: Identity | null, target: Target): stri
 export async function announceTransport(client: A2AppClient, target: Target): Promise<void> {
   const declared = target.kind === "local" ? target.project.manifest.transports : undefined;
   if (!Array.isArray(declared) || declared[0] === "cli") return;
-  const notice = transportNotice(await client.identity().catch(() => null), target);
+  const notice = transportNotice(await client.identity().catch(() => null), target, client.baseUrl);
   if (notice !== null) log.info(notice);
 }

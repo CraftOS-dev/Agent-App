@@ -10,7 +10,7 @@ An agent reaches an app by one of three **transports**. All three end at the sam
 | `mcp` | the app's MCP endpoint | a harness that has connected it |
 | `http` | the A2App wire itself: the identity, describe, records, operation, task and sign-in routes | a way to send HTTP requests |
 
-`cli` is a client of `http`, so every app serves `http`. A transport adds no authority: a caller may do through one exactly what it may do through another.
+`cli` is a client of `http`, so every app serves `http`. A transport adds no authority: the same credential may do through one exactly what it may do through another. Two transports may carry **different** credentials, though: the local CLI acts as the app's owner unless it is given another. An agent works with the access it was given (§4).
 
 ## 1. What every transport carries
 
@@ -57,6 +57,10 @@ A client resolves `mcpUrl` against the origin it reached the app at. It refuses 
 ## 4. Choosing (clients)
 
 A client chooses before its first call. A transport being at hand (an MCP server already connected) does not put it first.
+
+**The order never raises what an agent may do.** A credential a person gave the agent for this app (an MCP server connected with one, or `A2APP_TOKEN`) is its access. A transport that would act with more is not one it can reach. `whoami` says `limited: true` to a credential that gives less than the owner has, and describe's root and an MCP server's handshake tell such a caller this in place of the order.
+
+`A2APP_TOKEN` is one app's. `A2APP_APP` is that app's id: a client that knows it sends the token to no other app, and does not act as that other app's owner instead.
 
 1. A transport named by the person, or by the task, is used.
 2. Otherwise the client takes the app's order and uses the first transport it can reach.

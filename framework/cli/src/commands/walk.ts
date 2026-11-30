@@ -72,11 +72,12 @@ export async function run(args: string[], app: string): Promise<number> {
   // what its own children are called — that is what makes the surface
   // self-describing rather than guessable.
   let path = "";
-  let level = await fetchLevel(client, cache, "", false);
+  const walked: string[] = [];
+  let level = await fetchLevel(client, cache, [], false);
   if (level === null) return unreachable(app);
 
   // On every screen, not only the first: an agent that knows a path starts there.
-  const notice = transportNotice(identity, target);
+  const notice = transportNotice(identity, target, client.baseUrl);
   if (notice !== null) log.info(notice);
 
   // A bare `help` first segment is the reflexive gesture, not a location — but a
@@ -112,8 +113,9 @@ export async function run(args: string[], app: string): Promise<number> {
     }
 
     const isLast = i === walkSegments.length - 1;
-    const next = await fetchLevel(client, cache, `${path}${path ? "/" : ""}${segment}`, isLast && wantAll);
+    const next = await fetchLevel(client, cache, [...walked, segment], isLast && wantAll);
     if (next === null) return notHere(segment, level, app, path);
+    walked.push(segment);
     path = `${path}${path ? "/" : ""}${segment}`;
     level = next;
   }
@@ -147,15 +149,17 @@ const CACHEABLE_LEVELS = new Set(["root", "module", "entity"]);
 async function fetchLevel(
   client: Client,
   cache: DescribeCache | null,
-  path: string,
+  path: readonly string[],
   all: boolean,
 ): Promise<DescribeLevel | null> {
+  // Encoded, so a name with a slash is not two levels of the cache.
+  const key = path.map(encodeURIComponent).join("/");
   if (!all) {
-    const hit = cache?.get(path);
+    const hit = cache?.get(key);
     if (hit) return hit;
   }
   const level = await client.describe(path, all ? { all: true } : {});
-  if (level !== null && !all && CACHEABLE_LEVELS.has(level.level)) cache?.put(path, level);
+  if (level !== null && !all && CACHEABLE_LEVELS.has(level.level)) cache?.put(key, level);
   return level;
 }
 

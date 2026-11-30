@@ -46,10 +46,23 @@ needs code changes, that's the modify skill.
 
 ## Choosing the transport
 
-An app is reached by CLI, by MCP or by HTTP. All three end at the same checks, so
-none of them lets you do more than another. **Choose before your first call to the
-app**, and don't let what is at hand choose for you: having this app's MCP tools in
-your tool list, or its address in front of you, doesn't put that one first.
+An app is reached by CLI, by MCP or by HTTP. All three end at the same checks.
+**Choose before your first call to the app**, and don't let what is at hand choose for
+you: having this app's MCP tools in your tool list, or its address in front of you,
+doesn't put that one first.
+
+**Whose access do you have?** What a person gave you for this app is the access you
+were given: MCP tools they connected, or `A2APP_TOKEN`. The order never raises it. MCP
+carries its own credential; the CLI and HTTP carry `A2APP_TOKEN`; and **without it, the
+CLI in the app's folder acts as the app's owner**. So if you have this app's MCP tools,
+call their `whoami` first: `limited: true` means you were given less than the owner has.
+Then stay on MCP (or on the CLI or HTTP if `A2APP_TOKEN` holds that same credential:
+its `whoami` shows the same `credentialId`). Anything else is doing as the owner what
+you were not allowed to do. `limited: false`, or no MCP tools: follow the order.
+
+`A2APP_TOKEN` is **one app's**. `A2APP_APP` names it: never send the token to an app
+with another id. Where `A2APP_APP` isn't set, it is for the app you were given it for;
+if you can't tell, ask.
 
 1. The person or the task names one → use it.
 2. Otherwise take the app's own order: `transports` in its `manifest.json` (a list
@@ -60,6 +73,8 @@ your tool list, or its address in front of you, doesn't put that one first.
 3. Go down that order and use the **first you can reach** (below). With `cli` first
    and MCP tools at hand, that means: run `a2app version`, and if it answers, use
    the CLI. With `http` or `mcp` first, the CLI being installed changes nothing.
+   A transport that would act with more than the access you were given is not one
+   you can reach.
 4. Stay on it for the task. Move down the list only when it can no longer be
    reached — the binary is missing, the MCP server disconnected, the app stopped
    answering there.
@@ -123,7 +138,8 @@ The same protocol the CLI speaks, one request at a time:
    `409 app_mismatch`, and you stop.
 2. Send `X-A2App-Token: <credential>` from the first call on, and
    `X-A2App-Agent: <your name>`. The credential is `A2APP_TOKEN` from your
-   environment (`X-A2App-Token: $A2APP_TOKEN` in a shell; look, it is often set), or
+   environment (`X-A2App-Token: $A2APP_TOKEN` in a shell; look, it is often set;
+   `A2APP_APP`, where set, must be this app's id), or
    one the person created for you on the app's account page
    (`{base}/_a2app/account`). Never read it from the app's files, never ask for a
    password, and never print it. `401 agent_token_required` means you sent none: send

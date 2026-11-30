@@ -281,14 +281,15 @@ export class A2AppClient {
    * `path` is the location to describe — `""` for the root, `"sales"` for a
    * module, `"sales/invoices"` for an entity, `"sales/invoices/INV-1"` for a
    * record, and one more segment for a sub-resource. Segments are encoded here
-   * because entity names and record ids are the app's, not this client's.
+   * because entity names and record ids are the app's, not this client's. A name
+   * or id may hold a slash: pass the segments themselves, as an array, then.
    *
    * Returns null on any non-2xx: a level that cannot be read is indistinguishable
    * from one that is not there, and the caller decides what to do about it.
    */
-  async describe(path = "", opts: { all?: boolean } = {}): Promise<DescribeLevel | null> {
-    const segments = path.split("/").filter((s) => s !== "");
-    const suffix = segments.map(encodeURIComponent).join("/");
+  async describe(path: string | readonly string[] = "", opts: { all?: boolean } = {}): Promise<DescribeLevel | null> {
+    const segments = typeof path === "string" ? path.split("/").filter((s) => s !== "") : path;
+    const suffix = segments.map(segment).join("/");
     const query = opts.all === true ? "?all=true" : "";
     const res = await this.request("GET", `/api/_a2app/describe${suffix ? `/${suffix}` : ""}${query}`);
     if (!res.ok) return null;
@@ -303,13 +304,13 @@ export class A2AppClient {
 
   /** One entity's fields and the operations that act on it. */
   async describeEntity(module: string, entity: string): Promise<DescribeEntity | null> {
-    const level = await this.describe(`${module}/${entity}`);
+    const level = await this.describe([module, entity]);
     return level?.level === "entity" ? level : null;
   }
 
   /** One record, and which operations its current state allows. */
   async describeRecord(module: string, entity: string, id: string): Promise<DescribeRecord | null> {
-    const level = await this.describe(`${module}/${entity}/${id}`);
+    const level = await this.describe([module, entity, id]);
     return level?.level === "record" ? level : null;
   }
 
@@ -341,7 +342,7 @@ export class A2AppClient {
   /* ------------------------------------------------------------------ data */
 
   private recordsPath(entity: string): string {
-    return `/api/collections/${entity}/records`;
+    return `/api/collections/${segment(entity)}/records`;
   }
 
   listRecords(
@@ -357,7 +358,7 @@ export class A2AppClient {
   }
 
   getRecord(entity: string, id: string): Promise<A2AppResponse> {
-    return this.request("GET", `${this.recordsPath(entity)}/${id}`);
+    return this.request("GET", `${this.recordsPath(entity)}/${segment(id)}`);
   }
 
   createRecord(
@@ -374,11 +375,11 @@ export class A2AppClient {
     body: Record<string, unknown>,
     idempotencyKey?: string,
   ): Promise<A2AppResponse> {
-    return this.request("PATCH", `${this.recordsPath(entity)}/${id}`, body, idem(idempotencyKey));
+    return this.request("PATCH", `${this.recordsPath(entity)}/${segment(id)}`, body, idem(idempotencyKey));
   }
 
   deleteRecord(entity: string, id: string): Promise<A2AppResponse> {
-    return this.request("DELETE", `${this.recordsPath(entity)}/${id}`);
+    return this.request("DELETE", `${this.recordsPath(entity)}/${segment(id)}`);
   }
 
   /* ------------------------------------------------------------ operations */
@@ -391,7 +392,7 @@ export class A2AppClient {
     approvalKey?: string,
   ): Promise<A2AppResponse> {
     const headers = approvalKey ? { "X-A2App-Approval": approvalKey } : undefined;
-    return this.request("POST", `/api/ops/${name}`, args ?? {}, headers);
+    return this.request("POST", `/api/ops/${segment(name)}`, args ?? {}, headers);
   }
 
   /* ------------------------------------------------------------ app→agent */
@@ -406,7 +407,7 @@ export class A2AppClient {
   }
 
   getTask(id: string): Promise<A2AppResponse> {
-    return this.request("GET", `/api/_a2app/tasks/${id}`);
+    return this.request("GET", `/api/_a2app/tasks/${segment(id)}`);
   }
 
   /**
@@ -417,23 +418,34 @@ export class A2AppClient {
    */
   claimTask(id: string, credentialId?: string): Promise<A2AppResponse> {
     const body = credentialId === undefined ? {} : { agent: credentialId };
-    return this.request("POST", `/api/_a2app/tasks/${id}/claim`, body);
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/claim`, body);
   }
 
   progressTask(id: string, progress: { step?: string; percent?: number; ask?: unknown }): Promise<A2AppResponse> {
-    return this.request("POST", `/api/_a2app/tasks/${id}/progress`, progress);
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/progress`, progress);
   }
 
   completeTask(
     id: string,
     result: { status: "completed"; result?: Record<string, unknown> } | { status: "failed"; reason: string },
   ): Promise<A2AppResponse> {
-    return this.request("POST", `/api/_a2app/tasks/${id}/complete`, result);
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/complete`, result);
   }
 
   cancelTask(id: string): Promise<A2AppResponse> {
-    return this.request("POST", `/api/_a2app/tasks/${id}/cancel`, {});
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/cancel`, {});
   }
+}
+
+/**
+ * One path segment: an entity, an id or an operation is the app's text, and
+ * `?`, `#` or `/` in it would make the URL name something else. `.` and `..`
+ * cannot be written as a segment (every URL parser folds them, encoded or not),
+ * and an empty one would address the whole collection, so those are refused.
+ */
+function segment(value: string): string {
+  if (value === "" || value === "." || value === "..") throw new Error(`"${value}" cannot be addressed over HTTP`);
+  return encodeURIComponent(value);
 }
 
 function idem(key: string | undefined): Record<string, string> | undefined {

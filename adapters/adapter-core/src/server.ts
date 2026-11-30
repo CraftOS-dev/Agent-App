@@ -371,7 +371,10 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       return ok(buildFind(describeDeps, find, access));
     }
 
-    if (segments.length === 0) return ok(buildRoot(describeDeps, access, { all: req.query["all"] === "true" }));
+    if (segments.length === 0) {
+      const deps = { ...describeDeps, conventions: () => conventions(isLimited(req)) };
+      return ok(buildRoot(deps, access, { all: req.query["all"] === "true" }));
+    }
 
     const [moduleName, entityName, recordId, relationName] = segments;
     const module = describeDeps.modules.find((m) => m.name === moduleName);
@@ -441,7 +444,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     return ok(buildRelation(moduleName!, entityName, recordId, relationName, target, rows));
   }
 
-  function conventions(): Record<string, unknown> {
+  function conventions(limited = false): Record<string, unknown> {
     return {
       writes: "Prefer a declared operation over a raw write where one exists.",
       labels:
@@ -452,7 +455,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       ...(config.conventions ?? {}),
       // Last, so it is the order the app declares and publishes, whatever else
       // its conventions say.
-      transports: transportOrderText(transports),
+      transports: transportOrderText(transports, limited),
     };
   }
 
@@ -763,7 +766,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
           appName: binding.appName,
           adapterVersion: binding.adapterVersion,
           identity: identityDoc,
-          transports,
+          transportsFor: (req) => transportOrderText(transports, req !== null && isLimited(req)),
           modules: () => config.modules.map((m) => m.name),
           route: handle,
           isForeignOrigin,
@@ -827,6 +830,18 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       canWrite: (entity) => held.has(`data:${entity}:write`),
       canRun: (operation) => held.has(`op:${operation}`),
     };
+  }
+
+  /**
+   * Whether this caller was given less than the app's owner has: a credential
+   * for someone else, or with fewer scopes than the owner's. A caller with no
+   * credential was given nothing, so nothing of its own is narrower.
+   */
+  function isLimited(req: A2AppRequest): boolean {
+    const presented = credentialOf(req);
+    if (presented === null || "reply" in presented || presented.grant.admin) return false;
+    const { info, held } = presented;
+    return info.role !== "owner" || [...allScopes()].some((scope) => !held.has(scope));
   }
 
   /**
@@ -1493,6 +1508,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
         // reach `accessFor` renders on describe — one source, so the two cannot
         // disagree.
         scopes: caller.held === "anonymous" ? [...reachAsScopes(accessFor(req))].sort() : [...caller.held].sort(),
+        limited: isLimited(req),
       });
     }
     if (path.startsWith("/api/_a2app/auth/")) {

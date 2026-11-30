@@ -3051,7 +3051,7 @@ impl Adapter {
             // App text forwarded into an agent's context is bounded first; the
             // framework's own sentence is the fallback.
             credential_hint: config.credential_hint.as_deref().and_then(bound_app_text).unwrap_or_else(|| {
-                "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.".to_string()
+                "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.".to_string()
             }),
             env: config.env,
             limiter: RateLimiter::new(),

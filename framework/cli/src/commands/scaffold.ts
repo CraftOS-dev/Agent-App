@@ -15,7 +15,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { isTransport, transportsFirst } from "@a2app/rules";
+import { isTransport, TRANSPORTS, transportsFirst } from "@a2app/rules";
 import { writeSystemHashes } from "../lib/canon.js";
 import { flag, hasFlag } from "../lib/args.js";
 import { writeCheckpoints } from "../lib/checkpoint.js";
@@ -82,9 +82,12 @@ export async function run(args: string[], app: string): Promise<number> {
 
   // The transport agents try first (spec/v0_2/transports.md): the CLI unless
   // the person asked for another.
+  if (hasFlag(args, "transport") && flag(args, "transport") === undefined) {
+    throw new UsageError(`--transport needs a value: one of ${TRANSPORTS.join(", ")}`);
+  }
   const transport = flag(args, "transport") ?? "cli";
   if (!isTransport(transport)) {
-    throw new UsageError(`--transport is "cli", "mcp" or "http" (got "${transport}")`);
+    throw new UsageError(`--transport is one of ${TRANSPORTS.join(", ")} (got "${transport}")`);
   }
 
   const name = flag(args, "name") ?? basename(dir);

@@ -20,7 +20,7 @@ export interface CliResult {
 /** What to do about a missing framework CLI. Building needs one; operating a
  *  running app does not (spec/v0_2/transports.md). */
 export const MISSING_CLI_HINT =
-  "Install the framework CLIs with `npm i -g agent-app-framework`, or set A2APP_CLI / AGENT_APP_CLI to the binaries " +
+  "The person installs the framework CLIs with `npm i -g agent-app-framework`, or sets A2APP_CLI / AGENT_APP_CLI to the binaries " +
   "(a path ending in .js runs with Node). A running app can be operated without them, over its MCP server or HTTP: " +
   "the operator skill says how.";
 

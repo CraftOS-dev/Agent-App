@@ -25,8 +25,10 @@ No plugin adds an app's MCP server to a harness on its own: that puts a credenti
 harness's settings, which is the person's to do. They create a token on the app's account page
 (`/_a2app/account`), which shows the MCP address beside it. In Claude Code:
 
-```sh
-claude mcp add --transport http my-app <MCP address> --header "Authorization: Bearer <token>"
+```jsonc
+// .mcp.json, with MY_APP_TOKEN set in the environment: the token is in no file and no command line
+{ "mcpServers": { "my-app": { "type": "http", "url": "<MCP address>",
+  "headers": { "Authorization": "Bearer ${MY_APP_TOKEN}" } } } }
 ```
 
 ## Installing and importing apps

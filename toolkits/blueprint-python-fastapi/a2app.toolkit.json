@@ -2,6 +2,7 @@
   "id": "blueprint-python-fastapi",
   "description": "Agent App blueprint: FastAPI backend + SQLite store with a native Python A2App adapter (the served surface and pure rules in Python). NOT part of the framework.",
   "template": "template",
+  "mcp": true,
   "adapterVersionFrom": "a2app_adapter.py",
   "systemPaths": [
     "manifest.json",

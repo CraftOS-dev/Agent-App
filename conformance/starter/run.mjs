@@ -29,6 +29,7 @@ if (!base || !admin) {
 }
 
 const failures = [];
+const skipped = [];
 let passed = 0;
 /** JSON with object keys sorted (RFC 8785 for these plain values): a server's
  *  key order is not behaviour, and it is the approval key's canonical form. */
@@ -196,7 +197,7 @@ if (Array.isArray(identity?.transports)) {
   check("…one that names this app is answered", (await naming(appId)).status, 200);
   check("…and identity answers whatever is named", (await naming("someone-else", "/api/_a2app")).json?.app?.id, appId);
 } else {
-  console.log("note: this app publishes no transports (spec/v0_2/transports.md): its checks are skipped");
+  skipped.push("naming the app: it publishes no transports");
 }
 
 /* -------------------------------------------------------- transports: MCP */
@@ -270,6 +271,8 @@ if (typeof identity?.mcpUrl === "string") {
   const onHttp = await fetch(`${base}/api/collections/tasks/records`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${admin}` }, body: JSON.stringify({ title: "no" }) });
   ok("MCP: a bearer token is taken on its endpoint only", onHttp.status === 401);
   const me = (await tool("whoami")).answer;
+  check("MCP: whoami says the order the app asks for", me?.transports, identity.transports);
+  ok("MCP: …and so does the first describe", typeof (await tool("describe")).answer?.conventions?.transports === "string");
   check("MCP: whoami says the app and the caller", [me?.app?.id, me?.credentialId, me?.principal], [appId, "cred_local", "owner"]);
 
   check("MCP: describe is the answer HTTP gives", (await tool("describe", { path: "planning/tasks" })).answer, (await call("GET", "/api/_a2app/describe/planning/tasks")).json);
@@ -307,7 +310,7 @@ if (typeof identity?.mcpUrl === "string") {
   check("MCP: tasks complete", (await tool("tasks", { action: "complete", id: jobId, status: "completed", result: {} })).answer?.status, "completed");
   check("MCP: a task id that would leave its place does not", (await tool("tasks", { action: "get", id: `${jobId}/credential` })).answer?.code, "task_not_found");
 } else {
-  console.log("note: this app publishes no mcpUrl (spec/v0_2/transports.md): its checks are skipped");
+  skipped.push("MCP: it publishes no mcpUrl");
 }
 
 /* -------------------------------------------------------------- report */
@@ -317,4 +320,7 @@ if (failures.length > 0) {
   for (const f of failures) console.log(`  [FAIL] ${f}\n`);
   process.exit(1);
 }
-console.log(`starter conformance against ${base}: all ${passed} checks passed`);
+// Not "all": what an app does not serve was not checked, and the last line is
+// the one that gets read.
+if (skipped.length > 0) console.log(`starter conformance against ${base}: ${passed} checks passed, NOT CHECKED (spec/v0_2/transports.md): ${skipped.join("; ")}`);
+else console.log(`starter conformance against ${base}: all ${passed} checks passed`);

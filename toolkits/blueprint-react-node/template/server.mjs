@@ -366,7 +366,7 @@ const a2app = createA2App(binding, {
   ...(manifest.transports !== undefined ? { transports: manifest.transports } : {}),
   allowedOrigins: [`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`],
   publicUrl: NETWORK.publicUrl,
-  credentialHint: "Read the app's .agent-token file (mode 0600) in the project directory.",
+  credentialHint: "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.",
   // Adapter-owned state (idempotency keys, tasks, events, grants, audit) lives
   // beside the records, inside the toolkit's declared lifecycle dataDir. The
   // idempotency table MUST survive a restart: a restart is exactly when a

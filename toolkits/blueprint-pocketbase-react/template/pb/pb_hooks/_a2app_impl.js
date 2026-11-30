@@ -317,7 +317,7 @@ function describe(e, segments) {
     // The app's id and name come from the manifest, as in identity — never from
     // PocketBase's settings.meta.appName, which a fresh database answers "Acme".
     const app = manifest ? { id: manifest.id, name: manifest.name || null } : null;
-    return { app: app, modules: mods, operations: ops, entityModule: map, problems: problems };
+    return { app: app, transports: manifest ? servedTransports(manifest) : [], modules: mods, operations: ops, entityModule: map, problems: problems };
   }
 
   /* ------------------------------------------------------------- levels */
@@ -336,7 +336,7 @@ function describe(e, segments) {
       level: "root",
       app: appPart.app,
       modules: rows,
-      conventions: conventions(),
+      conventions: Object.assign(conventions(), { transports: require(`${__hooks}/_a2app_mcp.js`).transportOrderText(appPart.transports) }),
       next: ["describe/{module}", "describe?find={term}"],
     };
   }
@@ -880,7 +880,7 @@ function deleteGuard(e) {
  */
 
 const TOKEN_FILE = ".agent-token";
-const CREDENTIAL_HINT = "Read the app's .agent-token file (mode 0600) in the project directory, and send it as X-A2App-Token.";
+const CREDENTIAL_HINT = "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own.";
 /** Said to an agent whose credential stopped working (revoked, expired, or its
  *  person deactivated): a new one is the person's to give. */
 const RENEW_HINT = "Ask the person this agent acts for to approve it again (a2app <app> login), or the app's owner for a new credential.";

@@ -33,7 +33,7 @@ import {
   type Access,
   type DescribeDeps,
 } from "./describe.js";
-import { AGENT_TEXT, boundAppText } from "./agentText.js";
+import { AGENT_TEXT, boundAppText, transportOrderText } from "./agentText.js";
 import { judgeApproval, plainJson, type Preview } from "./approval.js";
 import { canonicalize, sha256Prefixed } from "./canon.js";
 import { FileStateStore, InMemoryStateStore, knownEventTypes, type StateStore, type StoredTask } from "./store.js";
@@ -451,6 +451,9 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       honesty:
         "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
       ...(config.conventions ?? {}),
+      // Last, so it is the order the app declares and publishes, whatever else
+      // its conventions say.
+      transports: transportOrderText(transports),
     };
   }
 
@@ -761,6 +764,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
           appName: binding.appName,
           adapterVersion: binding.adapterVersion,
           identity: identityDoc,
+          transports,
           modules: () => config.modules.map((m) => m.name),
           route: handle,
           isForeignOrigin,

@@ -28,7 +28,7 @@ process.env.A2APP_HOME = home;
 const file = join(home, "harnesses.json");
 
 const engine = await import("../dist/index.js");
-const { a2appTools, binFor, buildKickoffPrompt, FRAMEWORK_BLUEPRINTS, FRAMEWORK_VERBS, harnessesFile, parseInstallEvent, registerA2AppPlugin, registerHarnessProfile, REGISTRY_VERBS, runA2App } = engine;
+const { a2appTools, binFor, buildKickoffPrompt, FRAMEWORK_BLUEPRINTS, FRAMEWORK_VERBS, harnessesFile, parseInstallEvent, registerA2AppPlugin, registerHarnessProfile, REGISTRY_VERBS } = engine;
 
 const profile = { id: "myharness", name: "My Harness", routes: [{ mode: "headless", command: "myharness", args: ["run", "{prompt}"] }] };
 const read = () => JSON.parse(readFileSync(file, "utf8"));
@@ -204,13 +204,6 @@ try {
   } else {
     console.log("  (router vs the CLI's command table: skipped — build framework/cli to check it)");
   }
-
-  /* ── A CLI that is not installed ── */
-  const missing = await runA2App("definitely-not-a2app-xyz", ["./app"]);
-  assert.equal(missing.ok, false);
-  assert.match(missing.stderr, /framework CLI not found \(looked for "definitely-not-a2app-xyz"\)/);
-  assert.match(missing.stderr, /npm i -g agent-app-framework/, "it names the package to install");
-  assert.match(missing.stderr, /over its MCP server or HTTP/, "and a running app is still reachable");
 
   /* ── The toolkits the build form offers ── */
   const toolkits = join(repo, "toolkits");

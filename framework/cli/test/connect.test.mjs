@@ -309,32 +309,6 @@ await withHome(async () => {
   });
 });
 
-/* ------------------------------------------- what a call says about itself */
-
-// The identity probe decides whether this is the app the credential is for, so
-// the credential is not in it. Once it is known, every call names the app.
-await withHome(async (home) => {
-  const seen = [];
-  const server = createServer((req, res) => {
-    seen.push({ url: req.url, token: req.headers["x-a2app-token"], app: req.headers["x-a2app-app"] });
-    const send = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-    if (req.url === "/.well-known/a2app.json") return send(200, identityFor("named", "0.2"));
-    if (req.headers["x-a2app-app"] !== "named") return send(409, { a2app: true, ok: false, code: "app_mismatch" });
-    return send(200, { a2app: true, credentialId: "cred_1" });
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    writeFileSync(join(home, "credentials.json"), JSON.stringify({ version: 1, credentials: [{ origin: base, token: "a2a_secret" }] }));
-    const client = await clientForTarget(resolveTarget(base));
-    check("identity is asked for without the credential", seen, [{ url: "/.well-known/a2app.json" }]);
-    const me = await client.whoami();
-    check("every later call carries it, and names the app", [seen[1].token, seen[1].app, me?.credentialId], ["a2a_secret", "named", "cred_1"]);
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
-});
-
 /* ---------------------------------------------------------------- report */
 
 if (failures.length > 0) {

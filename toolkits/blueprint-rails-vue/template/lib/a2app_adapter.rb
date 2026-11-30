@@ -2041,7 +2041,7 @@ module A2appAdapter
         @allowed_hosts["#{uri.hostname.downcase}:#{uri.port}"] = true
       end
       @runners = operation_runners || {}
-      @credential_hint = credential_hint || "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
+      @credential_hint = credential_hint || "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
       @env = env
       # The served View's fingerprint (the wiring passes StaticView#version),
       # published as identity's `appVersion`: the marker that moves for a

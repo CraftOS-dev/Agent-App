@@ -7,10 +7,23 @@
  * agent's credential anywhere else.
  */
 
-/** The closed set of transports. Extending it is a protocol version change. */
-export const TRANSPORTS = ["cli", "mcp", "http"] as const;
+/**
+ * The transports, in the default order: the one table everything in TypeScript
+ * reads. Extending it is a protocol version change, and whatever must then say
+ * what the new one means is keyed by {@link Transport}, so it does not compile
+ * until it does. Outside TypeScript the set is in the 0.2 schemas
+ * (`identity`, `manifest`, `inspect-report`) and in each native adapter.
+ */
+export const TRANSPORT_TABLE = {
+  /** `label` for people and logs; `named` inside a sentence an agent reads */
+  cli: { label: "CLI", named: "the a2app CLI" },
+  mcp: { label: "MCP", named: "its MCP server" },
+  http: { label: "HTTP", named: "HTTP requests" },
+} as const;
 
-export type Transport = (typeof TRANSPORTS)[number];
+export type Transport = keyof typeof TRANSPORT_TABLE;
+
+export const TRANSPORTS = Object.keys(TRANSPORT_TABLE) as Transport[];
 
 /** What an app that declares nothing asks for: the CLI, then the rest. */
 export const DEFAULT_TRANSPORTS: readonly Transport[] = TRANSPORTS;

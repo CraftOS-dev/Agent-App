@@ -3659,7 +3659,7 @@ const renewHint = "Ask the person this agent acts for to approve it again (a2app
 // defaultCredentialHint is the `how` on a 401 agent_token_required. It
 // describes a file on the app's own host, so it is an answer only the app's
 // owner can act on; an app served to others sets AdapterConfig.CredentialHint.
-const defaultCredentialHint = "A credential goes in X-A2App-Token: the value of A2APP_TOKEN where the agent has one, or one its person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
+const defaultCredentialHint = "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
 
 // appTextMax is the cap on app-supplied text forwarded into an agent's
 // context: long enough for a hint, far too short to carry instructions.

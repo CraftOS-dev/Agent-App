@@ -24,8 +24,7 @@
  * session. No SDK: the surface is a dozen messages, and an adapter's dependencies
  * are every app's dependencies.
  */
-import type { Transport } from "@a2app/rules";
-import { AGENT_TEXT, boundAppText, transportOrderText } from "./agentText.js";
+import { AGENT_TEXT, boundAppText } from "./agentText.js";
 import type { A2AppReply, A2AppRequest } from "./types.js";
 
 /** Where the endpoint lives; the app's id is the next segment. */
@@ -68,8 +67,8 @@ export interface McpDeps {
   adapterVersion: string;
   /** the identity document, for `whoami` */
   identity: () => Record<string, unknown>;
-  /** the order the app asks agents to try (spec §2) */
-  transports: readonly Transport[];
+  /** the order the app asks agents to try (spec §2), as this caller is told it */
+  transportsFor: (req: A2AppRequest | null) => string;
   modules: () => string[];
   /** the adapter's router: where every tool call goes */
   route: (req: A2AppRequest) => Promise<A2AppReply | null>;
@@ -294,7 +293,7 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
   const name = boundAppText(deps.appName, NAME_MAX) ?? deps.appId;
   const serverInfo = { name, version: deps.adapterVersion };
   const capabilities = { tools: {} };
-  const instructions = `${AGENT_TEXT.mcpInstructions} ${transportOrderText(deps.transports)}`;
+  const instructionsFor = (req: A2AppRequest | null): string => `${AGENT_TEXT.mcpInstructions} ${deps.transportsFor(req)}`;
 
   const rpcError = (status: number, id: unknown, code: number, message: string, data?: Json): A2AppReply => ({
     status,
@@ -450,7 +449,9 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
     if (limited) return limited;
     if (method === "tools/list") return result({ tools: MCP_TOOLS, ...cacheable });
     if (method === "server/discover") {
-      return result({ supportedVersions: [MCP_VERSION, ...MCP_LEGACY_VERSIONS], capabilities, instructions, ...cacheable });
+      // Cacheable for everyone, so it says nothing of this caller: describe and
+      // whoami do.
+      return result({ supportedVersions: [MCP_VERSION, ...MCP_LEGACY_VERSIONS], capabilities, instructions: instructionsFor(null), ...cacheable });
     }
     if (method === "ping" && !modern) return result({});
     return rpcError(modern ? 404 : 200, id, RPC.UNKNOWN_METHOD, `Method not found: ${method}`);
@@ -517,7 +518,7 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
       if (limited) return limited;
       const asked = params["protocolVersion"];
       const protocolVersion = typeof asked === "string" && MCP_LEGACY_VERSIONS.includes(asked) ? asked : MCP_LEGACY_VERSIONS[0];
-      return { status: 200, json: { jsonrpc: "2.0", id, result: { protocolVersion, capabilities, serverInfo, instructions } } };
+      return { status: 200, json: { jsonrpc: "2.0", id, result: { protocolVersion, capabilities, serverInfo, instructions: instructionsFor(inner) } } };
     }
 
     const meta = isObject(params["_meta"]) ? params["_meta"] : {};

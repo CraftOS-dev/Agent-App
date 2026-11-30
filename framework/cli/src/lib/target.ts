@@ -17,7 +17,7 @@
  */
 import { A2AppClient } from "@a2app/sdk";
 import { isRemoteAddress, loadProject, operateTarget, readAgentToken, UsageError, type Project } from "./project.js";
-import { credentialFor, originOf, pinAppId, pinnedAppId } from "./remote.js";
+import { credentialFor, environmentToken, originOf, pinAppId, pinnedAppId } from "./remote.js";
 import { credentialKey } from "./describeCache.js";
 import { homePath } from "./home.js";
 import { log } from "./log.js";
@@ -202,6 +202,9 @@ async function openClient(target: Target): Promise<{ client: A2AppClient; token:
   const token = credentialFor(target.origin, target.expectedAppId, (m) => log.warn(m));
   const client = new A2AppClient({ baseUrl: target.baseUrl, token, agentName: process.env["A2APP_AGENT"] ?? "a2app-cli" });
   await verifyRemote(client, target);
+  // Known only now for an address met for the first time, and nothing but the
+  // anonymous identity request has been sent yet.
+  environmentToken(target.appId);
   return { client, token };
 }
 
@@ -217,7 +220,7 @@ async function localClient(project: Project): Promise<{ client: A2AppClient; tok
   const delegated =
     route.env === "live"
       ? credentialFor(originOf(project.baseUrl), project.manifest.id, (m) => log.warn(m))
-      : process.env["A2APP_TOKEN"]?.trim() || null;
+      : environmentToken(project.manifest.id);
   const token = delegated ?? readAgentToken(project.dir);
   return {
     client: new A2AppClient({ baseUrl: route.baseUrl, token, agentName: process.env["A2APP_AGENT"] ?? "a2app-cli" }),

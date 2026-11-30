@@ -16,10 +16,11 @@ Each plugin builds against its harness's SDK in that harness's toolchain (the Ty
 
 ## When the CLI is missing, or the app asks for something else
 
-The tools here shell the CLIs, so an agent whose plugin cannot find them is told so, how to
-install them, and that a running app can still be operated over its MCP server or HTTP. Which
-of the three an app asks for first is in its `transports`, and choosing is the
-[operator skill](../skills/operator/SKILL.md)'s ("Choosing the transport").
+The operate tools follow the app's `transports`: the CLI by default, the app's MCP server or
+HTTP where the app asks for them first, and the first of the rest when the CLI is not
+installed ([wire.ts](integration-starter/src/wire.ts)). They hold what the CLI would hold and
+send it only to the app expected. A refusal is the app's answer: no tool tries another
+transport because one said no. Build and package tools need the CLI, and say who installs it.
 
 No plugin adds an app's MCP server to a harness on its own: that puts a credential in the
 harness's settings, which is the person's to do. They create a token on the app's account page
@@ -148,10 +149,11 @@ exactly that. What the plugins here register:
 | [pi/](pi/) | `pi` | `pi -p {prompt}`, written by a Pi extension |
 
 A run operates the app by the first of the app's `transports` its route can reach,
-and the prompt is written for it. A harness that takes an MCP server on its command
-line says how in `mcpArgs`; one that may send requests itself says so in
-`transports`; a route with neither is operated by the CLI. The
-[CLI's README](../framework/cli/README.md#bridge-the-appagent-direction) has both.
+and the prompt is written for it. A route says what its harness can do: arguments per
+transport (`argsFor`), its own MCP configuration format (`mcpConfig`), and `"prompt":
+"json"` for a harness that reads no prose. A route with none of them is operated by the
+CLI. The [CLI's README](../framework/cli/README.md#bridge-the-appagent-direction) has all
+of it.
 
 What a plugin must **not** do is start a bridge on a user's behalf. A bridge lets
 an app start agent runs, which is a capability a person grants once, knowingly,

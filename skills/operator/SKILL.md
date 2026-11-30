@@ -66,7 +66,16 @@ none of them lets you do more than another.
 
 **A refusal is an answer, not a missing transport.** A `401`, `403`, `428`, a
 blocked operation or a guard error is what the app says on every transport. Never
-try another one to get a different answer.
+try another one, or another credential you happen to find, to get a different
+answer. What to do instead:
+
+- `insufficient_scope` names the scope you lack in `required`. Tell the person: they
+  give it on the app's account page (`/_a2app/account`), or approve a new sign-in.
+- `approval_required`: tell the person exactly what the call would do, and stop until
+  they say yes in so many words. There is no page for it: their answer to you is the
+  approval, and the key only ties it to that call. If they can't be reached, leave it
+  undone and say so. Asking again later is cheap, and an approval you gave yourself
+  isn't one.
 
 ## Operating over MCP
 
@@ -75,13 +84,17 @@ the modules; then `module`, `module/entity`, `module/entity/id` — each answer'
 `next` names the moves), `list_records`, `get_record`, `create_record`,
 `update_record`, `delete_record`, `query_operation` (read-only operations),
 `run_operation`, `tasks`, and `whoami`, which also says what the user is looking at.
+Entities and operations go by their own names (`tasks`, not `planning/tasks`), and an
+operation is preferred over a raw write wherever one does the job.
 
 - An answer is the app's JSON. `isError` with `code` is a refusal: fix what it names.
 - `approval_required` → the person approves → the same call again with `approval`
   set to its `approvalKey`. You never approve it yourself.
 - `idempotencyKey` on any write you might retry. Dates are ISO 8601, refs are ids.
-- `409 app_mismatch`: the address is for another app than the one now there. Stop
-  and tell the person.
+- `409 app_mismatch`: this server was set up for another app than the one now there,
+  so it isn't this app's MCP server. If you were given the app itself (its directory,
+  or its id), go to the next transport in its order and tell the person the address
+  is stale. If that address was all you were given, stop and tell them.
 - A `401` is the harness's credential: the person renews it in their connection
   settings (they create one on the app's account page, `/_a2app/account`).
 
@@ -104,8 +117,9 @@ The same protocol the CLI speaks, one request at a time:
    `?find=<term>`. Each answer's `next` names the legal moves.
 5. Records: `GET {base}/api/collections/{entity}/records?filter=&sort=&perPage=`,
    `GET …/{id}`, `POST …`, `PATCH …/{id}`, `DELETE …/{id}`.
-6. Operations: `POST {base}/api/ops/{operation}` with its parameters as a JSON
-   object, always as declared. `428 approval_required` carries an `approvalKey`
+6. Operations, preferred over a raw write wherever one does the job:
+   `POST {base}/api/ops/{operation}` with its declared parameters as a JSON object.
+   `428 approval_required` carries an `approvalKey`
    for that exact call: the person approves, then you repeat the call unchanged
    with `X-A2App-Approval: <approvalKey>`.
 7. `Idempotency-Key: <unique>` on any write you might retry.

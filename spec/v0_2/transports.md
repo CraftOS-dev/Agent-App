@@ -61,7 +61,7 @@ A client resolves `mcpUrl` against the origin it reached the app at. It refuses 
 | Transport | Reachable when |
 |---|---|
 | `cli` | `a2app version` runs |
-| `mcp` | the app serves it (`mcpUrl`), and the harness already has that endpoint connected. An agent does not change its own harness's configuration to connect one |
+| `mcp` | the app serves it (`mcpUrl`), and the harness already has that endpoint connected. One that answers `app_mismatch` is another app's, and so not this one's. An agent does not change its own harness's configuration to connect one |
 | `http` | the agent can send requests to the app's origin |
 
 With no order, `mcp` comes before `http`: a harness holds the credential for `mcp`, while with `http` it passes through the agent's context.
@@ -103,7 +103,7 @@ An app that serves `mcp` is a [Model Context Protocol](https://modelcontextproto
 
 ### 6.3 Tools
 
-Ten, the same in every app, word for word those of [`mcp-tools.json`](mcp-tools.json). An app adds no tool, and no text of the app's reaches a tool's name, description or schema. What the app can do is read a level at a time through `describe`, as on every transport.
+Ten, the same in every app, word for word those of [`mcp-tools.json`](mcp-tools.json). An entity or an operation goes by its own name; only `describe` takes a path. An app adds no tool, and no text of the app's reaches a tool's name, description or schema. What the app can do is read a level at a time through `describe`, as on every transport.
 
 | Tool | The request it makes |
 |---|---|

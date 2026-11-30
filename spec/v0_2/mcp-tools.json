@@ -1,7 +1,7 @@
 [
   {
     "name": "describe",
-    "description": "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here.",
+    "description": "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here. The other tools take an entity or operation by its own name, without the path.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -264,7 +264,7 @@
         },
         "status": {
           "type": "string",
-          "description": "list: submitted (default), working, … complete: completed or failed."
+          "description": "list: submitted (default), working, … complete needs it: completed or failed."
         },
         "step": {
           "type": "string"

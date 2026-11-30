@@ -115,7 +115,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "describe",
     description:
-      "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here.",
+      "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here. The other tools take an entity or operation by its own name, without the path.",
     properties: {
       path: { type: "string" },
       find: { type: "string", description: "Search names instead; answers with paths." },
@@ -190,7 +190,7 @@ const TOOLS: readonly Tool[] = [
     properties: {
       action: { type: "string", enum: ["list", "get", "claim", "progress", "complete", "cancel"] },
       id: { type: "string", description: "The task; every action but list." },
-      status: { type: "string", description: "list: submitted (default), working, … complete: completed or failed." },
+      status: { type: "string", description: "list: submitted (default), working, … complete needs it: completed or failed." },
       step: { type: "string" },
       percent: { type: "integer" },
       ask: { type: "string", description: "progress: a question for the person." },

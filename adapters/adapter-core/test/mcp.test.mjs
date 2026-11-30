@@ -287,6 +287,12 @@ const http = (base, method, path, { token, body, headers = {} } = {}) =>
   check("query_operation runs a read-only one", (await tool(base, "query_operation", { operation: "count" }, { token: READER })).answer.result, { count: 1 });
   const notReadOnly = await tool(base, "query_operation", { operation: "stamp", args: { note: "n1" } }, { token: FULL });
   check("…and no other: a harness may run it unasked", [notReadOnly.answer.code, calls.map((c) => c[0])], ["not_read_only", ["count"]]);
+  calls.length = 0;
+  for (const name of ["st%61mp", "%73tamp", "stamp%20", "w%69pe"]) {
+    const r = await tool(base, "query_operation", { operation: name, args: { note: "n1" } }, { token: FULL });
+    ok(`…nor one under an encoded name (${name}: ${r.answer.code})`, r.isError && calls.length === 0);
+  }
+  check("an encoded read-only name is the operation it names", (await tool(base, "query_operation", { operation: "c%6Funt" }, { token: FULL })).answer.result, { count: 1 });
   check("…nor one the app never declared", (await tool(base, "query_operation", { operation: "nope" }, { token: FULL })).answer.code, "unknown_operation");
   check("run_operation", (await tool(base, "run_operation", { operation: "stamp", args: { note: "n1" } }, { token: FULL })).answer.ok, true);
   check("an operation's parameters are guarded", (await tool(base, "run_operation", { operation: "stamp", args: {} }, { token: FULL })).answer.code, "missing_required");

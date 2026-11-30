@@ -292,6 +292,7 @@ if (typeof identity?.mcpUrl === "string") {
   check("MCP: delete_record", (await tool("delete_record", { entity: "tasks", id: added.answer?.id })).isError, false);
   check("MCP: …is gone over HTTP", (await call("GET", `/api/collections/tasks/records/${added.answer?.id}`)).status, 404);
 
+  check("MCP: …under an encoded name too", (await tool("query_operation", { operation: "clear%2Ddone" })).answer?.code, "not_read_only");
   check("MCP: query_operation refuses an operation that changes things", (await tool("query_operation", { operation: "clear-done" })).answer?.code, "not_read_only");
   const overHttp = (await call("POST", "/api/ops/clear-done", { body: {} })).json;
   const wants = await tool("run_operation", { operation: "clear-done" });

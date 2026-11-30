@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { moduleNameProblem, validatePredicate, PROTOCOL_TYPES } from "@a2app/rules";
+import { moduleNameProblem, transportsProblem, validatePredicate, PROTOCOL_TYPES } from "@a2app/rules";
 import { readJsonFile } from "./json.js";
 
 export interface FrameworkFileProblem {
@@ -56,6 +56,11 @@ export function validateManifest(projectDir: string): FrameworkFileProblem[] {
   for (const k of ["id", "name", "agentAppVersion", "adapterVersion", "authMode", "modules", "pipeline"]) req(k);
   if (m.authMode !== undefined && m.authMode !== "none" && m.authMode !== "multi-user") {
     problems.push({ file, message: `authMode must be "none" or "multi-user", got ${JSON.stringify(m.authMode)}` });
+  }
+  // Optional: an app that declares nothing is reached by CLI, then MCP, then HTTP.
+  if (m.transports !== undefined) {
+    const problem = transportsProblem(m.transports);
+    if (problem) problems.push({ file, message: problem });
   }
 
   // Modules are the organizing unit: the root of describe lists them, and every

@@ -1,5 +1,5 @@
 /**
- * agent-app <dir> scaffold --blueprint <id|path> [--name "..."] [--port N] [--auth-mode none|multi-user] [--checkpoints ui|chat]
+ * agent-app <dir> scaffold --blueprint <id|path> [--name "..."] [--port N] [--auth-mode none|multi-user] [--transport cli|mcp|http] [--checkpoints ui|chat]
  *
  * Scaffold a new Agent App: vendor the blueprint, assign a fresh identity, stamp
  * versions, write the ownership canon, provision the agent credential, and
@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { isTransport, transportsFirst } from "@a2app/rules";
 import { writeSystemHashes } from "../lib/canon.js";
 import { flag, hasFlag } from "../lib/args.js";
 import { writeCheckpoints } from "../lib/checkpoint.js";
@@ -79,6 +80,13 @@ export async function run(args: string[], app: string): Promise<number> {
     throw new UsageError(`--checkpoints is "ui" or "chat" (got "${checkpoints}")`);
   }
 
+  // The transport agents try first (spec/v0_2/transports.md): the CLI unless
+  // the person asked for another.
+  const transport = flag(args, "transport") ?? "cli";
+  if (!isTransport(transport)) {
+    throw new UsageError(`--transport is "cli", "mcp" or "http" (got "${transport}")`);
+  }
+
   const name = flag(args, "name") ?? basename(dir);
   // Every app is built on a blueprint (`blueprint-base` is the one with no
   // stack). Without one there is nothing to build on, so the choice is asked
@@ -130,6 +138,9 @@ export async function run(args: string[], app: string): Promise<number> {
       throw new UsageError(`--auth-mode is "none" or "multi-user" (got "${String(authMode)}")`);
     }
     manifest.authMode = authMode;
+    // Written out even when it is the default, so the choice is in the file its
+    // builder edits. Placed beside authMode; a blueprint's own order gives way.
+    manifest.transports = transportsFirst(transport);
     // Every app needs at least one module before it can declare an entity, so a
     // blueprint that ships none gets a single starter to rename. Seeding it here
     // rather than leaving the key absent means a freshly scaffolded app serves a

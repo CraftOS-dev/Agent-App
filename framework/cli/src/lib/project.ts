@@ -7,6 +7,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { Transport } from "@a2app/rules";
 import { A2AppClient } from "@a2app/sdk";
 import { readDevRecord } from "./instance.js";
 import { appPort, identifyApp } from "./net.js";
@@ -28,6 +29,9 @@ export interface Manifest {
    * anything that belongs to one.
    */
   modules: { name: string; summary?: string }[];
+  /** the transports agents reach the app by, in the order they try them;
+   *  absent: cli, mcp, http (spec/v0_2/transports.md) */
+  transports?: Transport[];
   modificationLock?: boolean;
   capabilities?: Record<string, unknown>;
   pipeline: { install: string; build: string; start: string; health: string };

@@ -15,7 +15,7 @@ needs code changes, that's the modify skill.
   status (`running` / `stopped` / `missing`), probed live rather than remembered.
   Commands accept a registered app id or name wherever they accept a directory.
 - Per project (the adapter’s app part): `manifest.json` (id, name, `authMode`,
-  port, pipeline, and the app’s **modules**), `AGENT_APP.md` (what it does),
+  port, pipeline, `transports`, and the app’s **modules**), `AGENT_APP.md` (what it does),
   `operations.json` (its declared operations, each with a module and typed params).
 - Identity: `a2app <dir> identity` — confirm `app.id` is the app you intend before
   writing, and cache the app's self-description (`describe`) against its
@@ -44,9 +44,60 @@ needs code changes, that's the modify skill.
   (`GET /api/_a2app/describe[/{path}]`, one level per request). Never start
   servers by hand.
 
+## Choosing the transport
+
+An app is reached by CLI, by MCP or by HTTP. All three end at the same checks, so
+none of them lets you do more than another.
+
+1. The person or the task names one → use it.
+2. Otherwise take the app's own order and use the **first you can reach**: the
+   `transports` of its identity document (`a2app <dir> identity`, or
+   `GET /.well-known/a2app.json`), or of its `manifest.json`. No list means
+   `cli`, then `mcp`, then `http`.
+3. Stay on it for the task. Move down the list only when it can no longer be
+   reached — the binary is missing, the MCP server disconnected, the app stopped
+   answering there.
+
+| Transport | You can reach it when |
+|---|---|
+| `cli` | `a2app version` runs. It is not installed? Don't install it on your own; go to the next one, and tell the person |
+| `mcp` | your tool list already has this app's MCP tools. Check with its `whoami` tool that `app.id` is the app you mean. Don't edit your harness's configuration to add it: give the person the `mcpUrl` and let them |
+| `http` | you can send requests to the app's address |
+
+**A refusal is an answer, not a missing transport.** A `401`, `403`, `428`, a
+blocked operation or a guard error is what the app says on every transport. Never
+try another one to get a different answer.
+
+## Operating over HTTP (no CLI, no MCP)
+
+The same protocol the CLI speaks, one request at a time:
+
+1. `GET {base}/.well-known/a2app.json` (or `{base}/api/_a2app`). Go on only with
+   `a2app: true`, a `protocol` you know, and the `app.id` you expect. Remember that
+   id, and stop if it ever changes.
+2. Send `X-A2App-Token: <credential>` on calls that need one, and
+   `X-A2App-Agent: <your name>`. The credential is `A2APP_TOKEN` from your
+   environment, or one the person created for you on the app's account page
+   (`{base}/_a2app/account`). Never read it from the app's files, never ask for a
+   password, and never print it.
+3. `GET {base}/api/_a2app/whoami` — who you act for, and your scopes.
+4. `GET {base}/api/_a2app/describe`, then `/describe/{module}`,
+   `/describe/{module}/{entity}`, `/describe/{module}/{entity}/{id}`; or
+   `?find=<term>`. Each answer's `next` names the legal moves.
+5. Records: `GET {base}/api/collections/{entity}/records?filter=&sort=&perPage=`,
+   `GET …/{id}`, `POST …`, `PATCH …/{id}`, `DELETE …/{id}`.
+6. Operations: `POST {base}/api/ops/{operation}` with its parameters as a JSON
+   object, always as declared. `428 approval_required` carries an `approvalKey`
+   for that exact call: the person approves, then you repeat the call unchanged
+   with `X-A2App-Approval: <approvalKey>`.
+7. `Idempotency-Key: <unique>` on any write you might retry.
+
+You coerce what the CLI would have: ISO 8601 dates, record ids instead of labels.
+Every error is `{ok: false, code, message, …}`: branch on `code`.
+
 ## Operating an app (using it on the user's behalf)
 
-Use the **`a2app` CLI** (anything it does, any agent can do over the A2App
+This is the **`a2app` CLI** (anything it does, any agent can do over the A2App
 protocol). **The CLI is a walk, not a verb table**: its arguments name a place in
 the app, and you move inward one screen at a time — exactly as a person moves
 from a home screen into a section, a record, and an action.

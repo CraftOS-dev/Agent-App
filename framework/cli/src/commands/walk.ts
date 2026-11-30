@@ -26,6 +26,7 @@ import { collectFields, flag, positionals } from "../lib/args.js";
 import { UsageError } from "../lib/project.js";
 import { cacheDirFor, clientForTarget, connect } from "../lib/target.js";
 import { DescribeCache } from "../lib/describeCache.js";
+import { transportNotice } from "../lib/transportNotice.js";
 import { log } from "../lib/log.js";
 
 /** Flags the walk itself consumes; everything else is an operation parameter. */
@@ -73,6 +74,12 @@ export async function run(args: string[], app: string): Promise<number> {
   let path = "";
   let level = await fetchLevel(client, cache, "", false);
   if (level === null) return unreachable(app);
+
+  // Said on arrival only: at the root screen, where an agent first lands.
+  if (segments.length === 0) {
+    const notice = transportNotice(identity, target);
+    if (notice !== null) log.info(notice);
+  }
 
   // A bare `help` first segment is the reflexive gesture, not a location — but a
   // real module named `help` still wins, so nothing an app declares is shadowed.

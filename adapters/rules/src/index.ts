@@ -31,6 +31,10 @@ export const RULES_VERSION = "0.1.0";
  */
 export * from "./predicate.js";
 
+/** Transports (spec/v0_2/transports.md): the declaration the gate checks, the
+ *  adapter publishes and a client follows. One definition for all three. */
+export * from "./transports.js";
+
 /**
  * The per-response describe budget, in characters (A2APP-SPEC 1). Every describe
  * level fits this at any app size; an app whose module or entity would overflow

@@ -4,7 +4,7 @@
  * These mirror the normative JSON Schemas in `spec/v0_2/schema/*.json`. Where
  * these types and a schema disagree, the schema wins.
  */
-import type { ProtocolType } from "@a2app/rules";
+import type { ProtocolType, Transport } from "@a2app/rules";
 
 export const PROTOCOL_VERSION = "0.2";
 
@@ -28,6 +28,12 @@ export interface Identity {
   authMode?: "none" | "multi-user";
   /** 0.2: the path of the app's account page (sign in, approve an agent). */
   accountUrl?: string;
+  /** the app's transports in the order it asks agents to try them, without any
+   *  it does not serve. Absent on an app that predates them (transports.md §3). */
+  transports?: Transport[];
+  /** the path of the app's MCP endpoint, when it serves one. Resolve it with
+   *  `mcpEndpoint`, which refuses anything but a path on the app's own origin. */
+  mcpUrl?: string;
   /** non-normative extension used by safe-evolve: "dev" | "live" */
   env?: string;
   /**

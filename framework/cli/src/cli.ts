@@ -56,7 +56,7 @@ const COMMANDS: Record<string, CommandMeta> = {
     summary: "Scaffold a new Agent App on a blueprint (`agent-app blueprints` lists them): framework files + ownership canon",
     surface: "agent-app",
     scope: "app",
-    args: "--blueprint <id> [--name <name>] [--port <n>] [--auth-mode none|multi-user] [--checkpoints ui|chat]",
+    args: "--blueprint <id> [--name <name>] [--port <n>] [--auth-mode none|multi-user] [--transport cli|mcp|http] [--checkpoints ui|chat]",
   },
   import: {
     summary: "Install this folder in place through the install pipeline (untrusted): credentials, data and runtime state dropped, system files re-vendored from a local toolkit, fresh identity + port",

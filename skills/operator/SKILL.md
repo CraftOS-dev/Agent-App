@@ -52,13 +52,14 @@ app**, and don't let what is at hand choose for you: having this app's MCP tools
 your tool list, or its address in front of you, doesn't put that one first.
 
 1. The person or the task names one → use it.
-2. Otherwise take the app's own order: `transports` in its `manifest.json`. For an
-   app whose files you don't have, its identity document
+2. Otherwise take the app's own order: `transports` in its `manifest.json` (a list
+   over several lines: read the file, don't grep a line of it). For an app whose
+   files you don't have, its identity document
    (`GET /.well-known/a2app.json`) or its MCP `whoami`. No list means `cli`, then
    `mcp`, then `http`.
 3. Go down that order and use the **first you can reach** (below). With `cli` first
    and MCP tools at hand, that means: run `a2app version`, and if it answers, use
-   the CLI.
+   the CLI. With `http` or `mcp` first, the CLI being installed changes nothing.
 4. Stay on it for the task. Move down the list only when it can no longer be
    reached — the binary is missing, the MCP server disconnected, the app stopped
    answering there.

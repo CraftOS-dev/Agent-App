@@ -150,10 +150,9 @@ exactly that. What the plugins here register:
 
 A run operates the app by the first of the app's `transports` its route can reach,
 and the prompt is written for it. A route says what its harness can do: arguments per
-transport (`argsFor`), its own MCP configuration format (`mcpConfig`), and `"prompt":
-"json"` for a harness that reads no prose. A route with none of them is operated by the
-CLI. The [CLI's README](../framework/cli/README.md#bridge-the-appagent-direction) has all
-of it.
+transport (`argsFor`), and the `transports` it can use. A route with neither is operated
+by the CLI. The [CLI's README](../framework/cli/README.md#bridge-the-appagent-direction)
+has all of it.
 
 What a plugin must **not** do is start a bridge on a user's behalf. A bridge lets
 an app start agent runs, which is a capability a person grants once, knowingly,

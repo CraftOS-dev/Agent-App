@@ -49,16 +49,9 @@ export interface HeadlessRoute extends Operates {
   command: string;
   /** exactly one element carries {@link PROMPT_PLACEHOLDER}, unless `input` is "stdin" */
   args: string[];
-  /** the arguments for a run over another transport, in place of `args`, with
-   *  `{prompt}`, `{task}`, `{app}`, `{url}`, `{mcpUrl}` and `{mcpConfig}` (a file
-   *  the bridge writes for that run) in them */
+  /** the arguments for a run over another transport, in place of `args`; for MCP,
+   *  `{mcpConfig}` is a file the bridge writes for that run */
   argsFor?: Partial<Record<Transport, string[]>>;
-  /** the content of that file, with `{mcpUrl}`, `{token}` and `{mcpServer}` */
-  mcpConfig?: string;
-  /** the name the harness knows the app's MCP server by */
-  mcpServer?: string;
-  /** `json`: the task as one JSON document, for a harness that reads no prose */
-  prompt?: "text" | "json";
   input?: "arg" | "stdin";
   cwd?: string;
   timeoutMs?: number;

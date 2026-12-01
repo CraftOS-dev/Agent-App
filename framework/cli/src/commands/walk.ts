@@ -361,9 +361,10 @@ function truncationNote(truncated: number | undefined): string {
  * the wire form unchanged would hand an agent a line that does not run, which is
  * worse than printing nothing: the footer is the one thing it is meant to trust.
  */
-/** One word of a command line, quoted when it is more than that. */
+/** One word of a command line, quoted when it is more than that: a name or an id
+ *  is the app's data, and this is a line to run. A `{placeholder}` is neither. */
 function word(text: string): string {
-  return /^[\p{L}\p{N}._:@/{}<>[\]=?|-]+$/u.test(text) ? text : `"${text.replace(/(["\$`])/g, "\$1")}"`;
+  return /^(?:[\p{L}\p{N}._:@/=-]+|\{\w+\})$/u.test(text) ? text : `"${text.replace(/[\\"$`]/g, "\\$&")}"`;
 }
 
 /** A describe path as command words. Its first segment is a place even where it

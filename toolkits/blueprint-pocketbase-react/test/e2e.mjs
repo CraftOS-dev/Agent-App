@@ -528,7 +528,7 @@ try {
     check("…and no other", (await tool("query_operation", { operation: "wipe" })).answer?.code, "not_read_only");
     const kept = (await http("POST", records, { headers: agent, json: { title: "kept", status: "done" } })).json?.id;
     const hidden = await tool("query_operation", { operation: "clear%2Ddone" });
-    check("…however its name is encoded, and it runs nothing", [hidden.isError, hidden.answer?.code, (await http("GET", `${records}/${kept}`)).status], [true, "not_read_only", 200]);
+    check("…under an encoded name, which is another name, and it runs nothing", [hidden.isError, hidden.answer?.code, (await http("GET", `${records}/${kept}`)).status], [true, "unknown_operation", 200]);
     const twice = await tool("query_operation", { operation: "clear%252Ddone" });
     check("…nor encoded twice", [twice.answer?.code, (await http("GET", `${records}/${kept}`)).status], ["unknown_operation", 200]);
     await http("DELETE", `${records}/${kept}`, { headers: agent });

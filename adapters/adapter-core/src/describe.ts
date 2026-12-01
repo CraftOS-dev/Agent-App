@@ -161,22 +161,6 @@ function entitiesOfModule(entities: Record<string, EntityDef>, module: string): 
   return Object.entries(entities).filter(([, def]) => def.module === module);
 }
 
-/**
- * How much of a module the caller can use. An agent plans on this word, so two
- * of them are kept to the letter: `full` is everything in the module, and
- * `read-only` is nothing that changes anything. What lies between is `partial`,
- * and whoami's scopes say which part. An ops-only module (an adopted foreign app
- * has no entities at all) is judged by its operations alone.
- */
-function moduleAccess(entities: string[], ops: OperationDecl[], access: Access): "full" | "partial" | "read-only" | "none" {
-  const readable = entities.filter((name) => access.canRead(name)).length;
-  const writable = entities.filter((name) => access.canWrite(name)).length;
-  const runnable = ops.filter((o) => access.canRun(o.name));
-  if (readable === 0 && runnable.length === 0) return "none";
-  if (readable === entities.length && writable === entities.length && runnable.length === ops.length) return "full";
-  return writable === 0 && runnable.every((o) => o.readOnly === true) ? "read-only" : "partial";
-}
-
 /* -------------------------------------------------------------------- root */
 
 /**
@@ -198,11 +182,28 @@ export function buildRoot(
   const modules = deps.modules.map((m) => {
     const owned = entitiesOfModule(entities, m.name);
     const ops = deps.operations.filter((o) => o.module === m.name);
+    const readable = owned.filter(([name]) => access.canRead(name)).length;
+    const writable = owned.filter(([name]) => access.canWrite(name)).length;
+    const runnable = ops.filter((o) => access.canRun(o.name)).length;
+
+    // An ops-only module (an adopted foreign app has no entities at all) is
+    // reachable when any of its operations is.
+    const reach =
+      owned.length === 0
+        ? runnable === 0
+          ? "none"
+          : "full"
+        : readable === 0 && runnable === 0
+          ? "none"
+          : writable === owned.length && runnable === ops.length
+            ? "full"
+            : "read-only";
+
     const row: Record<string, unknown> = {
       name: m.name,
       entities: owned.length,
       operations: ops.length,
-      access: moduleAccess(owned.map(([name]) => name), ops, access),
+      access: reach,
     };
     if (m.summary) row.summary = m.summary;
     return row;

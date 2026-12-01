@@ -3125,18 +3125,6 @@ module A2appAdapter
       @entity_defs.select { |_n, d| d["module"] == mod }.to_a
     end
 
-    # How much of a module the caller can use. `full` is everything in it and
-    # `read-only` is nothing that changes anything; what lies between is
-    # `partial`, and whoami's scopes say which part.
-    def module_access(entities, ops, access)
-      readable = entities.count { |n| access["read"].call(n) }
-      writable = entities.count { |n| access["write"].call(n) }
-      runnable = ops.select { |o| access["run"].call(o["name"]) }
-      return "none" if readable.zero? && runnable.empty?
-      return "full" if readable == entities.length && writable == entities.length && runnable.length == ops.length
-      writable.zero? && runnable.all? { |o| o["readOnly"] == true } ? "read-only" : "partial"
-    end
-
     ROOT_NEXT = ["describe/{module}", "describe?find={term}"].freeze
 
     # The app's home screen: what modules exist, how big each is, and whether
@@ -3145,7 +3133,20 @@ module A2appAdapter
       modules = @modules.map do |m|
         owned = entities_of(m["name"])
         ops = @operations.select { |o| o["module"] == m["name"] }
-        reach = module_access(owned.map { |n, _d| n }, ops, access)
+        readable = owned.count { |n, _d| access["read"].call(n) }
+        writable = owned.count { |n, _d| access["write"].call(n) }
+        runnable = ops.count { |o| access["run"].call(o["name"]) }
+        # An ops-only module is reachable when any of its operations is.
+        reach =
+          if owned.empty?
+            runnable.zero? ? "none" : "full"
+          elsif readable.zero? && runnable.zero?
+            "none"
+          elsif writable == owned.length && runnable == ops.length
+            "full"
+          else
+            "read-only"
+          end
         row = { "name" => m["name"], "entities" => owned.length, "operations" => ops.length, "access" => reach }
         row["summary"] = m["summary"] if m["summary"]
         row

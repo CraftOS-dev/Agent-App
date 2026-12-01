@@ -2967,26 +2967,22 @@ class Adapter:
     def _entities_of(self, module: str) -> list[tuple]:
         return [(n, d) for n, d in self.entity_defs.items() if d.get("module") == module]
 
-    @staticmethod
-    def _module_access(entities: list[str], ops: list[dict], access: dict) -> str:
-        """How much of a module the caller can use. `full` is everything in it and
-        `read-only` is nothing that changes anything; what lies between is
-        `partial`, and whoami's scopes say which part."""
-        readable = sum(1 for n in entities if access["read"](n))
-        writable = sum(1 for n in entities if access["write"](n))
-        runnable = [o for o in ops if access["run"](o["name"])]
-        if readable == 0 and not runnable:
-            return "none"
-        if readable == len(entities) and writable == len(entities) and len(runnable) == len(ops):
-            return "full"
-        return "read-only" if writable == 0 and all(o.get("readOnly") is True for o in runnable) else "partial"
-
     def _describe_root(self, access: dict, show_all: bool, limited: bool = False) -> dict:
         modules = []
         for m in self.modules:
             owned = self._entities_of(m["name"])
             ops = [o for o in self.operations if o.get("module") == m["name"]]
-            reach = self._module_access([n for n, _ in owned], ops, access)
+            readable = sum(1 for n, _ in owned if access["read"](n))
+            writable = sum(1 for n, _ in owned if access["write"](n))
+            runnable = sum(1 for o in ops if access["run"](o["name"]))
+            if not owned:
+                reach = "none" if runnable == 0 else "full"
+            elif readable == 0 and runnable == 0:
+                reach = "none"
+            elif writable == len(owned) and runnable == len(ops):
+                reach = "full"
+            else:
+                reach = "read-only"
             row = {"name": m["name"], "entities": len(owned), "operations": len(ops), "access": reach}
             if m.get("summary"):
                 row["summary"] = m["summary"]

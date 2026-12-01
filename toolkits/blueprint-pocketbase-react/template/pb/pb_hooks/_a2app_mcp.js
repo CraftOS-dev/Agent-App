@@ -203,7 +203,7 @@ const TOOLS = [
   {
     name: "run_operation",
     description:
-      "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call: a person approves it, and the same call is made again with `approval`.",
+      "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what it would do in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
     properties: {
       operation: { type: "string" },
       args: { type: "object", description: "Its declared parameters." },
@@ -735,7 +735,7 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   // The tools: the spec's. By hash, since this file is alone in an app; the
   // blueprint's own e2e compares them with the file.
   check("ten tools", MCP_TOOLS.length, 10);
-  check("the spec's, word for word (by hash)", require("crypto").createHash("sha256").update(stable(MCP_TOOLS), "utf8").digest("hex"), "d59e736cd74bb26a6285c29664f5fcbe04db0e876aa94cbab71ca61935d51ee5");
+  check("the spec's, word for word (by hash)", require("crypto").createHash("sha256").update(stable(MCP_TOOLS), "utf8").digest("hex"), "4f846570d6836788dbc800eb7e7523aea59be68efe33214ca09e919639431a41");
 
   // The stateless revision.
   const found = rpc("server/discover", {}).json.result;

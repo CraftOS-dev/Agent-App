@@ -155,7 +155,7 @@ function identityDoc() {
 
 function describe(e, segments) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
-  const BUDGET = 2000;
+  const BUDGET = rules.DESCRIBE_BUDGET_CHARS;
   const query = e.requestInfo().query || {};
 
   const appPart = readAppPart();
@@ -312,8 +312,8 @@ function describe(e, segments) {
         problems.push('operation "' + o.name + '" declares no typed params (declare {} if it takes none)');
       }
     }
-    const unusable = manifest && manifest.transports !== undefined ? rules.transportsProblem(manifest.transports) : null;
-    if (unusable !== null) problems.push(unusable);
+    const declared = rules.appPartProblems(manifest, ops);
+    for (let i = 0; i < declared.length; i++) problems.push(declared[i]);
     // The app's id and name come from the manifest, as in identity — never from
     // PocketBase's settings.meta.appName, which a fresh database answers "Acme".
     const app = manifest ? { id: manifest.id, name: manifest.name || null } : null;
@@ -389,6 +389,7 @@ function describe(e, segments) {
       if (o.description) decl.description = o.description;
       if (o.readOnly) decl.readOnly = true;
       if (o.idempotent) decl.idempotent = true;
+      if (o.preview) decl.preview = o.preview;
       return decl;
     });
     const level = {
@@ -923,6 +924,7 @@ function ensureStore(app) {
     // AUTOINCREMENT, not a plain rowid: a pruned seq must never be handed out
     // again, or a client holding an old cursor would skip the new event.
     "CREATE TABLE IF NOT EXISTS _a2app_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, body TEXT NOT NULL)",
+    // Keyed by who asked, for what, and the key they were given (rules.approvalEntry).
     "CREATE TABLE IF NOT EXISTS _a2app_approvals (key TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _a2app_idempotency (scope TEXT NOT NULL, key TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (scope, key))",
     // The same for record writes (see keyedWrite), which name the record.
@@ -1759,7 +1761,8 @@ function trigger(type, payload, capability, txApp) {
 
 /**
  * POST /api/ops/{name}: guard the arguments, gate a destructive call behind an
- * approval key, then run the app's own runner from `pb/pb_hooks/operations.js`.
+ * approval key (spec/v0_2/approvals.md), then run the app's own runner from
+ * `pb/pb_hooks/operations.js`.
  *
  * The runner runs inside ONE transaction with everything it writes — records
  * through `a2app.app`, tasks through `a2app.trigger` — so an operation either
@@ -1794,43 +1797,34 @@ function runOperation(e, name) {
   const idemScope = `op:${name}`;
   if (idemKey !== "" && idempotencySeen($app.db(), idemScope, idemKey)) return duplicateRequest(e, name);
 
-  if (decl.destructive) {
-    const key = $security.sha256(rules.approvalText(name, args));
-    const provided = header(e, "X-A2App-Approval") || header(e, "X-LUI-Approval");
-    const nowMs = Date.now();
-    if (provided === "") {
-      $app.runInTransaction((tx) => {
-        tx.db().newQuery("DELETE FROM _a2app_approvals WHERE expires < {:now}").bind({ now: nowMs }).execute();
-        tx.db().newQuery("INSERT OR REPLACE INTO _a2app_approvals (key, expires) VALUES ({:key}, {:expires})")
-          .bind({ key: key, expires: nowMs + rules.QUEUE.APPROVAL_TTL_MS })
-          .execute();
-      });
-      return fail(e, 428, "approval_required", `Operation "${name}" is destructive and requires approval.`, { approvalKey: key });
-    }
-    let consumed = false;
-    if (provided === key) {
-      $app.runInTransaction((tx) => {
-        const held = rows(tx.db(), "SELECT expires FROM _a2app_approvals WHERE key = {:key}", { key: key }, { expires: 0 });
-        if (held.length === 0) return;
-        tx.db().newQuery("DELETE FROM _a2app_approvals WHERE key = {:key}").bind({ key: key }).execute();
-        consumed = held[0].expires >= nowMs;
-      });
-    }
-    if (!consumed) {
-      return fail(e, 428, "approval_required", "Approval key does not match this exact call (or has expired).", { approvalKey: key });
-    }
-  }
-
   const code = appCode();
   if (code.problem !== null) {
     return fail(e, 500, "operation_failed", `pb/pb_hooks/operations.js could not be loaded: ${code.problem}`);
   }
   const runner = code.runners[name];
-  if (typeof runner !== "function") {
-    return fail(e, 501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
-  }
+  if (typeof runner !== "function") return noRunner(e, name);
   const manifest = readManifest();
   const env = { events: code.events, appId: manifest && manifest.id ? String(manifest.id) : "" };
+
+  // Approval: a destructive operation needs the key for this exact call, and for
+  // what the app says the call would do now.
+  if (decl.destructive) {
+    let preview = null;
+    if (decl.preview !== undefined) {
+      const problems = rules.appPartProblems(null, decls);
+      if (problems.length > 0) return inconsistentAppPart(e, problems);
+      const target = declaredOperation(decls, decl.preview);
+      const previewer = code.runners[decl.preview];
+      if (typeof previewer !== "function") return noRunner(e, decl.preview);
+      const shown = runPreview(previewer, rules.previewArgs(target, args), ctx, env);
+      // What cannot be previewed is not run: the person would be approving blind.
+      if (shown.thrown) return runnerFailed(e, shown.thrown, `The preview of "${name}" threw`);
+      preview = { operation: decl.preview, result: shown.result };
+    }
+    const presented = header(e, "X-A2App-Approval") || header(e, "X-LUI-Approval");
+    const refused = judgeApproval(name, args, ctx, presented, preview);
+    if (refused !== null) return fail(e, 428, "approval_required", refused.message, refused.extra);
+  }
 
   // A JS exception crossing runInTransaction comes back as a Go error and loses
   // its fields, so the runner's own failure is caught inside and carried out.
@@ -1851,25 +1845,8 @@ function runOperation(e, name) {
           .bind({ scope: idemScope, key: idemKey, now: Date.now() })
           .execute();
       }
-      const a2app = {
-        app: tx,
-        // The caller is who asked for the work, so the agent that takes the
-        // task acts as them (spec/v0_2/auth.md §6).
-        trigger: (type, payload, capability) => triggerWith(tx, env, type, payload, capability, ctx.principal),
-        task: (id) => {
-          const found = loadTask(tx.db(), String(id));
-          if (!found) return null;
-          // A claim abandoned since the last poll is settled here, so a dead
-          // run is not reported as open. (sweep() would open a second
-          // transaction and wait on this one forever.)
-          const swept = rules.sweepTask(found, Date.now(), rules.QUEUE.TASK_TIMEOUT_MS, rules.QUEUE.TASK_MAX_DELIVERIES);
-          if (swept) saveTask(tx.db(), swept);
-          return rules.taskWire(swept || found);
-        },
-        error: operationError,
-      };
       try {
-        result = runner(args, ctx, a2app);
+        result = runner(args, ctx, runnerHandle(tx, ctx, env));
       } catch (err) {
         thrown = err;
         throw new Error("a2app: rolled back");
@@ -1879,16 +1856,93 @@ function runOperation(e, name) {
     if (thrown === null) thrown = err;
   }
   if (duplicate) return duplicateRequest(e, name);
-  if (thrown !== null) {
-    if (thrown && thrown.a2appOperationError) {
-      return fail(e, thrown.status, thrown.code, thrown.message, thrown.extra);
-    }
-    return fail(e, 500, "operation_failed", `Operation "${name}" threw: ${thrown && thrown.message ? thrown.message : String(thrown)}`);
+  if (thrown !== null) return runnerFailed(e, thrown, `Operation "${name}" threw`);
+  return e.json(200, { a2app: true, ok: true, operation: name, result: rules.plainJson(result) });
+}
+
+/** What a runner is handed, inside its transaction. */
+function runnerHandle(tx, ctx, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  return {
+    app: tx,
+    // The caller is who asked for the work, so the agent that takes the
+    // task acts as them (spec/v0_2/auth.md §6).
+    trigger: (type, payload, capability) => triggerWith(tx, env, type, payload, capability, ctx.principal),
+    task: (id) => {
+      const found = loadTask(tx.db(), String(id));
+      if (!found) return null;
+      // A claim abandoned since the last poll is settled here, so a dead
+      // run is not reported as open. (sweep() would open a second
+      // transaction and wait on this one forever.)
+      const swept = rules.sweepTask(found, Date.now(), rules.QUEUE.TASK_TIMEOUT_MS, rules.QUEUE.TASK_MAX_DELIVERIES);
+      if (swept) saveTask(tx.db(), swept);
+      return rules.taskWire(swept || found);
+    },
+    error: operationError,
+  };
+}
+
+/**
+ * Run the operation a destructive one names as its preview, as the caller, so it
+ * shows what this caller's call would do. It needs no scope or approval of its
+ * own, and no idempotency key applies: it is part of asking. Its transaction is
+ * always rolled back, because nobody has approved anything yet.
+ *
+ * `{ result }` as plain JSON, or `{ thrown }`.
+ */
+function runPreview(runner, args, ctx, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  let outcome = null;
+  try {
+    $app.runInTransaction((tx) => {
+      try {
+        outcome = { result: rules.plainJson(runner(args, ctx, runnerHandle(tx, ctx, env))) };
+      } catch (err) {
+        outcome = { thrown: err || new Error("no reason given") };
+      }
+      throw new Error("a2app: rolled back");
+    });
+  } catch (err) {
+    if (outcome === null) outcome = { thrown: err };
   }
-  return e.json(200, {
-    a2app: true, ok: true, operation: name,
-    result: result === undefined ? null : JSON.parse(JSON.stringify(result)),
+  return outcome;
+}
+
+/**
+ * Judge one destructive call: null to run it, or the refusal to send.
+ *
+ * Every refusal carries a key that works, issued to this caller: one that did
+ * not would send a caller that retries with it round for ever. A key that is
+ * presented is spent, whether it runs the call or not, and one read-modify-write
+ * does both, so of two calls presenting it at once only one is run.
+ */
+function judgeApproval(name, args, ctx, presented, preview) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const call = $security.sha256(rules.approvalText(name, args, null));
+  const key = preview === null ? call : $security.sha256(rules.approvalText(name, args, preview));
+  const nowMs = Date.now();
+  let reason = null;
+  $app.runInTransaction((tx) => {
+    const db = tx.db();
+    db.newQuery("DELETE FROM _a2app_approvals WHERE expires < {:now}").bind({ now: nowMs }).execute();
+    const held = presented !== "" && deleteRow(db, "_a2app_approvals", rules.approvalEntry(ctx, call, presented)) === 1;
+    reason = rules.approvalReason(presented, key, held);
+    if (reason === null) return;
+    db.newQuery("INSERT OR REPLACE INTO _a2app_approvals (key, expires) VALUES ({:key}, {:expires})")
+      .bind({ key: rules.approvalEntry(ctx, call, key), expires: nowMs + rules.QUEUE.APPROVAL_TTL_MS })
+      .execute();
   });
+  return reason === null ? null : rules.approvalRefusal(name, reason, key, preview);
+}
+
+function noRunner(e, name) {
+  return fail(e, 501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
+}
+
+/** A runner's own refusal, or the error it threw. */
+function runnerFailed(e, thrown, what) {
+  if (thrown && thrown.a2appOperationError) return fail(e, thrown.status, thrown.code, thrown.message, thrown.extra);
+  return fail(e, 500, "operation_failed", `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`);
 }
 
 /** How long an Idempotency-Key is remembered. A retry comes within seconds; a

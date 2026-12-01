@@ -8,9 +8,9 @@
  * drives it over HTTP and through the `a2app` CLI: access from foreign
  * origins and programs, who is calling (protocol 0.2: the admin credential,
  * delegated credentials held to their scopes, device sign-in approved by the
- * View and confirmed by the agent, whose records), operations and approval, the
- * MCP endpoint (in both auth modes) and the app a call names, idempotency
- * (operations and record writes), the task queue (claim contention, progress, completion, who
+ * View and confirmed by the agent, whose records), operations, approval and
+ * previews, the MCP endpoint (in both auth modes) and the app a call names,
+ * idempotency (operations and record writes), the task queue (claim contention, progress, completion, who
  * asked, the task's own credential and the one task it reaches, asking again
  * once a task is done), one open run per record, a runner that
  * throws, writes paused while operations.js cannot load, a restart, a rotated
@@ -29,7 +29,7 @@
  * Standard library only, run directly — no test runner.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request } from "node:http";
 import { createServer } from "node:net";
@@ -88,11 +88,18 @@ try {
   const records = `${base}/api/collections/tasks/records`;
 
   // App-owned additions. `explode` is for the rollback check: it writes a
-  // record, queues a task, then throws. `wipe` is destructive.
+  // record, queues a task, then throws. `purge` is destructive with a preview
+  // that does what a check asks of it, and `ghost` has no runner.
   const ops = JSON.parse(readFileSync(join(dir, "operations.json"), "utf8"));
   ops.operations.push({ name: "explode", description: "Write, queue, then throw.", destructive: false, module: "planning", params: {} });
-  ops.operations.push({ name: "wipe", description: "Destroy.", destructive: true, module: "planning", params: { why: { type: "string" } } });
-  writeFileSync(join(dir, "operations.json"), JSON.stringify(ops, null, 2));
+  ops.operations.push(
+    { name: "purge", description: "Destroy.", destructive: true, preview: "purge-list", module: "planning", params: { mode: { type: "string" }, why: { type: "string" } } },
+    { name: "purge-list", description: "What purge would destroy.", destructive: false, readOnly: true, module: "planning", params: { mode: { type: "string" } } },
+    { name: "wipe", description: "Destroy, with no preview.", destructive: true, module: "planning", params: { why: { type: "string" } } },
+    { name: "ghost", description: "Destroy, with no runner.", destructive: true, module: "planning", params: {} },
+  );
+  const opsJson = JSON.stringify(ops, null, 2);
+  writeFileSync(join(dir, "operations.json"), opsJson);
   const manifestFile = join(dir, "manifest.json");
   const manifestText = readFileSync(manifestFile, "utf8");
   const appId = JSON.parse(manifestText).id;
@@ -146,6 +153,19 @@ try {
       a2app.trigger("task.needs_triage", { task: rec.id }, "triage");
       throw new Error("boom");
     },
+    "purge-list": (args, ctx, a2app) => {
+      if (args.mode === "refuse") throw a2app.error(503, "upstream_down", "The list is not available.", { retry: true });
+      if (args.mode === "boom") throw new Error("boom");
+      if (args.mode === "moving") return { now: Date.now() + Math.random() };
+      if (args.mode === "long") return { rows: new Array(400).fill(0).map((_, i) => ({ id: "row-" + i })), total: 400 };
+      if (args.mode === "write") {
+        const rec = new Record(a2app.app.findCollectionByNameOrId("tasks"));
+        rec.set("title", "written by a preview");
+        a2app.app.save(rec);
+      }
+      return { mode: args.mode || null, as: ctx.principal };
+    },
+    purge: (args, ctx) => ({ purged: true, args: args, as: ctx.principal }),
     wipe: (args) => ({ wiped: true, args: args }),`,
   );
   writeFileSync(opsJs, opsSource);
@@ -216,11 +236,11 @@ try {
     check(
       "the agent token is the admin credential, acting as the owner",
       [asAgent?.credentialId, asAgent?.principal, asAgent?.principalName, asAgent?.role, asAgent?.expiresAt, asAgent?.scopes],
-      ["cred_local", "owner", "Owner", "owner", null, ["data:tasks:read", "data:tasks:write", "op:clear-done", "op:complete-task", "op:count-tasks", "op:explode", "op:request-triage", "op:wipe"]],
+      ["cred_local", "owner", "Owner", "owner", null, ["data:tasks:read", "data:tasks:write", "op:clear-done", "op:complete-task", "op:count-tasks", "op:explode", "op:ghost", "op:list-done", "op:purge", "op:purge-list", "op:request-triage", "op:wipe"]],
     );
     const asView = (await http("GET", `${base}/api/_a2app/whoami`, { headers: { "Sec-Fetch-Site": "same-origin" } })).json;
     check("the View is the owner", [asView?.credentialId, asView?.principal, asView?.role], ["ui", "owner", "owner"]);
-    check("an anonymous program may read and run read-only operations", (await http("GET", `${base}/api/_a2app/whoami`)).json?.scopes, ["data:tasks:read", "op:count-tasks"]);
+    check("an anonymous program may read and run read-only operations", (await http("GET", `${base}/api/_a2app/whoami`)).json?.scopes, ["data:tasks:read", "op:count-tasks", "op:list-done", "op:purge-list"]);
     check("a wrong token is told it is not this app's", (await http("GET", records, { headers: { "X-A2App-Token": "nope" } })).json?.code, "credential_invalid");
     check("a single-user app has no accounts", (await http("GET", `${base}/api/_a2app/session`)).json?.code, "not_multi_user");
     check("…nor invites", (await http("POST", `${base}/api/_a2app/invites`, { headers: agent, json: { role: "member" } })).json?.code, "not_multi_user");
@@ -310,14 +330,75 @@ try {
     const approved = await http("POST", `${base}/api/ops/clear-done`, { headers: { ...agent, "X-A2App-Approval": key }, json: {} });
     check("…and runs with the key", approved.status, 200);
     const reused = await http("POST", `${base}/api/ops/clear-done`, { headers: { ...agent, "X-A2App-Approval": key }, json: {} });
-    check("…which is good once", reused.status, 428);
+    check("…which is good once", [reused.status, reused.json?.reason], [428, "spent"]);
   }
 
-  const op = async (name, args = {}, key) => {
-    const r = await http("POST", `${base}/api/ops/${name}`, { headers: { ...agent, ...(key ? { "X-A2App-Approval": key } : {}) }, json: args });
+  const op = async (name, args = {}, key, headers = agent) => {
+    const r = await http("POST", `${base}/api/ops/${name}`, { headers: { ...headers, ...(key ? { "X-A2App-Approval": key } : {}) }, json: args });
     return { status: r.status, ...r.json };
   };
+  let survivor;
   let keyedBefore;
+  console.log("what an approval covers");
+  {
+    const asked = await op("wipe", { why: "spring" });
+    check("asking says why, and previews nothing it has no preview for", [asked.status, asked.reason, "preview" in asked, "previewOperation" in asked], [428, "asked", false, false]);
+    check("…and its key is the hash of the call", asked.approvalKey, createHash("sha256").update('{"args":{"why":"spring"},"operation":"wipe"}').digest("hex"));
+    check("other arguments are another call", (await op("wipe", { why: "else" }, asked.approvalKey)).reason, "mismatch");
+    check("a key that is not one", (await op("wipe", { why: "spring" }, "nope")).reason, "mismatch");
+    const minted = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "another", scopes: ["*"] } });
+    const another = { "X-A2App-Token": minted.json?.token };
+    const borrowed = await op("wipe", { why: "spring" }, asked.approvalKey, another);
+    check("another credential's key does not run it", [borrowed.status, borrowed.reason], [428, "spent"]);
+    check("…and the refusal carries one that does", (await op("wipe", { why: "spring" }, borrowed.approvalKey, another)).result?.wiped, true);
+    check("…and the one that asked still can", (await op("wipe", { why: "spring" }, asked.approvalKey)).result, { wiped: true, args: { why: "spring" } });
+    check("…once", (await op("wipe", { why: "spring" }, asked.approvalKey)).reason, "spent");
+    const views = await op("wipe", {}, undefined, own);
+    check("the View's key is the View's", [(await op("wipe", {}, views.approvalKey)).reason, (await op("wipe", {}, views.approvalKey, own)).status], ["spent", 200]);
+    const raced = await op("wipe", { why: "race" });
+    const both = await Promise.all([0, 1].map(() => op("wipe", { why: "race" }, raced.approvalKey)));
+    check("of two calls presenting one key at once, one runs", both.map((r) => r.status).sort(), [200, 428]);
+    check("bad arguments are refused before anyone is asked", (await op("wipe", { nope: 1 })).code, "unknown_field");
+    const ghost = await op("ghost");
+    check("an operation with no runner is 501 before anyone is asked", [ghost.status, ghost.code], [501, "not_implemented"]);
+
+    const task = async (title, status) => (await http("POST", records, { headers: agent, json: { title, status } })).json?.id;
+    const one = await task("one", "done");
+    const first = await op("clear-done");
+    check("a preview shows what the call would do", [first.reason, first.preview, first.previewOperation, "previewOmitted" in first], ["asked", { tasks: [{ id: one, title: "one" }] }, "list-done", false]);
+    ok("…and the message points at it", first.message?.includes("`preview`"));
+    const two = await task("two", "done");
+    const changed = await op("clear-done", {}, first.approvalKey);
+    check("one more done: nothing runs", [changed.status, changed.reason, (await http("GET", `${records}/${one}`)).status], [428, "changed", 200]);
+    check("…and the new list is shown, by id", changed.preview?.tasks?.map((t) => t.id), [one, two].sort());
+    await http("PATCH", `${records}/${two}`, { headers: agent, json: { status: "todo" } });
+    check("the refused key is spent, not waiting for the list to change back", (await op("clear-done", {}, first.approvalKey)).reason, "spent");
+    const standing = await op("clear-done");
+    await task("unrelated", "todo");
+    await http("PATCH", `${records}/${two}`, { headers: agent, json: { title: "two, still to do" } });
+    check("unrelated writes do not end an approval", (await op("clear-done", {}, standing.approvalKey)).result?.removed, 1);
+    check("…which ran", [(await http("GET", `${records}/${one}`)).status, (await http("GET", `${records}/${two}`)).status], [404, 200]);
+    survivor = await op("clear-done");
+
+    const withArgs = await op("purge", { mode: "x", why: "y" });
+    check("the preview takes the call's own arguments", withArgs.preview, { mode: "x", as: "owner" });
+    check("…the call all of them, as the caller", (await op("purge", { mode: "x", why: "y" }, withArgs.approvalKey)).result, { purged: true, args: { mode: "x", why: "y" }, as: "owner" });
+    const narrow = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "narrow", scopes: ["op:purge"] } });
+    const purger = { "X-A2App-Token": narrow.json?.token };
+    check("the destructive operation's scope is enough to be shown", (await op("purge", {}, undefined, purger)).preview, { mode: null, as: "owner" });
+    check("…though not to run the preview by itself", (await op("purge-list", {}, undefined, purger)).code, "insufficient_scope");
+    const refused = await op("purge", { mode: "refuse" });
+    check("a preview that refuses is the answer, and no key is issued", [refused.status, refused.code, refused.retry, "approvalKey" in refused], [503, "upstream_down", true, false]);
+    const crashed = await op("purge", { mode: "boom" }, "any");
+    check("…and one that throws", [crashed.status, crashed.code, /preview of "purge"/.test(crashed.message)], [500, "operation_failed", true]);
+    const moving = await op("purge", { mode: "moving" });
+    check("a preview that moves by itself never matches", (await op("purge", { mode: "moving" }, moving.approvalKey)).reason, "changed");
+    const long = await op("purge", { mode: "long" });
+    ok("a long preview is cut to the describe budget", JSON.stringify(long.preview).length <= 2000 && long.preview?.total === 400 && long.preview.rows.length + long.previewOmitted === 400);
+    check("a preview that writes is shown", (await op("purge", { mode: "write" })).preview?.mode, "write");
+    check("…and what it wrote is rolled back", (await http("GET", `${records}?filter=${encodeURIComponent('title = "written by a preview"')}`)).json?.items?.length, 0);
+  }
+
   console.log("the app a call names");
   {
     const naming = (method, path, meant, extra = {}) => http(method, base + path, { headers: { ...agent, "X-A2App-App": meant, ...extra.headers }, json: extra.json });
@@ -443,7 +524,7 @@ try {
     trap.close();
 
     /* operations, approval and keys */
-    check("query_operation runs a read-only one", (await tool("query_operation", { operation: "count-tasks" })).answer?.ok, true);
+    check("query_operation runs a read-only one", (await tool("query_operation", { operation: "list-done" })).answer?.ok, true);
     check("…and no other", (await tool("query_operation", { operation: "wipe" })).answer?.code, "not_read_only");
     const kept = (await http("POST", records, { headers: agent, json: { title: "kept", status: "done" } })).json?.id;
     const hidden = await tool("query_operation", { operation: "clear%2Ddone" });
@@ -452,9 +533,10 @@ try {
     check("…nor encoded twice", [twice.answer?.code, (await http("GET", `${records}/${kept}`)).status], ["unknown_operation", 200]);
     await http("DELETE", `${records}/${kept}`, { headers: agent });
     const asked = await tool("run_operation", { operation: "wipe", args: { why: "mcp" } });
-    check("a destructive operation asks, with HTTP's key", [asked.isError, asked.answer?.code, asked.answer?.approvalKey], [true, "approval_required", (await op("wipe", { why: "mcp" })).approvalKey]);
-    check("an approval sent as a header is not one", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" } }, { headers: { "X-A2App-Approval": asked.answer?.approvalKey } })).answer?.code, "approval_required");
+    check("a destructive operation asks, with HTTP's key", [asked.isError, asked.answer?.reason, asked.answer?.approvalKey], [true, "asked", (await op("wipe", { why: "mcp" })).approvalKey]);
+    check("an approval sent as a header is not one", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" } }, { headers: { "X-A2App-Approval": asked.answer?.approvalKey } })).answer?.reason, "asked");
     check("the approved call runs", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" }, approval: asked.answer?.approvalKey })).answer?.result, { wiped: true, args: { why: "mcp" } });
+    check("a preview is shown", (await tool("run_operation", { operation: "purge" })).answer?.preview, { mode: null, as: "owner" });
     const subject = await tool("create_record", { entity: "tasks", fields: { title: "to triage", status: "todo" } });
     const triage = { operation: "request-triage", args: { task: subject.answer?.id }, idempotencyKey: "mcp-1" };
     const once = await tool("run_operation", triage);
@@ -645,6 +727,7 @@ try {
     const repeat = await http("POST", `${base}/api/ops/request-triage`, { headers: agent, json: { task: welcome.id } });
     check("an open run is still recognised after a restart", repeat.json?.result?.queued, open?.id);
     check("…and so does a record's key", (await http("POST", records, { headers: { ...agent, "Idempotency-Key": "rec-1" }, json: { title: "keyed" } })).json?.id, keyedBefore);
+    check("an approval key outlives a restart, for the same data", (await op("clear-done", {}, survivor.approvalKey)).status, 200);
 
     // The admin credential is the .agent-token file: a rotated file replaces it
     // at the next boot. (The next section restarts on the original again.)
@@ -684,12 +767,17 @@ try {
   {
     await stop();
     const declaring = (transports) => writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(manifestText), transports }, null, 2));
+    const operating = (change) => writeFileSync(join(dir, "operations.json"), JSON.stringify({ operations: ops.operations.map((o) => ({ ...o, ...(change[o.name] ?? {}) })) }));
     for (const bad of [[], ["mcp", "mcp"], ["https://evil.test/mcp"]]) {
       declaring(bad);
       const refused = await launchOnce({});
       ok(`an app that declares ${JSON.stringify(bad)} does not start`, refused.code !== 0 && /transports is an ordered list of "cli", "mcp", "http"/.test(refused.output));
     }
     writeFileSync(manifestFile, manifestText);
+    operating({ "list-done": { readOnly: false } });
+    const unsafe = await launchOnce({});
+    ok("…nor one whose preview changes things", unsafe.code !== 0 && /operation clear-done: preview names "list-done", which must be readOnly and not destructive/.test(unsafe.output));
+    writeFileSync(join(dir, "operations.json"), opsJson);
 
     declaring(["cli", "http"]);
     await start();
@@ -702,6 +790,17 @@ try {
     check("the order is published as declared", (await http("GET", `${base}/api/_a2app`)).json?.transports, ["mcp", "cli"]);
     writeFileSync(manifestFile, manifestText);
     await restart();
+
+    // What the launcher could not see: an edit while the app runs.
+    operating({ purge: { preview: "nope" } });
+    const broken = await op("purge");
+    check("a preview that stops being one while the app runs is not run without", [broken.status, broken.code], [500, "inconsistent_app_part"]);
+    ok("…and describe says so", (await http("GET", `${base}/api/_a2app/describe`)).json?.problems?.includes('operation purge: preview names "nope", which is not declared'));
+    writeFileSync(join(dir, "operations.json"), opsJson);
+    const version = (await http("GET", `${base}/api/_a2app`)).json?.schemaVersion;
+    operating({ "clear-done": { preview: undefined } });
+    ok("a preview is part of schemaVersion", version !== (await http("GET", `${base}/api/_a2app`)).json?.schemaVersion);
+    writeFileSync(join(dir, "operations.json"), opsJson);
   }
 
   console.log("MCP on an app with accounts");
@@ -735,8 +834,11 @@ try {
     const herself = (await tool("whoami", {}, adas)).answer?.principal;
     ok("an agent writes as its person", herself && herself !== "owner" && hers.answer?.owner === herself);
     check("…and another's records are not there", [(await tool("list_records", { entity: "tasks" }, bobs)).answer?.items?.length, (await tool("get_record", { entity: "tasks", id: hers.answer?.id }, bobs)).isError], [0, true]);
-    const asked = (await tool("run_operation", { operation: "clear-done" }, adas)).answer;
-    check("an approved operation runs as hers", (await tool("run_operation", { operation: "clear-done", approval: asked?.approvalKey }, adas)).answer?.result?.removed, 1);
+    const hersAsked = (await tool("run_operation", { operation: "clear-done" }, adas)).answer;
+    const hisAsked = (await tool("run_operation", { operation: "clear-done" }, bobs)).answer;
+    check("a preview is what this caller's call would do", [hersAsked?.preview?.tasks?.length, hisAsked?.preview?.tasks?.length], [1, 0]);
+    check("a key is for the caller that asked", (await tool("run_operation", { operation: "clear-done", approval: hersAsked?.approvalKey }, bobs)).answer?.reason, "mismatch");
+    check("…and runs as theirs", (await tool("run_operation", { operation: "clear-done", approval: hersAsked?.approvalKey }, adas)).answer?.result?.removed, 1);
     await stop();
     await start();
   }

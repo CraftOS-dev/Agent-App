@@ -25,7 +25,7 @@ the app actually does:
   build into `pb/pb_public/`, which PocketBase serves (see **The View**).
 
 A freshly scaffolded app is the starter to-do list: one migration creates the
-`tasks` collection (with a welcome row), `operations.js` runs four operations
+`tasks` collection (with a welcome row), `operations.js` runs five operations
 including `request-triage`, which queues work for an agent, and the View shows
 that work until it is done. Replace all three with your own.
 
@@ -35,7 +35,7 @@ that work until it is done. Replace all three with your own.
 
 | Path | Owner | What it is |
 |---|---|---|
-| `operations.json` | **YOURS** | the operation declarations `describe` and approval read (name, module, typed params, entity, appliesWhen, flags). |
+| `operations.json` | **YOURS** | the operation declarations `describe` and approval read (name, module, typed params, entity, appliesWhen, flags, preview). |
 | `pb/pb_hooks/operations.js` | **YOURS** | the operation RUNNERS (one per declared operation, same name), the `events` this app may emit, the `readOnly` fields only runners write, whose records are whose (`ownedBy`), what each capability's agent may do (`capabilities`), and optionally what each person may do (`permissionsOf`). Loaded with `require()`, never as a hook file. |
 | `pb/pb_migrations/1759622400_created_tasks.js` | **YOURS** | the starter's `tasks` collection (with its `owner` field and access rules chosen by the app's mode) and welcome row — the first link in your migration chain. Never edit it once applied; change `tasks` with a new migration. |
 | `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
@@ -49,9 +49,9 @@ that work until it is done. Replace all three with your own.
 | `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `transports`, `capabilities`; every other key hash-locked | app identity, `modules[]` **and their `entities[]`** (the collection→module map you maintain), `authMode`, `pipeline`. |
 | `pb-serve.mjs` | SYSTEM (hash-locked) | the cross-platform launcher `pipeline.start` runs. Reads `PORT`/`A2APP_DATA_DIR`/`A2APP_ENV`, hands migrations the app's mode (`A2APP_AUTH_MODE`), ensures the superuser, snapshots the View for live boots, and runs `pocketbase serve` (or `--migrate` for promote, `--fetch` for install). Never edit. |
 | `pb/pb_hooks/_a2app.pb.js` | SYSTEM (hash-locked) | the adapter hook REGISTRATIONS — thin one-liner handlers that `require()` the impl module (PocketBase runs each handler isolated from file scope). Never edit. |
-| `pb/pb_hooks/_a2app_impl.js` | SYSTEM (hash-locked) | the adapter IMPLEMENTATION: identity, describe, the record guards, operations, the task queue and event log, credentials, accounts, sessions, device sign-in, and what the MCP endpoint needs of PocketBase, loaded via `require()` from the handlers. Never edit. |
+| `pb/pb_hooks/_a2app_impl.js` | SYSTEM (hash-locked) | the adapter IMPLEMENTATION: identity, describe, the record guards, operations and approval, the task queue and event log, credentials, accounts, sessions, device sign-in, and what the MCP endpoint needs of PocketBase, loaded via `require()` from the handlers. Never edit. |
 | `pb/pb_hooks/_a2app_mcp.js` | SYSTEM (hash-locked) | the MCP protocol, as pure code: the ten tools, versions and refusals, and the request each tool makes of the app's own routes + `--selftest`. Never edit. |
-| `pb/pb_hooks/_a2app_rules.js` | SYSTEM (hash-locked) | the pure rules (guard, predicates, fingerprint, operation args, approval/dedup keys, transports, task lifecycle, sweep, scopes and the ceiling, credentials, cookies, user codes, sign-in limits, device polling and confirmation) + `--selftest`. Never edit. |
+| `pb/pb_hooks/_a2app_rules.js` | SYSTEM (hash-locked) | the pure rules (guard, predicates, fingerprint, operation args, approvals and previews, transports, dedup keys, task lifecycle, sweep, scopes and the ceiling, credentials, cookies, user codes, sign-in limits, device polling and confirmation) + `--selftest`. Never edit. |
 | `pb/pb_migrations/1759622300_a2app_accounts.js` | SYSTEM (hash-locked) | prepares PocketBase's `users` collection to hold a multi-user app's accounts (`login`, `role`, `active`), turns off PocketBase's own sign-in and locks its rules. Applied once, before your migrations. Never edit. |
 | `a2app-account.html` | SYSTEM (hash-locked) | the framework's account page at `/_a2app/account`: sign in, accept an invite, people (owner), the agents acting for you. The same file in every blueprint. Never edit. |
 | `a2app-update.js` | SYSTEM (hash-locked) | the update watcher served at `/_a2app/update.js` — reloads an open tab onto a new build, and applies the theme of a host that frames the app. The same file in every blueprint with a View. Never edit. |
@@ -164,8 +164,9 @@ a single-user app or a signed-in person on a multi-user one, or an agent's
 credential holding `op:<name>`; a `readOnly` operation also answers an
 uncredentialled caller on a single-user app), and for a `destructive`
 operation answers **428 + an `approvalKey`** until the call is repeated with
-that key in `X-A2App-Approval`. The key is content-addressed — this operation
-with these exact arguments — and good once. A call carrying an
+that key in `X-A2App-Approval`. The key is for this operation with these exact
+arguments and for the caller that asked, and good once, within 10 minutes; the
+428's `reason` says why a call did not run. A call carrying an
 `Idempotency-Key` that already ran is refused with 409 `duplicate_request`
 instead of running twice.
 
@@ -197,6 +198,27 @@ Declaration fields (same contract as every stack):
   only — `eq`, `ne`, `in`, `notIn`, `isBlank`, composed with `all`/`any`/`not`.
 - **Flags:** `destructive: true` (requires human approval), `readOnly: true`,
   `idempotent: true`.
+- **`preview`** — for a `destructive` operation whose arguments don't say what it
+  touches ("clear what is done"): the name of a `readOnly` operation that does.
+  It takes the same arguments (or fewer) and is run as the caller when approval
+  is asked for and again before the call runs; whoever approves is shown its
+  answer, and the approval ends if the answer changes. So it holds only what
+  decides the call, in a stable order, and never a clock. Its transaction is
+  always rolled back. The starter's `clear-done` names `list-done`:
+
+  ```js
+  "list-done": (_args, ctx, a2app) => {
+    const done = a2app.app.findRecordsByFilter("tasks", "status = 'done'", "id", 0, 0);
+    const tasks = [];
+    for (let i = 0; i < done.length; i++) {
+      if (mine(ctx, done[i])) tasks.push({ id: done[i].id, title: done[i].getString("title") });
+    }
+    return { tasks: tasks };
+  },
+  ```
+
+  A preview that is not declared, changes things, or takes what the call does
+  not fails the gate, and the app does not start.
 
 The gate's **"operations resolve"** step fails a declared operation with no
 runner. It cannot tell whether a runner does the right thing: in the REALITY
@@ -500,10 +522,10 @@ agent-app <dir> promote    # requires the gate pass; backup, `pb-serve.mjs --mig
 Toolkit gate steps (from `a2app.toolkit.json`): **"hooks syntax + rules and MCP
 self-tests"** (`node --check` the four adapter files, then
 `node pb/pb_hooks/_a2app_rules.js --selftest`, which covers the guard, the
-predicates, the fingerprint, operation arguments, the approval and dedup keys,
-transports, the task lifecycle and the sweep, and the access rules: scopes and
-the ceiling, credentials, cookies, user codes, sign-in limits, device polling
-and confirmation; and `node pb/pb_hooks/_a2app_mcp.js --selftest`,
+predicates, the fingerprint, operation arguments, approvals, previews,
+transports, the dedup keys, the task lifecycle and the sweep, and the access
+rules: scopes and the ceiling, credentials, cookies, user codes, sign-in limits,
+device polling and confirmation; and `node pb/pb_hooks/_a2app_mcp.js --selftest`,
 the MCP protocol),
 and **"operations resolve"** (every
 operation in `operations.json` has a runner in `pb/pb_hooks/operations.js`). `lifecycle.dataDir` is

@@ -35,7 +35,8 @@
       "properties": {
         "name": { "type": ["string", "null"] },
         "authMode": { "type": ["string", "null"] },
-        "modules": { "type": "array", "items": { "type": "string" } }
+        "modules": { "type": "array", "items": { "type": "string" } },
+        "transports": { "type": "array", "items": { "enum": ["cli", "mcp", "http"] }, "description": "the order agents try, declared or default (transports.md)" }
       }
     },
     "toolkit": {

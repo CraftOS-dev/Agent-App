@@ -36,9 +36,17 @@ export { networkPolicy, isLoopbackName, hostnameOf, frameAncestorsOf, DEFAULT_FR
 export { mintCredential, credentialWire, DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS } from "./credentials.js";
 export type { NetworkPolicy } from "./network.js";
 
+/** Asking for approval of a destructive call, and what it would do. */
+export { fitPreview } from "./approval.js";
+export type { ApprovalReason } from "./approval.js";
+/** The MCP binding: its tools, and where an app serves it. */
+export { TRANSPORTS, transportsProblem, previewProblems } from "@a2app/rules";
+export type { Transport } from "@a2app/rules";
+export { MCP_TOOLS, MCP_VERSION, MCP_LEGACY_VERSIONS, mcpPathFor } from "./mcp.js";
+
 /** Text that reaches an agent's context, and the bound on the app-supplied
  *  part of it. Exported so a host can see exactly what its callers are told. */
-export { AGENT_TEXT, APP_TEXT_MAX, boundAppText } from "./agentText.js";
+export { AGENT_TEXT, APP_TEXT_MAX, boundAppText, transportOrderText } from "./agentText.js";
 /** Navigational describe: the level builders, the model check the build gate
  *  reuses so it can never pass a model the adapter would refuse, and the size
  *  measurement the per-response budget is stated in. */

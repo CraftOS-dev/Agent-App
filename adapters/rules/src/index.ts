@@ -31,6 +31,14 @@ export const RULES_VERSION = "0.1.0";
  */
 export * from "./predicate.js";
 
+/** Transports (spec/v0_2/transports.md): the declaration the gate checks, the
+ *  adapter publishes and a client follows. One definition for all three. */
+export * from "./transports.js";
+
+/** Previews of destructive operations (spec/v0_2/approvals.md): checked by the
+ *  gate, and by the adapter when it starts. */
+export * from "./preview.js";
+
 /**
  * The per-response describe budget, in characters (A2APP-SPEC 1). Every describe
  * level fits this at any app size; an app whose module or entity would overflow
@@ -40,25 +48,40 @@ export * from "./predicate.js";
 export const DESCRIBE_BUDGET_CHARS = 2000;
 
 /**
- * First path segments the operate CLI reserves for the protocol surface
- * (framework spec 5.1). A module may not take one of these names: the walk
- * resolves the first segment as a module unless it is reserved, so a module
- * named `data` would be permanently unreachable.
+ * First path segments the operate CLI reads as a command (framework spec 5.1).
+ * An app may still have a module of that name: `./tasks` is the place, `tasks`
+ * the command ({@link placeSegment}).
  */
 export const RESERVED_PATH_SEGMENTS = ["data", "identity", "whoami", "context", "tasks", "events", "login", "logout"] as const;
 
-/** Module names are lower-kebab and never a reserved segment. */
-const MODULE_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+/**
+ * What a module or an operation may be called: letters, digits and marks of any
+ * script, then also `.`, `_` and `-`. No spaces or slashes, because a name is one
+ * word of a command and one segment of a path, and it starts with a letter or a
+ * digit, so it can be neither a flag nor `.` or `..`.
+ */
+function nameProblem(name: string, what: string, max: number): string | null {
+  if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*$/u.test(name) || [...name].length > max) {
+    return `"${name}" is not a valid ${what} name (letters and digits of any script, then also ".", "_" and "-", starting with a letter or a digit, max ${max})`;
+  }
+  // One spelling: the composed and the decomposed "é" look the same and are not.
+  if (name !== name.normalize("NFC")) return `"${name}" must be in Unicode NFC, or the same name typed elsewhere is another name`;
+  return null;
+}
 
 /** Why this is not a usable module name, or null if it is one. */
 export function moduleNameProblem(name: string): string | null {
-  if (!MODULE_NAME.test(name)) {
-    return `"${name}" is not a valid module name (lower-case, digits and hyphens, starting with a letter, max 32)`;
-  }
-  if ((RESERVED_PATH_SEGMENTS as readonly string[]).includes(name)) {
-    return `"${name}" is reserved by the operate CLI (${RESERVED_PATH_SEGMENTS.join(", ")}) and would be unreachable as a module`;
-  }
-  return null;
+  return nameProblem(name, "module", 32);
+}
+
+/** Why this is not a usable operation name, or null if it is one. */
+export function operationNameProblem(name: string): string | null {
+  return nameProblem(name, "operation", 64);
+}
+
+/** A path's first segment as the operate CLI reads it: `./tasks` is a place. */
+export function placeSegment(name: string): string {
+  return (RESERVED_PATH_SEGMENTS as readonly string[]).includes(name) ? `./${name}` : name;
 }
 
 /** The closed protocol type vocabulary. Extending it is a protocol version
@@ -110,6 +133,7 @@ export const ERROR_CODES = {
   MISSING_REQUIRED: "missing_required",
   NOT_STORED: "not_stored",
   DUPLICATE_REQUEST: "duplicate_request",
+  OPERATION_BLOCKED: "operation_blocked",
   APPROVAL_REQUIRED: "approval_required",
   INSUFFICIENT_SCOPE: "insufficient_scope",
   AMBIGUOUS_REF: "ambiguous_ref",
@@ -124,6 +148,8 @@ export const ERROR_CODES = {
   RATE_LIMITED: "rate_limited",
   /** The record is still referenced, and a `ref` pointing at it says `restrict`. */
   RECORD_REFERENCED: "record_referenced",
+  /** The call names another app than the one here (transports §5). */
+  APP_MISMATCH: "app_mismatch",
 } as const;
 
 /**
@@ -544,6 +570,7 @@ function operationPrint(o: OperationPrint): string {
   const parts = [flags.length ? `${o.name}:${flags.join("")}` : o.name];
   parts.push(`mod=${o.module}`);
   if (o.entity) parts.push(`on=${o.entity}`);
+  if (o.preview) parts.push(`preview=${o.preview}`);
   if (o.params && Object.keys(o.params).length > 0) parts.push(`params=${stableJson(o.params)}`);
   if (o.appliesWhen) parts.push(`when=${stableJson(o.appliesWhen)}`);
   return parts.join(":");
@@ -578,6 +605,7 @@ export interface OperationPrint {
   /** required for the same reason as EntityPrint.module */
   module: string;
   entity?: string;
+  preview?: string;
   params?: Record<string, unknown>;
   appliesWhen?: unknown;
 }

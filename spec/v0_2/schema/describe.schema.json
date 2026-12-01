@@ -30,7 +30,7 @@
       "items": {
         "type": "string"
       },
-      "description": "the legal moves from this level. Never empty: it is the only navigation aid the surface provides."
+      "description": "the legal moves from this level. Never empty: it is the only navigation aid the surface provides. A record's id is percent-encoded in them."
     },
     "field": {
       "type": "object",
@@ -104,6 +104,10 @@
           "type": "string",
           "description": "the entity this operation acts on. Absent = module-level: it appears on the module screen only"
         },
+        "preview": {
+          "type": "string",
+          "description": "the read-only operation that says what this destructive one would do (approvals.md section 3). Its answer comes with the 428, and the approval ends when it changes."
+        },
         "params": {
           "type": "object",
           "description": "typed parameters, using the same field vocabulary as entity fields. Required: the record level renders this as the operation's signature, and arguments described in prose cannot be rendered or checked.",
@@ -172,10 +176,11 @@
               "access": {
                 "enum": [
                   "full",
+                  "partial",
                   "read-only",
                   "none"
                 ],
-                "description": "computed from the caller's own grant. A module the caller cannot reach is still named; only its contents are withheld."
+                "description": "computed from the caller's own grant. full: everything in the module. read-only: nothing that changes anything (no record writes, only readOnly operations). partial: some of what changes it; whoami's scopes say which. A module the caller cannot reach (none) is still named; only its contents are withheld. A client reads a value it does not know as partial."
               }
             }
           }

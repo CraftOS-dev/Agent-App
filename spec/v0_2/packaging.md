@@ -166,7 +166,7 @@ Every source goes through the same steps, in this order. A step that fails stops
 | `installable`, `reason` | Whether `install` would proceed, and why not. |
 | `routes` | For a tree that is not a package, what can be done with it instead (§7): `convert`, `adopt`. |
 | `source` | The provenance `install` would record (and the catalogue entry's `name`). |
-| `app` | `name`, `authMode`, `modules`. |
+| `app` | `name`, `authMode`, `modules`, `transports` (declared, or the default order). |
 | `toolkit` | `id`; `installed` (whether this machine has it); `adapterVersion` as `{ package, current }`. Null when the tree is not a package. |
 | `integrity` | `intact`, `drifted` (listing the changed system files) or `absent`, against the package's own canon. |
 | `pipeline` | The shell commands the app's toolkit will run. |

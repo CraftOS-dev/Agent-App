@@ -176,10 +176,11 @@
               "access": {
                 "enum": [
                   "full",
+                  "partial",
                   "read-only",
                   "none"
                 ],
-                "description": "computed from the caller's own grant. A module the caller cannot reach is still named; only its contents are withheld."
+                "description": "computed from the caller's own grant. full: everything in the module. read-only: nothing that changes anything (no record writes, only readOnly operations). partial: some of what changes it; whoami's scopes say which. A module the caller cannot reach (none) is still named; only its contents are withheld. A client reads a value it does not know as partial."
               }
             }
           }

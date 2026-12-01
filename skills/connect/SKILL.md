@@ -265,10 +265,10 @@ A `401` here means the app requires one you do not have: always on a multi-user
 app, and for anything that changes something. That is step 39 unfinished —
 return there rather than retrying.
 
-Each level of `describe` reports the same reach as **`access`** (`full`,
-`read-only` or `none`). The two are rendered from one source and cannot
-disagree, so read whichever is in front of you: `scopes` for the whole surface,
-`access` for the level you are standing on.
+The root of `describe` reports the same reach for each module as **`access`**:
+`full` (everything in it), `read-only` (nothing that changes anything), `none`, or
+`partial`, which is some of what changes it. The two are rendered from one source
+and cannot disagree. For `partial`, `scopes` says which part.
 
 ### 41. Enter Operate
 

@@ -173,8 +173,8 @@ function describe(e, segments) {
   const entityModule = appPart.entityModule;
 
   // The scope model gates only the record levels here (they read real records);
-  // the shallower levels publish shape, never values.
-  const access = { read: () => true, write: () => true, run: () => true };
+  // the shallower levels publish shape, never values. The root says how much of
+  // each module the caller can use, as whoami does.
 
   const find = query.find;
   if (find !== null && find !== undefined && find !== "" && segments.length === 0) {
@@ -327,13 +327,35 @@ function describe(e, segments) {
     return isLimited(resolve(e, false, env), env);
   }
 
+  /** What this caller may do, from the same question `authorize` asks. */
+  function callerAccess() {
+    const caller = resolve(e, false, accessEnv());
+    if (caller.refusal) return { read: () => false, write: () => false, run: () => false };
+    if (caller.held === "anonymous") return { read: () => true, write: () => false, run: (o) => o.readOnly === true };
+    const may = (scope) => caller.held.indexOf(scope) !== -1;
+    return { read: (n) => may(`data:${n}:read`), write: (n) => may(`data:${n}:write`), run: (o) => may(`op:${o.name}`) };
+  }
+
+  /** How much of a module the caller can use. `full` is everything in it and
+   *  `read-only` is nothing that changes anything; what lies between is
+   *  `partial`, and whoami's scopes say which part. */
+  function moduleAccess(owned, ops, access) {
+    const readable = owned.filter((n) => access.read(n)).length;
+    const writable = owned.filter((n) => access.write(n)).length;
+    const runnable = ops.filter((o) => access.run(o));
+    if (readable === 0 && runnable.length === 0) return "none";
+    if (readable === owned.length && writable === owned.length && runnable.length === ops.length) return "full";
+    return writable === 0 && runnable.every((o) => o.readOnly === true) ? "read-only" : "partial";
+  }
+
   function rootLevel() {
+    const access = callerAccess();
     const rows = [];
     for (let i = 0; i < modules.length; i++) {
       const m = modules[i];
       const owned = Object.keys(entities).filter((n) => entityModule[n] === m.name);
       const ops = operations.filter((o) => o.module === m.name);
-      const row = { name: m.name, entities: owned.length, operations: ops.length, access: "full" };
+      const row = { name: m.name, entities: owned.length, operations: ops.length, access: moduleAccess(owned, ops, access) };
       if (m.summary) row.summary = m.summary;
       rows.push(row);
     }

@@ -49,6 +49,8 @@ class A2appController < ActionController::Base
     return serve_view if reply.nil?
     status, payload, headers = reply
     (headers || {}).each { |name, value| response.headers[name] = value }
+    # An answer with no body (an accepted MCP notification): `null` would be one.
+    return no_body(status) if payload.nil?
     render json: A2appAdapter::Js.dump(payload), status: status
   end
 
@@ -153,6 +155,9 @@ class A2appController < ActionController::Base
         # Modules are declared in the manifest and are what describe's root
         # level lists; every entity and operation names one.
         modules: manifest["modules"] || [],
+        # How agents reach the app, in order (manifest.json). Without `mcp` in
+        # the list the app serves no MCP endpoint; with no list it serves one.
+        transports: manifest.fetch("transports", A2appAdapter::Transports::KINDS),
         allowed_origins: ["http://localhost:#{port}", "http://127.0.0.1:#{port}"],
         public_url: network[1],
         operation_runners: A2appSchema::OPERATION_RUNNERS,
@@ -194,6 +199,11 @@ class A2appController < ActionController::Base
     self.response_body = body || ""
   end
 
+  def no_body(status)
+    self.status = status
+    self.response_body = ""
+  end
+
   def adapter_error(error)
     logger.error("#{error.class}: #{error.message}\n  #{Array(error.backtrace).first(8).join("\n  ")}")
     payload = { "a2app" => true, "ok" => false, "code" => "adapter_error", "message" => error.message }
@@ -201,9 +211,10 @@ class A2appController < ActionController::Base
   end
 
   # Parse the request body under the cap. Returns [body, nil] — nil when
-  # there was none — or [nil, envelope] when it is too large. Bytes are
-  # counted as they arrive from rack.input rather than trusting
-  # Content-Length, so a client that lies about the length gains nothing.
+  # there was none, :null when it was JSON's null — or [nil, envelope] when it
+  # is too large. Bytes are counted as they arrive from rack.input rather than
+  # trusting Content-Length, so a client that lies about the length gains
+  # nothing.
   def read_body
     input = request.body
     size = 0
@@ -225,7 +236,8 @@ class A2appController < ActionController::Base
     return [nil, nil] if A2appAdapter::Js.trim(text).empty?
     begin
       # As JavaScript's JSON.parse: the last of a repeated key wins.
-      [JSON.parse(text, allow_duplicate_key: true), nil]
+      parsed = JSON.parse(text, allow_duplicate_key: true)
+      [parsed.nil? ? :null : parsed, nil]
     rescue JSON::ParserError
       # Hand the guard something it can reject by its own rules, rather than
       # raising into a 500 that tells the caller nothing. Same envelope as

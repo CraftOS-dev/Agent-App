@@ -42,6 +42,7 @@
  */
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { isTransport, TRANSPORTS, type Transport } from "@a2app/rules";
 import { homePath } from "./home.js";
 import { readJsonFile } from "./json.js";
 import { fetchWithTimeout } from "./net.js";
@@ -53,6 +54,13 @@ export const HARNESSES_VERSION = 1;
 /** Where a headless route's rendered prompt goes in its argument list. */
 export const PROMPT_PLACEHOLDER = "{prompt}";
 
+/** Where the MCP configuration file the bridge writes for one run goes. */
+export const MCP_CONFIG_PLACEHOLDER = "{mcpConfig}";
+
+/** What the bridge calls an app's MCP server. Not `a2app`: a person may have
+ *  connected the framework's own tools under that name. */
+export const MCP_SERVER_NAME = "agent-app";
+
 /** The rungs, in ladder order. `none` is the absence of a route, so it is not
  *  one of these — it is what {@link chooseRoute} returning null means. */
 export type DeliveryMode = "inbound" | "headless" | "gateway" | "subscribe";
@@ -60,8 +68,18 @@ export type DeliveryMode = "inbound" | "headless" | "gateway" | "subscribe";
 /** Ladder order: the first available mode wins. Deepest integration first. */
 export const LADDER: readonly DeliveryMode[] = ["inbound", "headless", "gateway", "subscribe"];
 
+/**
+ * What a harness on this route can operate an app by (spec/v0_2/transports.md
+ * §4). The app's own order decides which of these a run uses; this only says
+ * what is possible here. Default: `cli`, and whatever a headless route has
+ * `argsFor`.
+ */
+interface Operates {
+  transports?: Transport[];
+}
+
 /** Rung 1 — POST the task to an endpoint the harness already serves. */
-export interface InboundRoute {
+export interface InboundRoute extends Operates {
   mode: "inbound";
   url: string;
   /** default POST */
@@ -79,13 +97,21 @@ export interface InboundRoute {
 }
 
 /** Rung 2 — run the harness's one-shot headless CLI. */
-export interface HeadlessRoute {
+export interface HeadlessRoute extends Operates {
   mode: "headless";
   /** the binary, resolved on PATH (or an absolute path) */
   command: string;
   /** its arguments; exactly one carries {@link PROMPT_PLACEHOLDER}, unless
    *  `input` is "stdin" */
   args: string[];
+  /**
+   * The arguments for a run over another transport, in place of `args`:
+   * `{"mcp": […], "http": […]}`. In those for MCP, `{mcpConfig}` is the path of a
+   * file written for that run and removed after it. The credential is only there
+   * and in the environment (A2APP_TOKEN): arguments are visible to every process
+   * on the machine.
+   */
+  argsFor?: Partial<Record<Transport, string[]>>;
   /** where the prompt goes: substituted into `args` (default) or written to stdin */
   input?: "arg" | "stdin";
   /** working directory: "app" (default) for the app's own directory, or a path */
@@ -95,7 +121,7 @@ export interface HeadlessRoute {
 }
 
 /** Rung 3 — a local gateway the framework brings up, then posts to. */
-export interface GatewayRoute {
+export interface GatewayRoute extends Operates {
   mode: "gateway";
   url: string;
   /** the shell command that starts the gateway, run only when `health` fails */
@@ -150,7 +176,8 @@ export const BUILT_IN_HARNESSES: readonly HarnessProfile[] = [
   // every `a2app` call the prompt asks for is refused. The route grants the CLI
   // the prompt names and takes nothing away: every other tool follows the
   // user's own Claude Code permissions, as with every other harness here.
-  // The variadic tool list comes before `-p` so it cannot swallow the prompt.
+  // Over MCP the grant is the app's own server, and nothing else changes.
+  // The variadic lists come before `-p` so they cannot swallow the prompt.
   {
     id: "claude",
     name: "Claude Code",
@@ -159,6 +186,7 @@ export const BUILT_IN_HARNESSES: readonly HarnessProfile[] = [
         mode: "headless",
         command: "claude",
         args: ["--allowedTools", "Bash(a2app:*)", "-p", PROMPT_PLACEHOLDER],
+        argsFor: { mcp: ["--mcp-config", MCP_CONFIG_PLACEHOLDER, "--allowedTools", `mcp__${MCP_SERVER_NAME}`, "-p", PROMPT_PLACEHOLDER] },
       },
     ],
   },
@@ -204,6 +232,41 @@ function httpUrl(value: unknown, where: string): string {
   return value;
 }
 
+/** A route's `transports`, when the file gives one. */
+function asTransports(value: unknown, where: string): { transports?: Transport[] } {
+  if (value === undefined) return {};
+  if (!Array.isArray(value) || value.length === 0 || !value.every(isTransport)) {
+    return bad(where, `must be a list of ${TRANSPORTS.join(", ")}: what this harness can operate an app by`);
+  }
+  return { transports: value };
+}
+
+/** What a run on this route can operate an app by. */
+export function routeTransports(route: Route): Transport[] {
+  if (route.mode === "subscribe") return [];
+  if (route.transports !== undefined) return route.transports;
+  if (route.mode !== "headless" || route.argsFor === undefined) return ["cli"];
+  return TRANSPORTS.filter((t) => t === "cli" || route.argsFor?.[t] !== undefined);
+}
+
+/** A route's `argsFor`, when the file gives one. */
+function asArgsFor(value: unknown, input: "arg" | "stdin", where: string): Partial<Record<Transport, string[]>> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return bad(where, `must be an object keyed by ${TRANSPORTS.join(", ")}`);
+  const out: Partial<Record<Transport, string[]>> = {};
+  for (const [transport, args] of Object.entries(value)) {
+    if (!isTransport(transport)) return bad(`${where}.${transport}`, `is not a transport: ${TRANSPORTS.join(", ")}`);
+    if (!Array.isArray(args) || args.some((a) => typeof a !== "string")) return bad(`${where}.${transport}`, "must be an array of strings");
+    if (input === "arg" && !args.some((a: string) => a.includes(PROMPT_PLACEHOLDER))) {
+      bad(`${where}.${transport}`, `must contain "${PROMPT_PLACEHOLDER}" (where the task prompt goes), as \`args\` does`);
+    }
+    if (transport === "mcp" && !args.some((a: string) => a.includes(MCP_CONFIG_PLACEHOLDER))) {
+      bad(`${where}.mcp`, `must contain "${MCP_CONFIG_PLACEHOLDER}" (how the harness is given the server)`);
+    }
+    out[transport] = args as string[];
+  }
+  return out;
+}
+
 /** Validate one route from the config file. Throws {@link EnvError} naming it. */
 function parseRoute(raw: unknown, where: string): Route {
   if (typeof raw !== "object" || raw === null) bad(where, "must be an object");
@@ -211,7 +274,7 @@ function parseRoute(raw: unknown, where: string): Route {
   const mode = r.mode;
   switch (mode) {
     case "inbound": {
-      const route: InboundRoute = { mode: "inbound", url: httpUrl(r.url, `${where}.url`) };
+      const route: InboundRoute = { mode: "inbound", url: httpUrl(r.url, `${where}.url`), ...asTransports(r.transports, `${where}.transports`) };
       if (typeof r.method === "string") route.method = r.method;
       const headers = asStringMap(r.headers, `${where}.headers`);
       if (headers) route.headers = headers;
@@ -226,6 +289,7 @@ function parseRoute(raw: unknown, where: string): Route {
         url: httpUrl(r.url, `${where}.url`),
         start: r.start,
         health: httpUrl(r.health, `${where}.health`),
+        ...asTransports(r.transports, `${where}.transports`),
       };
       if (typeof r.readyMs === "number") route.readyMs = r.readyMs;
       if (typeof r.method === "string") route.method = r.method;
@@ -248,7 +312,11 @@ function parseRoute(raw: unknown, where: string): Route {
             `"input": "stdin". Without either, the harness would be launched with no task in it`,
         );
       }
-      const route: HeadlessRoute = { mode: "headless", command: r.command, args, input };
+      const route: HeadlessRoute = { mode: "headless", command: r.command, args, input, ...asTransports(r.transports, `${where}.transports`) };
+      if (r.argsFor !== undefined) route.argsFor = asArgsFor(r.argsFor, input, `${where}.argsFor`);
+      if (route.transports?.includes("mcp") && !(route.argsFor?.mcp ?? args).some((a) => a.includes(MCP_CONFIG_PLACEHOLDER))) {
+        bad(`${where}.transports`, `names mcp, so \`argsFor.mcp\` must contain "${MCP_CONFIG_PLACEHOLDER}" (how the harness is given the server)`);
+      }
       if (typeof r.cwd === "string") route.cwd = r.cwd;
       if (typeof r.timeoutMs === "number") route.timeoutMs = r.timeoutMs;
       return route;

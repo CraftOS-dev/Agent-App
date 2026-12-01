@@ -47,6 +47,9 @@ const ok = (label, cond) => {
 
 const TOKEN = "a2app_bridge_test_token";
 
+/** What a stubbed client says of its app: an old one, that publishes no transports. */
+const stubApp = { baseUrl: "http://127.0.0.1:1", identity: async () => ({ a2app: true, protocol: "0.1", app: { id: "a", name: "A" } }) };
+
 /**
  * An app that speaks the task plane. Tasks live in a plain object so a test can
  * seed and inspect them directly; the lifecycle rules it enforces are the ones
@@ -697,6 +700,7 @@ await withApp([task("tsk_refused", "summarize", {})], async ({ port, state }) =>
 
   /** A client stub: the queue answers, and every call is recorded. */
   const stubClient = (tasks, { pollOk = true } = {}) => ({
+    ...stubApp,
     pollTasks: async () =>
       pollOk
         ? { ok: true, status: 200, body: "", json: { tasks } }
@@ -1051,13 +1055,14 @@ if (process.platform === "win32") {
   writeFileSync(slow, "setTimeout(() => process.exit(0), 700);\n");
   const progress = [];
   const client = {
+    ...stubApp,
     progressTask: async (_id, body) => (progress.push(body), { ok: true, status: 200, json: {} }),
     getTask: async () => ({ ok: true, status: 200, json: { status: "working" } }),
     completeTask: async () => ({ ok: true, status: 200, json: {} }),
   };
   await deliverAndSettle(
     {
-      project: { dir },
+      project: { dir, manifest: {} },
       client,
       profile: { id: "fake", name: "Fake", routes: [] },
       route: { mode: "headless", command: process.execPath, args: [slow, "{prompt}"] },
@@ -1093,6 +1098,7 @@ if (process.platform === "win32") {
     );
     let calls = 0;
     const client = {
+      ...stubApp,
       // the "delivered to" step and the first beat are accepted, then refused
       progressTask: async () => (++calls <= 2 ? { ok: true, status: 200, json: {} } : { ok: false, status: 409, json: { code: "task_not_claimable" } }),
       getTask: async () => ({ ok: true, status: 200, json: { id: "tsk_refused", status } }),
@@ -1100,7 +1106,7 @@ if (process.platform === "win32") {
     };
     const delivery = await deliverAndSettle(
       {
-        project: { dir },
+        project: { dir, manifest: {} },
         client,
         profile: { id: "fake", name: "Fake", routes: [] },
         route: { mode: "headless", command: process.execPath, args: [slow, "{prompt}"] },

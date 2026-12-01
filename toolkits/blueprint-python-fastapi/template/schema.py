@@ -54,23 +54,10 @@ ENTITIES = {
 # whether it is available on a given record, and the adapter derives the
 # "blocked" reason from it. Comparisons only — never a natural-language rule.
 OPERATIONS = [
-    # Its arguments don't say which tasks go, so it names a `preview`: a read-only
-    # operation that does. The person approves that list, and the approval ends
-    # if the list changes.
     {
         "name": "clear-done",
         "description": "Delete every task whose status is done.",
         "destructive": True,
-        "preview": "list-done",
-        "module": "planning",
-        "params": {},
-    },
-    {
-        "name": "list-done",
-        "description": "The tasks whose status is done.",
-        "destructive": False,
-        "readOnly": True,
-        "idempotent": True,
         "module": "planning",
         "params": {},
     },
@@ -146,13 +133,6 @@ def _clear_done(args, ctx, store):
     return {"removed": removed}
 
 
-# Only what decides clear-done, in a stable order: a preview that moved by
-# itself would end every approval.
-def _list_done(args, ctx, store):
-    done = [rec for rec in store.list_records("tasks", {})["items"] if rec.get("status") == "done" and _mine(ctx, rec)]
-    return {"tasks": [{"id": rec["id"], "title": rec.get("title")} for rec in sorted(done, key=lambda rec: rec["id"])]}
-
-
 def _count_tasks(args, ctx, store):
     return {"count": sum(1 for rec in store.list_records("tasks", {})["items"] if _mine(ctx, rec))}
 
@@ -187,7 +167,6 @@ def _request_triage(args, ctx, store):
 
 OPERATION_RUNNERS = {
     "clear-done": _clear_done,
-    "list-done": _list_done,
     "count-tasks": _count_tasks,
     "complete-task": _complete_task,
     "request-triage": _request_triage,

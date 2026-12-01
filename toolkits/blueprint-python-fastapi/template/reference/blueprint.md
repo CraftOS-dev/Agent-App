@@ -107,9 +107,7 @@ in **two places that must agree**, then implement it:
 ```python
 OPERATIONS = [
     {"name": "clear-done", "description": "Delete every done task.",
-     "destructive": True, "preview": "list-done", "module": "planning", "params": {}},
-    {"name": "list-done", "description": "The done tasks.",
-     "readOnly": True, "destructive": False, "module": "planning", "params": {}},
+     "destructive": True, "module": "planning", "params": {}},
     {"name": "complete-task", "description": "Mark one task done.",
      "module": "planning", "entity": "tasks",
      "appliesWhen": {"field": "status", "ne": "done"},
@@ -123,12 +121,6 @@ def _clear_done(args, ctx, store):
             removed += 1
     return {"removed": removed}
 
-# clear-done's preview: shown to whoever approves, and the approval ends if
-# it changes. Only what decides the call, in a stable order.
-def _list_done(args, ctx, store):
-    done = [rec for rec in store.list_records("tasks", {})["items"] if rec.get("status") == "done"]
-    return {"tasks": [{"id": rec["id"], "title": rec["title"]} for rec in sorted(done, key=lambda rec: rec["id"])]}
-
 def _complete_task(args, ctx, store):
     task = store.get_record("tasks", args.get("task"))
     if task is None:
@@ -137,7 +129,7 @@ def _complete_task(args, ctx, store):
     store.put_record("tasks", task)
     return {"ok": True, "task": task["id"], "status": task["status"]}
 
-OPERATION_RUNNERS = {"clear-done": _clear_done, "list-done": _list_done, "complete-task": _complete_task}
+OPERATION_RUNNERS = {"clear-done": _clear_done, "complete-task": _complete_task}
 ```
 
 - **Runner signature:** `(args, ctx, store) -> json-able dict`. `ctx` is who is

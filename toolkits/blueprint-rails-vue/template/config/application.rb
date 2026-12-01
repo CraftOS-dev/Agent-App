@@ -62,8 +62,8 @@ module RailsVueAgentApp
     config.middleware.insert_after Rails::Rack::Logger, A2appAdapter::HostGuard, -> { A2appController.adapter }
 
     # Built before anything is served: a model or a manifest the adapter would
-    # refuse (an undeclared module, a malformed `transports`) stops the boot,
-    # not the first request.
+    # refuse (an undeclared module, a malformed `transports`, a preview that
+    # changes things) stops the boot, not the first request.
     config.after_initialize { A2appController.adapter }
 
     # An exception raised before the controller runs (a path Rails cannot

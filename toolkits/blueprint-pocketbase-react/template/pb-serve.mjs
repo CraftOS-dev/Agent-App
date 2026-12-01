@@ -308,7 +308,7 @@ const migrateMode = process.argv.includes("--migrate");
  */
 // Who may embed the app's pages (A2APP_FRAME_ANCESTORS), read by the same rule
 // the hooks apply: a bad entry is refused here, before PocketBase starts.
-const { appPartProblems, frameAncestorsOf } = createRequire(import.meta.url)("./pb/pb_hooks/_a2app_rules.js");
+const { frameAncestorsOf, transportsProblem } = createRequire(import.meta.url)("./pb/pb_hooks/_a2app_rules.js");
 function isLoopbackName(name) {
   const n = name.toLowerCase();
   return n === "localhost" || n === "::1" || n === "[::1]" || (isIPv4(n) && n.split(".")[0] === "127");
@@ -371,19 +371,12 @@ const ownUrl = selfUrl(network.host);
 if (ownUrl) process.env.A2APP_SELF_URL = ownUrl;
 else delete process.env.A2APP_SELF_URL;
 
-// An app part the adapter cannot honour is refused here, before PocketBase
-// starts: a transports list that is not one, a preview that is not a read-only
-// operation taking the same arguments. Hooks have no moment to refuse at.
+// A transports list that is not one is refused here, before PocketBase starts:
+// hooks have no moment to refuse at.
 if (!migrateMode) {
-  let operations = [];
-  try {
-    operations = JSON.parse(readFileSync(join(here, "operations.json"), "utf8")).operations ?? [];
-  } catch {
-    /* optional for a data-only app; an unreadable one is the gate's to report */
-  }
-  const problems = appPartProblems(manifest, operations);
-  if (problems.length > 0) {
-    console.error(`A2App adapter: the app's declarations are inconsistent and cannot be served:\n  - ${problems.join("\n  - ")}`);
+  const problem = manifest.transports === undefined ? null : transportsProblem(manifest.transports);
+  if (problem !== null) {
+    console.error(`A2App adapter: the app's declarations are inconsistent and cannot be served:\n  - ${problem}`);
     process.exit(1);
   }
   if (ownUrl === null && (manifest.transports ?? ["mcp"]).includes("mcp")) {

@@ -25,10 +25,6 @@
             "type": "string",
             "description": "the entity this operation acts on. Absent = module-level: it appears on the module screen only, never on a record."
           },
-          "preview": {
-            "type": "string",
-            "description": "for a destructive operation: the read-only operation that says what it would do (approvals.md section 3). Its params are among this one's. Its answer is shown when approval is asked for, and the approval ends when it changes."
-          },
           "appliesWhen": {
             "$ref": "#/$defs/predicate",
             "description": "decides whether this operation is available on a given record. Requires `entity`. Comparisons over the record's own fields only; natural-language conditions are prohibited (requirement_A2App.md 3.4, consistent with 6.1)."

@@ -111,14 +111,6 @@ export interface OperationDecl {
    * no arguments declares `{}`.
    */
   params: Record<string, ParamDef>;
-  /**
-   * For a destructive operation: the read-only operation that says what it would
-   * do (spec/v0_2/approvals.md §3). It is run with the same arguments when
-   * approval is asked for and again before the call runs; its answer is shown to
-   * whoever approves, and the approval ends when it changes. It holds only what
-   * decides the call: a clock or a random value would never match.
-   */
-  preview?: string;
   /** true for framework-provided ops; excluded from nothing, marked in canon */
   system?: boolean;
 }

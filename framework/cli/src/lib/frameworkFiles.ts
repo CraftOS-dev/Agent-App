@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { moduleNameProblem, previewProblems, transportsProblem, validatePredicate, PROTOCOL_TYPES } from "@a2app/rules";
+import { moduleNameProblem, transportsProblem, validatePredicate, PROTOCOL_TYPES } from "@a2app/rules";
 import { readJsonFile } from "./json.js";
 
 export interface FrameworkFileProblem {
@@ -178,7 +178,6 @@ export function validateOperations(projectDir: string): FrameworkFileProblem[] {
       }
     }
   }
-  for (const message of previewProblems(parsed.operations as Record<string, unknown>[])) problems.push({ file, message });
   return problems;
 }
 

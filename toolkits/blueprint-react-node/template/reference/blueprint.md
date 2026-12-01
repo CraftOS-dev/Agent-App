@@ -119,9 +119,7 @@ A declared operation is required only for behavior beyond that. Declare it in
 ```js
 operations: [
   { name: "clear-done", description: "Delete every done task.",
-    destructive: true, preview: "list-done", module: "planning", params: {} },
-  { name: "list-done", description: "The done tasks.",
-    readOnly: true, destructive: false, module: "planning", params: {} },
+    destructive: true, module: "planning", params: {} },
   { name: "complete-task", description: "Mark one task done.",
     module: "planning", entity: "tasks",
     appliesWhen: { field: "status", ne: "done" },
@@ -135,13 +133,6 @@ operationRunners: {
     }
     return { removed };
   },
-  // clear-done's preview: shown to whoever approves, and the approval ends if
-  // it changes. Only what decides the call, in a stable order.
-  "list-done": (_args, _ctx, { store }) => ({
-    tasks: store.list("tasks").filter((rec) => rec.status === "done")
-      .map(({ id, title }) => ({ id, title }))
-      .sort((a, b) => (a.id < b.id ? -1 : 1)),
-  }),
   "complete-task": (args, _ctx, { store }) => {
     const task = store.get("tasks", args?.task);
     /* … */

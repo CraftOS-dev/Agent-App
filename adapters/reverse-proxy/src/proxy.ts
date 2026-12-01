@@ -51,9 +51,6 @@ export interface ProxyOperation {
   destructive: boolean;
   readOnly?: boolean;
   idempotent?: boolean;
-  /** a destructive operation's preview: the read-only operation of the same app
-   *  that says what it would do (spec/v0_2/approvals.md §3) */
-  preview?: string;
   /**
    * Which declared module this operation appears under. An adopted app has no
    * entities, so its walk is two levels — root, then module — and this is what
@@ -288,7 +285,6 @@ export function operationDecls(cfg: Pick<ReverseProxyConfig, "operations">): Ope
     ...(o.description ? { description: o.description } : {}),
     ...(o.readOnly ? { readOnly: true } : {}),
     ...(o.idempotent ? { idempotent: true } : {}),
-    ...(o.preview !== undefined ? { preview: o.preview } : {}),
   }));
 }
 

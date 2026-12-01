@@ -104,10 +104,6 @@
           "type": "string",
           "description": "the entity this operation acts on. Absent = module-level: it appears on the module screen only"
         },
-        "preview": {
-          "type": "string",
-          "description": "the read-only operation that says what this destructive one would do (approvals.md section 3). Its answer comes with the 428, and the approval ends when it changes."
-        },
         "params": {
           "type": "object",
           "description": "typed parameters, using the same field vocabulary as entity fields. Required: the record level renders this as the operation's signature, and arguments described in prose cannot be rendered or checked.",

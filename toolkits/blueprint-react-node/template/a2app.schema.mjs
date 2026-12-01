@@ -82,11 +82,7 @@ export const schema = {
   // whether it is available on a given record, and the adapter derives the
   // "blocked" reason from it. Comparisons only — never a natural-language rule.
   operations: [
-    // Its arguments don't say which tasks go, so it names a `preview`: a read-only
-    // operation that does. The person approves that list, and the approval ends
-    // if the list changes.
-    { name: "clear-done", description: "Delete every task whose status is done.", destructive: true, preview: "list-done", module: "planning", params: {} },
-    { name: "list-done", description: "The tasks whose status is done.", destructive: false, readOnly: true, idempotent: true, module: "planning", params: {} },
+    { name: "clear-done", description: "Delete every task whose status is done.", destructive: true, module: "planning", params: {} },
     { name: "count-tasks", description: "Count the tasks.", destructive: false, readOnly: true, idempotent: true, module: "planning", params: {} },
     {
       name: "complete-task",
@@ -140,15 +136,6 @@ export const schema = {
       }
       return { removed };
     },
-    // Only what decides clear-done, in a stable order: a preview that moved by
-    // itself would end every approval.
-    "list-done": (_args, ctx, { store }) => ({
-      tasks: store
-        .list("tasks")
-        .filter((rec) => rec.status === "done" && mine(ctx, rec))
-        .map((rec) => ({ id: rec.id, title: rec.title }))
-        .sort((a, b) => (a.id < b.id ? -1 : 1)),
-    }),
     "count-tasks": (_args, ctx, { store }) => ({ count: store.list("tasks").filter((rec) => mine(ctx, rec)).length }),
     "complete-task": (args, ctx, { store }) => {
       const task = mine(ctx, store.get("tasks", args?.task));

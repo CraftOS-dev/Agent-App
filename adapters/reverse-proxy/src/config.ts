@@ -24,7 +24,7 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { InMemoryStateStore, previewProblems, transportsProblem, type ModuleDecl, type ParamDef } from "@a2app/adapter-core";
+import { InMemoryStateStore, transportsProblem, type ModuleDecl, type ParamDef } from "@a2app/adapter-core";
 import { createReverseProxy, PATH_PARAM, PROXY_METHODS, type ProxyMethod, type ProxyOperation } from "./proxy.js";
 
 export const MANIFEST_FILE = "manifest.json";
@@ -192,7 +192,7 @@ function readDeclarations(raw: unknown, problems: string[]): Declaration[] | nul
       problems.push(`${OPERATIONS_FILE}: every operation needs a "name"`);
       continue;
     }
-    const { name, destructive, module, params, description, readOnly, idempotent, preview } = entry;
+    const { name, destructive, module, params, description, readOnly, idempotent } = entry;
     const where = `${OPERATIONS_FILE}: ${name}`;
     const before = problems.length;
     if (typeof destructive !== "boolean") problems.push(`${where}: "destructive" (boolean) is required`);
@@ -212,10 +212,8 @@ function readDeclarations(raw: unknown, problems: string[]): Declaration[] | nul
       ...(typeof description === "string" ? { description } : {}),
       ...(readOnly === true ? { readOnly: true } : {}),
       ...(idempotent === true ? { idempotent: true } : {}),
-      ...(preview !== undefined ? { preview: preview as string } : {}),
     });
   }
-  for (const problem of previewProblems(out)) problems.push(`${OPERATIONS_FILE}: ${problem}`);
   return out;
 }
 

@@ -36,11 +36,8 @@ export { networkPolicy, isLoopbackName, hostnameOf, frameAncestorsOf, DEFAULT_FR
 export { mintCredential, credentialWire, DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS } from "./credentials.js";
 export type { NetworkPolicy } from "./network.js";
 
-/** Asking for approval of a destructive call, and what it would do. */
-export { fitPreview } from "./approval.js";
-export type { ApprovalReason } from "./approval.js";
 /** The MCP binding: its tools, and where an app serves it. */
-export { TRANSPORTS, transportsProblem, previewProblems } from "@a2app/rules";
+export { TRANSPORTS, transportsProblem } from "@a2app/rules";
 export type { Transport } from "@a2app/rules";
 export { MCP_TOOLS, MCP_VERSION, MCP_LEGACY_VERSIONS, mcpPathFor } from "./mcp.js";
 

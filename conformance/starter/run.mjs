@@ -128,39 +128,8 @@ check("a required parameter is enforced", (await call("POST", "/api/ops/request-
 check("an undeclared parameter is refused", (await call("POST", "/api/ops/request-triage", { body: { task: created.json?.id, extra: 1 } })).status, 400);
 const asked = await call("POST", "/api/ops/clear-done", { body: {} });
 check("a destructive operation asks for approval", [asked.status, code(asked)], [428, "approval_required"]);
-if (asked.json?.previewOperation === undefined) {
-  check("…with the reference's approval key (sha256 of the JCS call)", asked.json?.approvalKey, createHash("sha256").update(canonical({ operation: "clear-done", args: {} })).digest("hex"));
-}
-if (asked.json?.reason !== undefined) {
-  check("…saying it is the first ask", asked.json.reason, "asked");
-  const mint = await call("POST", "/api/_a2app/credentials", { body: { agentName: "another", scopes: ["*"] } });
-  const other = { "x-a2app-token": mint.json?.token };
-  const borrowed = await call("POST", "/api/ops/clear-done", { body: {}, headers: { ...other, "x-a2app-approval": asked.json.approvalKey } });
-  check("a key works only for the credential that asked", [borrowed.status, borrowed.json?.reason], [428, "spent"]);
-  const junk = await call("POST", "/api/ops/clear-done", { body: {}, headers: { "x-a2app-approval": "nope" } });
-  check("a key that is not one is refused", [junk.status, junk.json?.reason], [428, "mismatch"]);
-  check("…with one that works", (await call("POST", "/api/ops/clear-done", { body: {}, headers: { "x-a2app-approval": junk.json?.approvalKey } })).status, 200);
-} else {
-  console.log("note: this app's approvals carry no reason (spec/v0_2/approvals.md): its checks are skipped");
-}
-if (asked.json?.previewOperation !== undefined) {
-  const done = async (title) => (await call("POST", "/api/collections/tasks/records", { body: { title, status: "done" } })).json?.id;
-  const one = await done(`One ${run}`);
-  const shown = (await call("POST", "/api/ops/clear-done", { body: {} })).json;
-  ok("a preview shows what the call would do", JSON.stringify(shown?.preview ?? null).includes(one));
-  await call("POST", "/api/collections/tasks/records", { body: { title: `Unrelated ${run}` } });
-  const two = await done(`Two ${run}`);
-  const changed = await call("POST", "/api/ops/clear-done", { body: {}, headers: { "x-a2app-approval": shown?.approvalKey } });
-  check("when that changes, nothing runs", [changed.status, changed.json?.reason, (await call("GET", `/api/collections/tasks/records/${one}`)).status], [428, "changed", 200]);
-  ok("…and the new list is shown", JSON.stringify(changed.json?.preview ?? null).includes(two));
-  await call("POST", "/api/collections/tasks/records", { body: { title: `Unrelated too ${run}` } });
-  check("an unrelated write does not end an approval", (await call("POST", "/api/ops/clear-done", { body: {}, headers: { "x-a2app-approval": changed.json?.approvalKey } })).status, 200);
-  check("…which ran", (await call("GET", `/api/collections/tasks/records/${two}`)).status, 404);
-} else {
-  console.log("note: this app's clear-done names no preview: its checks are skipped");
-}
-const asking = await call("POST", "/api/ops/clear-done", { body: {} });
-check("…which then runs it", (await call("POST", "/api/ops/clear-done", { body: {}, headers: { "x-a2app-approval": asking.json?.approvalKey } })).status, 200);
+check("…with the reference's approval key (sha256 of the JCS call)", asked.json?.approvalKey, createHash("sha256").update(canonical({ operation: "clear-done", args: {} })).digest("hex"));
+check("…which then runs it", (await call("POST", "/api/ops/clear-done", { body: {}, headers: { "x-a2app-approval": asked.json?.approvalKey } })).status, 200);
 const opKey = `op-${run}`;
 await call("POST", "/api/ops/count-tasks", { body: {}, headers: { "idempotency-key": opKey } });
 check("a repeated operation is duplicate_request", code(await call("POST", "/api/ops/count-tasks", { body: {}, headers: { "idempotency-key": opKey } })), "duplicate_request");
@@ -308,9 +277,8 @@ if (typeof identity?.mcpUrl === "string") {
   const escaped = `%${created.json?.id.charCodeAt(0).toString(16).toUpperCase()}${created.json?.id.slice(1)}`;
   check("MCP: an id is what it says, not what it would decode to", (await tool("get_record", { entity: "tasks", id: escaped })).isError, true);
   check("MCP: query_operation refuses an operation that changes things", (await tool("query_operation", { operation: "clear-done" })).answer?.code, "not_read_only");
-  const overHttp = (await call("POST", "/api/ops/clear-done", { body: {} })).json;
   const wants = await tool("run_operation", { operation: "clear-done" });
-  check("MCP: a destructive operation asks, with HTTP's key", [wants.isError, wants.answer?.code, wants.answer?.approvalKey], [true, "approval_required", overHttp?.approvalKey]);
+  check("MCP: a destructive operation asks, with HTTP's key", [wants.isError, wants.answer?.code, wants.answer?.approvalKey], [true, "approval_required", asked.json?.approvalKey]);
   const byHeader = await tool("run_operation", { operation: "clear-done" }, { headers: { "x-a2app-approval": wants.answer?.approvalKey } });
   check("MCP: an approval sent as a header is not one", byHeader.answer?.code, "approval_required");
   check("MCP: the approved call runs", (await tool("run_operation", { operation: "clear-done", approval: wants.answer?.approvalKey })).answer?.ok, true);

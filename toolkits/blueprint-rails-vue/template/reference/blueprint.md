@@ -132,9 +132,7 @@ A declared operation is required only for behavior beyond that. Declare it in
 ```ruby
 OPERATIONS = [
   { "name" => "clear-done", "description" => "Delete every task whose status is done.",
-    "destructive" => true, "preview" => "list-done", "module" => "planning", "params" => {} },
-  { "name" => "list-done", "description" => "The tasks whose status is done.",
-    "readOnly" => true, "destructive" => false, "module" => "planning", "params" => {} },
+    "destructive" => true, "module" => "planning", "params" => {} },
   { "name" => "complete-task", "description" => "Mark one task done.",
     "module" => "planning", "entity" => "tasks",
     "appliesWhen" => { "field" => "status", "ne" => "done" },
@@ -148,12 +146,6 @@ OPERATION_RUNNERS = {
       removed += 1 if r["status"] == "done" && store.delete_record("tasks", r["id"])
     end
     { "removed" => removed }
-  end,
-  # clear-done's preview: shown to whoever approves, and the approval ends if
-  # it changes. Only what decides the call, in a stable order.
-  "list-done" => lambda do |_args, _ctx, store|
-    done = store.list_records("tasks", {})["items"].select { |r| r["status"] == "done" }
-    { "tasks" => done.map { |r| r.slice("id", "title") }.sort_by { |t| t["id"] } }
   end,
   "complete-task" => lambda do |args, _ctx, store|
     task = store.get_record("tasks", args["task"])

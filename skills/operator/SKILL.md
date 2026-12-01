@@ -180,6 +180,8 @@ design.
    can reach. Read the conventions it prints and follow them. Cost here is set by
    how many modules the app has, not how large it is, so this is cheap on an app
    of any size.
+   A module with a command's name (`tasks`, `data`, `events`, …) is written with `./`:
+   `a2app <dir> ./tasks` is the place, `a2app <dir> tasks` the command.
 2. **Walk to what you need.** `a2app <dir> <module>` → its entities and
    module-level operations. `a2app <dir> <module> <entity>` → that entity's
    fields (with enum values) and the operations that act on it. `a2app <dir>

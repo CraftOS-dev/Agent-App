@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { moduleNameProblem, operationNameProblem, previewProblems, transportsProblem, validatePredicate, PROTOCOL_TYPES } from "@a2app/rules";
+import { moduleNameProblem, previewProblems, transportsProblem, validatePredicate, PROTOCOL_TYPES } from "@a2app/rules";
 import { readJsonFile } from "./json.js";
 
 export interface FrameworkFileProblem {
@@ -19,6 +19,7 @@ export interface FrameworkFileProblem {
   message: string;
 }
 
+const OP_NAME = /^[a-z][a-z0-9._-]{0,63}$/;
 // Imported, never re-listed: a hand-copied vocabulary drifts the moment the
 // protocol adds a type, and this file already depends on @a2app/rules.
 const PROTOCOL_TYPE_NAMES = new Set<string>(PROTOCOL_TYPES);
@@ -115,9 +116,8 @@ export function validateOperations(projectDir: string): FrameworkFileProblem[] {
   const modules = new Set(declaredModules(projectDir));
   for (const raw of parsed.operations as Record<string, unknown>[]) {
     const name = raw.name;
-    const unusable = typeof name === "string" ? operationNameProblem(name) : `invalid op name: ${JSON.stringify(name)}`;
-    if (typeof name !== "string" || unusable !== null) {
-      problems.push({ file, message: unusable ?? `invalid op name: ${JSON.stringify(name)}` });
+    if (typeof name !== "string" || !OP_NAME.test(name)) {
+      problems.push({ file, message: `invalid op name: ${JSON.stringify(name)} (must match ${OP_NAME})` });
       continue;
     }
     if (seen.has(name)) problems.push({ file, message: `duplicate op name: ${name}` });
@@ -212,22 +212,6 @@ const REQUIREMENTS_SECTIONS = [
   "Operations Design",
 ];
 
-/**
- * A heading line's level and the section it is, or null for another line. A spec
- * may be written in any language: the section a heading stands for is then named
- * in a comment on it, `## Funktionen <!-- a2app: Features -->`.
- */
-function headingOf(line: string): { level: number; name: string; title: string } | null {
-  const h = /^(#{1,3})\s+(.*)/.exec(line);
-  if (h === null) return null;
-  const marked = /<!--\s*a2app:\s*(.*?)\s*-->/.exec(h[2]!);
-  const title = h[2]!.replace(/<!--.*?-->/g, "").trim();
-  return { level: h[1]!.length, name: (marked?.[1] ?? title).toLowerCase(), title };
-}
-
-/** Where Part B begins: the template's plain line, or the same named in a comment. */
-const PART_B = /^PART B\b|<!--\s*a2app:\s*PART B\s*-->/;
-
 /** The template's fill markers. A spec still carrying one is not authored:
  *  the gate refuses it by name so a half-filled template can never reach
  *  verification, let alone the user. */
@@ -241,11 +225,16 @@ function checkMarkdownSections(
   const path = join(projectDir, file);
   if (!existsSync(path)) return [{ file, message: "missing (required framework file)" }];
   const src = readFileSync(path, "utf8");
-  const headings = new Set(src.split("\n").flatMap((l) => headingOf(l)?.name ?? []));
+  const headings = new Set(
+    src
+      .split("\n")
+      .filter((l) => /^#{1,3}\s+/.test(l))
+      .map((l) => l.replace(/^#{1,3}\s+/, "").trim().toLowerCase()),
+  );
   const problems: FrameworkFileProblem[] = [];
   for (const section of sections) {
     if (![...headings].some((h) => h.startsWith(section.toLowerCase()))) {
-      problems.push({ file, message: `missing required section "## ${section}" (in another language: \`## … <!-- a2app: ${section} -->\`)` });
+      problems.push({ file, message: `missing required section "## ${section}"` });
     }
   }
   return problems;
@@ -261,10 +250,10 @@ function sectionBody(src: string, section: string): string[] {
   const out: string[] = [];
   let level = 0;
   for (const line of src.split("\n")) {
-    const h = headingOf(line);
+    const h = line.match(/^(#{1,3})\s+(.*)/);
     if (h) {
-      if (level > 0 && h.level <= level) break;
-      if (level === 0 && h.name.startsWith(lower)) level = h.level;
+      if (level > 0 && h[1]!.length <= level) break;
+      if (level === 0 && h[2]!.trim().toLowerCase().startsWith(lower)) level = h[1]!.length;
       continue;
     }
     if (level > 0) out.push(line);
@@ -390,8 +379,8 @@ export const REQUIREMENTS_DOC = "reference/requirements.md";
  */
 export function splitRequirements(src: string): { partA: string; partB: string } {
   const lines = src.replace(/\r\n/g, "\n").split("\n");
-  let at = lines.findIndex((l) => PART_B.test(l));
-  if (at < 0) at = lines.findIndex((l) => headingOf(l)?.name.startsWith("system overview") === true);
+  let at = lines.findIndex((l) => /^PART B\b/.test(l));
+  if (at < 0) at = lines.findIndex((l) => /^#{1,3}\s+System Overview/i.test(l));
   if (at < 0) at = lines.length;
   return { partA: lines.slice(0, at).join("\n"), partB: lines.slice(at).join("\n") };
 }
@@ -404,7 +393,10 @@ export function splitRequirements(src: string): { partA: string; partB: string }
  */
 export function partAProblems(src: string): string[] {
   const { partA } = splitRequirements(src);
-  const headings = partA.split("\n").flatMap((l) => headingOf(l)?.name ?? []);
+  const headings = partA
+    .split("\n")
+    .filter((l) => /^#{1,3}\s+/.test(l))
+    .map((l) => l.replace(/^#{1,3}\s+/, "").trim().toLowerCase());
   const missing = PART_A_SECTIONS.filter((s) => !headings.some((h) => h.startsWith(s.toLowerCase())));
   if (missing.length > 0) return missing.map((s) => `Part A is missing the section "${s}"`);
 
@@ -432,10 +424,10 @@ export function partASummary(src: string): string {
   const features: string[] = [];
   let inFeatures = false;
   for (const line of partA.split("\n")) {
-    const h = headingOf(line);
+    const h = line.match(/^(#{1,3})\s+(.*)/);
     if (h) {
-      if (h.level <= 2) inFeatures = h.name.startsWith("features");
-      else if (inFeatures) features.push(`*${h.title}*`);
+      if (h[1]!.length <= 2) inFeatures = /^features/i.test(h[2]!.trim());
+      else if (inFeatures) features.push(`*${h[2]!.trim()}*`);
       continue;
     }
     if (inFeatures && line.trim() !== "") features.push(line.trimEnd());
@@ -451,13 +443,13 @@ export function partASummary(src: string): string {
 /** The spec with its `### Approval` body replaced by `line`. */
 export function withApproval(src: string, line: string): string {
   const lines = src.replace(/\r\n/g, "\n").split("\n");
-  const at = lines.findIndex((l) => /^approval\b/.test(headingOf(l)?.name ?? ""));
+  const at = lines.findIndex((l) => /^#{1,3}\s+Approval\b/i.test(l));
   if (at < 0) throw new Error('the spec has no "### Approval" section');
   const level = lines[at]!.match(/^#+/)![0].length;
   let end = at + 1;
   while (end < lines.length) {
-    const h = headingOf(lines[end]!);
-    if ((h && h.level <= level) || PART_B.test(lines[end]!)) break;
+    const h = lines[end]!.match(/^(#{1,3})\s+/);
+    if ((h && h[1]!.length <= level) || /^PART B\b/.test(lines[end]!)) break;
     end += 1;
   }
   return [...lines.slice(0, at + 1), ...(line === "" ? [] : [line]), "", ...lines.slice(end)].join("\n");

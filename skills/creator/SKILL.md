@@ -88,12 +88,6 @@ verified. Keep it the way an engineer does:
 **Part B (Technical Specification)** — how it is built. The gate checks its
 structure; walk-verify checks the running app against it.
 
-The spec may be in the person's language. The gate finds a section by its English
-name, so a translated heading carries it in a comment: `## Функции <!-- a2app:
-Features -->`, and the line where Part B begins `<!-- a2app: PART B -->`. Names of
-modules and operations may use letters of any script; entities too, where the
-blueprint's database takes them.
-
 The person is in this twice — your questions, then their approval of Part A —
 and both are **checkpoints**: `agent-app <dir> checkpoint` opens one, its
 `next` says what to do, and you END YOUR TURN. Where the person sees it is the
@@ -217,9 +211,9 @@ Two rules that keep this honest as the app grows:
   characters and the gate walks the running app to check it. A module whose
   screen would overflow gets split — that is how an app grows. Lengthening a
   flat list is not.
-- **Avoid the CLI's command names**: `data`, `identity`, `whoami`, `context`,
-  `tasks`, `events`, `login`, `logout`. A module may have one, and is then written
-  `./tasks` on the command line, which is easy to get wrong.
+- **Never use a reserved name**: `data`, `identity`, `whoami`, `context`,
+  `tasks`, `events`. The operate CLI resolves those first, so a module with one
+  of those names is unreachable and the gate rejects it.
 
 ## Per feature: schema → operations → UI
 

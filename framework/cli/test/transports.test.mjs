@@ -125,6 +125,8 @@ try {
   check("a scaffolded app puts the CLI first, by saying nothing: an older agent-app does not know the key", ["transports" in read(plain), transportsOf(read(plain).transports)], [false, ["cli", "mcp", "http"]]);
   const guide = readFileSync(join(plain, "AGENTS.md"), "utf8");
   ok("its AGENTS.md says how to reach it without the CLI", guide.includes("Read the order first") && guide.includes("mcpUrl") && guide.includes("X-A2App-Token"));
+  ok("…who approves, and how an approval is sent on each transport", guide.includes("the person's to answer") && ["--approve <key>", "`approval` (`mcp`)", "X-A2App-Approval"].every((s) => guide.includes(s)));
+  ok("…and that names are encoded in a path", guide.includes("Percent-encode each name"));
   ok("…and that the order never raises an agent's access", guide.includes("`limited: true` means stay on MCP"));
 
   for (const [first, want] of [["mcp", ["mcp", "cli", "http"]], ["http", ["http", "cli", "mcp"]], ["cli", undefined]]) {

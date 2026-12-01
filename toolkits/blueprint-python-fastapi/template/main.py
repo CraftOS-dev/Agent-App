@@ -31,7 +31,8 @@ from a2app_adapter import ACCOUNT_URL, JSON_NULL, Adapter, SqliteStore, js_trim,
 import schema
 
 HERE = Path(__file__).resolve().parent
-manifest = json.loads((HERE / "manifest.json").read_text())
+# As UTF-8, which is not what Python reads a file as on every system.
+manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
 PORT = int(os.environ.get("PORT", manifest.get("port", 8090)))
 
 # Where to listen, the address people and agents use, and the pages that may

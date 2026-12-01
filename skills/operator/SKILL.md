@@ -152,7 +152,11 @@ The same protocol the CLI speaks, one request at a time:
 3. `GET {base}/api/_a2app/whoami` — who you act for, and your scopes.
 4. `GET {base}/api/_a2app/describe`, then `/describe/{module}`,
    `/describe/{module}/{entity}`, `/describe/{module}/{entity}/{id}`; or
-   `?find=<term>`. Each answer's `next` names the legal moves.
+   `?find=<term>`. Each answer's `next` names the legal moves. In a path, percent-encode
+   each name and id as one segment, in UTF-8 (`/describe/Приём` is
+   `/describe/%D0%9F%D1%80%D0%B8%D1%91%D0%BC`): answers give names as they are, and only
+   an id in `next` is encoded already. A shell may mangle other scripts on the way, so
+   send bodies from a file or standard input.
 5. Records: `GET {base}/api/collections/{entity}/records?filter=&sort=&perPage=`,
    `GET …/{id}`, `POST …`, `PATCH …/{id}`, `DELETE …/{id}`.
 6. Operations, preferred over a raw write wherever one does the job:

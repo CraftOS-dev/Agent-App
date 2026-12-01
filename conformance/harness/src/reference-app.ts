@@ -37,6 +37,13 @@ export const SECOND_TOKEN = "a2app_conformance_second";
 const grants: SeedCredential[] = [
   { token: FULL_TOKEN, credentialId: "cred_full", agentName: "conformance", principal: "owner", scopes: ["*"] },
   {
+    token: "a2app_conformance_writer",
+    credentialId: "cred_rw",
+    agentName: "writer",
+    principal: "owner",
+    scopes: ["data:cards:read", "data:cards:write", "data:lists:read", "data:lists:write"],
+  },
+  {
     token: READONLY_TOKEN,
     credentialId: "cred_ro",
     agentName: "reporter",

@@ -3479,6 +3479,40 @@ func (a *Adapter) entitiesOf(module string) []string {
 	return out
 }
 
+// moduleAccess is how much of a module the caller can use. "full" is everything
+// in it and "read-only" is nothing that changes anything; what lies between is
+// "partial", and whoami's scopes say which part.
+func moduleAccess(entities []string, ops []M, access accessView) string {
+	readable, writable := 0, 0
+	for _, n := range entities {
+		if access.read(n) {
+			readable++
+		}
+		if access.write(n) {
+			writable++
+		}
+	}
+	runnable, changing := 0, writable
+	for _, o := range ops {
+		if access.run(getStr(o, "name")) {
+			runnable++
+			if !getBool(o, "readOnly") {
+				changing++
+			}
+		}
+	}
+	switch {
+	case readable == 0 && runnable == 0:
+		return "none"
+	case readable == len(entities) && writable == len(entities) && runnable == len(ops):
+		return "full"
+	case changing == 0:
+		return "read-only"
+	default:
+		return "partial"
+	}
+}
+
 func (a *Adapter) describeRoot(access accessView, showAll, limited bool) M {
 	modules := []M{}
 	for _, m := range a.modules {
@@ -3490,35 +3524,7 @@ func (a *Adapter) describeRoot(access accessView, showAll, limited bool) M {
 				ops = append(ops, o)
 			}
 		}
-		readable, writable := 0, 0
-		for _, n := range owned {
-			if access.read(n) {
-				readable++
-			}
-			if access.write(n) {
-				writable++
-			}
-		}
-		runnable := 0
-		for _, o := range ops {
-			if access.run(getStr(o, "name")) {
-				runnable++
-			}
-		}
-		var reach string
-		switch {
-		case len(owned) == 0 && runnable == 0:
-			reach = "none"
-		case len(owned) == 0:
-			reach = "full"
-		case readable == 0 && runnable == 0:
-			reach = "none"
-		case writable == len(owned) && runnable == len(ops):
-			reach = "full"
-		default:
-			reach = "read-only"
-		}
-		row := M{"name": name, "entities": len(owned), "operations": len(ops), "access": reach}
+		row := M{"name": name, "entities": len(owned), "operations": len(ops), "access": moduleAccess(owned, ops, access)}
 		if getStr(m, "summary") != "" {
 			row["summary"] = getStr(m, "summary")
 		}

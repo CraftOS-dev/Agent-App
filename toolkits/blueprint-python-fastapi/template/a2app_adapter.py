@@ -1,8 +1,8 @@
 """A2App adapter (SYSTEM-OWNED — hash-locked in the ownership canon).
 
 A dependency-free port of the A2App served surface: identity, describe, whoami,
-context, guarded records CRUD, declared operations (with approval for
-destructive ops), the app->agent task/event plane, the MCP endpoint
+context, guarded records CRUD, declared operations (with approval and previews
+for destructive ops), the app->agent task/event plane, the MCP endpoint
 (spec/v0_2/transports.md), and the 0.2 auth layer (spec/v0_2/auth.md): accounts,
 sessions and invites on a multi-user app, delegated agent credentials held only
 as hashes, device-code sign-in, task credentials, and the user ceiling on every
@@ -759,6 +759,8 @@ def _operation_print(o: dict) -> str:
     parts.append(f"mod={o.get('module')}")
     if o.get("entity"):
         parts.append(f"on={o['entity']}")
+    if o.get("preview"):
+        parts.append(f"preview={o['preview']}")
     if o.get("params"):
         parts.append("params=" + _stable_json(o["params"]))
     if o.get("appliesWhen"):
@@ -972,9 +974,9 @@ def describe_incomplete(lost: list[dict]) -> str:
     return "Rejected by a2app (not_stored): the database did not store " + names + ". Do NOT report this as done."
 
 
-# -- transports, as declared ------------------------------------------------
-# Parity oracle: adapters/rules/src/transports.ts. The gate refuses, at build
-# time, exactly what an adapter would refuse to serve.
+# -- transports and previews, as declared -----------------------------------
+# Parity oracles: adapters/rules/src/transports.ts and preview.ts. The gate
+# refuses, at build time, exactly what an adapter would refuse to serve.
 
 def transports_problem(value: Any) -> Optional[str]:
     """Why this is not a usable `transports` declaration, or None if it is one.
@@ -997,6 +999,44 @@ def transports_problem(value: Any) -> Optional[str]:
     if len(set(value)) != len(value):
         return f"{rule}, got {js_stringify(value)}"
     return None
+
+
+def preview_problems(operations: list[dict]) -> list[str]:
+    """Every problem with the previews these operations name, as
+    `<operation>: …` (spec/v0_2/approvals.md §3)."""
+    problems: list[str] = []
+    by_name = {o["name"]: o for o in operations}
+
+    def params(o: dict) -> dict:
+        return o["params"] if isinstance(o.get("params"), dict) else {}
+
+    for o in operations:
+        if "preview" not in o:
+            continue
+        named, at = o["preview"], f"{o['name']}: preview"
+        if not isinstance(named, str) or named == "":
+            problems.append(f"{at} is the name of a read-only operation, got {js_stringify(named)}")
+            continue
+        if o.get("destructive") is not True:
+            problems.append(f"{at} is for a destructive operation: nothing else is approved")
+        target = by_name.get(named)
+        if target is None:
+            problems.append(f'{at} names "{named}", which is not declared')
+            continue
+        # It runs before anyone has approved anything, so it must change nothing.
+        if target.get("readOnly") is not True or target.get("destructive") is True:
+            problems.append(f'{at} names "{named}", which must be readOnly and not destructive')
+        # It is run with the call's own arguments, so it can ask for nothing else.
+        own = params(o)
+        for name, param in params(target).items():
+            given = own.get(name)
+            if given is None:
+                problems.append(f'{at} "{named}" takes "{name}", which {o["name"]} does not')
+            elif given.get("type") != param.get("type"):
+                problems.append(f'{at} "{named}" takes "{name}" as {_said(param, "type")}, {o["name"]} as {_said(given, "type")}')
+            elif param.get("required") is True and given.get("required") is not True:
+                problems.append(f'{at} "{named}" requires "{name}", which {o["name"]} leaves optional')
+    return problems
 
 
 # --------------------------------------------------------------- rate limiter
@@ -2014,6 +2054,108 @@ class OperationError(Exception):
         self.extra = extra or {}
 
 
+# --------------------------------------------------------------- approvals
+#
+# Asking for approval (spec/v0_2/approvals.md). A destructive call is refused
+# once, with a key, and runs when the key comes back. The key says what was
+# approved: the operation, its arguments, and -- when the operation names a
+# preview -- what the app said the call would do. So an approval ends when the
+# thing it would do changes, and not when anything else does. Parity oracle:
+# adapters/adapter-core/src/approval.ts.
+
+# Why a destructive call was not run, when a key was presented. Without one the
+# reason is `asked`, and the message names the operation.
+_REFUSED_APPROVAL = {
+    # What the call would do is not what was approved.
+    "changed": "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.",
+    # The key expired, was used, or was issued to another caller.
+    "spent": "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.",
+    # The key is for another call.
+    "mismatch": "Approval key does not match this exact call. Nothing was run: ask again.",
+}
+
+
+def plain_json(value: Any) -> Any:
+    """A preview's answer as plain JSON, with anything JSON does not carry
+    removed, so the key is computed over what a caller is shown."""
+    return json.loads(to_json(value))
+
+
+def fit_preview(result: Any, budget: int = DESCRIBE_BUDGET_CHARS) -> tuple[Any, int]:
+    """A preview cut to the describe budget, with how many entries were left
+    out. The key always covers the whole of it: what is cut is only what is
+    shown."""
+    if _level_size(result) <= budget:
+        return result, 0
+
+    def cut(items: list, wrap: Callable[[list], Any]) -> Optional[tuple[Any, int]]:
+        """The longest prefix of `items` that fits once `wrap` has placed it."""
+        lo, hi = 0, len(items)
+        while lo < hi:
+            mid = -(-(lo + hi) // 2)
+            if _level_size(wrap(items[:mid])) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        preview = wrap(items[:lo])
+        return (preview, len(items) - lo) if _level_size(preview) <= budget else None
+
+    if isinstance(result, list):
+        return cut(result, lambda kept: kept) or (None, len(result))
+    if isinstance(result, dict):
+        # The list in the answer is what grows, so it is what is cut.
+        lists = [k for k, v in result.items() if isinstance(v, list)]
+        if lists:
+            longest = max(lists, key=lambda k: _level_size(result[k]))
+            fitted = cut(result[longest], lambda kept: {**result, longest: kept})
+            if fitted:
+                return fitted
+    return None, 1
+
+
+def judge_approval(
+    store: Store, operation: str, args: Any, ctx: dict, presented: Optional[str], preview: Optional[dict],
+) -> Optional[tuple[str, dict]]:
+    """Judge one destructive call: None to run it, or the `(message, extra)` of
+    the 428 to send. `preview` is {"operation", "result"}, or None when the
+    operation names none.
+
+    Every refusal carries a key that works, issued to this caller: one that did
+    not would send a caller that retries with it round for ever.
+    """
+    plain = approval_key(operation, args)
+    key = plain
+    if preview is not None:
+        covered = {"operation": operation, "args": {} if args is None else args, "preview": preview["result"]}
+        key = sha256_prefixed(canonicalize(covered))[len("sha256:"):]
+
+    def entry(k: str) -> str:
+        # Issued to the caller that asked, for this call: another caller's key,
+        # or the same caller's key for another call, is not in the table under
+        # this name.
+        return f"{ctx['credentialId']}|{ctx['principal']}|{plain}|{k}"
+
+    reason = "asked"
+    if presented:
+        held = store.approval_consume(entry(presented))
+        if held and presented == key:
+            return None
+        reason = "changed" if held else "spent" if presented == key else "mismatch"
+    store.approval_issue(entry(key))
+
+    extra: dict = {"approvalKey": key, "reason": reason}
+    if preview is not None:
+        shown, omitted = fit_preview(preview["result"])
+        extra["preview"] = shown
+        extra["previewOperation"] = preview["operation"]
+        if omitted > 0:
+            extra["previewOmitted"] = omitted
+    if reason != "asked":
+        return _REFUSED_APPROVAL[reason], extra
+    message = f'Operation "{operation}" is destructive and requires approval.'
+    return message + (" What it would do is in `preview`." if preview is not None else ""), extra
+
+
 # --------------------------------------------------------------------- MCP
 #
 # The MCP binding (spec/v0_2/transports.md §6): this app as a Model Context
@@ -2107,8 +2249,8 @@ MCP_TOOLS = [
     ),
     _tool(
         "run_operation",
-        "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call: a person "
-        "approves it, and the same call is made again with `approval`.",
+        "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what "
+        "it would do in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
         {
             "operation": _STRING,
             "args": {"type": "object", "description": "Its declared parameters."},
@@ -2695,6 +2837,7 @@ class Adapter:
                     f'operation "{o["name"]}" declares appliesWhen but no entity: '
                     "there is no record to evaluate it against"
                 )
+        problems.extend(f"operation {p}" for p in preview_problems(self.operations))
         return problems
 
     # -- schema helpers -----------------------------------------------------
@@ -2922,6 +3065,8 @@ class Adapter:
             if o.get("idempotent"):
                 decl["idempotent"] = True
             decl["entity"] = name
+            if o.get("preview"):
+                decl["preview"] = o["preview"]
             ops.append(decl)
         path = f"{module}/{name}"
         base_next = [f"describe/{path}/{{id}}", f"data {name} list"]
@@ -3826,22 +3971,39 @@ class Adapter:
         if idem and self.store.idem_get(idem_scope, idem):
             return self._err(409, ERROR_CODES["DUPLICATE_REQUEST"], "This idempotency key already ran this operation.", operation=name)
 
-        if decl.get("destructive"):
-            # The key addresses this exact call: the operation and its args as
-            # sent (RFC 8785), so approving one call approves no variant of it.
-            key = approval_key(name, body)
-            provided = headers.get("x-a2app-approval")
-            if provided is None:
-                provided = headers.get("x-lui-approval")
-            if not provided:
-                self.store.approval_issue(key)
-                return self._err(428, ERROR_CODES["APPROVAL_REQUIRED"], f'Operation "{name}" is destructive and requires approval.', approvalKey=key)
-            if provided != key or not self.store.approval_consume(key):
-                return self._err(428, ERROR_CODES["APPROVAL_REQUIRED"], "Approval key does not match this exact call (or has expired).", approvalKey=key)
-
         runner = self.runners.get(name)
         if not runner:
             return self._err(501, "not_implemented", f'This app declares "{name}" but implements no operation runner.')
+
+        # Approval: a destructive op needs the key for this exact call, and for
+        # what the app says the call would do now.
+        if decl.get("destructive"):
+            preview = None
+            if decl.get("preview") is not None:
+                # Read-only and run with the caller's own reach, so it shows
+                # what this caller's call would do. It takes no approval and is
+                # not audited: it is part of asking.
+                previewed = decl["preview"]
+                taken = self.op_by_name[previewed].get("params") or {}
+                try:
+                    show = self.runners.get(previewed)
+                    if not show:
+                        raise LookupError(f'no runner for operation "{previewed}"')
+                    shown = show({k: v for k, v in args.items() if k in taken}, ctx, _CallerStore(self.store, ctx["principal"]))
+                    preview = {"operation": previewed, "result": plain_json(shown)}
+                except OperationError as e:
+                    # What cannot be previewed is not run: the person would be
+                    # approving blind.
+                    return e.status, {"a2app": True, "ok": False, "code": e.code, "message": e.message, **e.extra}
+                except Exception as e:  # noqa: BLE001
+                    return self._err(500, "operation_failed", f'The preview of "{name}" threw: {e}')
+            presented = headers.get("x-a2app-approval")
+            if presented is None:
+                presented = headers.get("x-lui-approval")
+            refusal = judge_approval(self.store, name, body, ctx, presented, preview)
+            if refusal is not None:
+                return self._err(428, ERROR_CODES["APPROVAL_REQUIRED"], refusal[0], **refusal[1])
+
         try:
             # `ctx` is who is calling ({credentialId, agentName, principal,
             # role}); a runner holds itself to the same ownership rule for the
@@ -5511,7 +5673,7 @@ def _selftest() -> int:
 
     # The tools: the spec's, word for word. The file is there in the source
     # tree; a scaffolded app stands alone, and has the hash.
-    check("MCP: ten tools, pinned", [len(MCP_TOOLS), sha256_prefixed(canonicalize(MCP_TOOLS))], [10, "sha256:d59e736cd74bb26a6285c29664f5fcbe04db0e876aa94cbab71ca61935d51ee5"])
+    check("MCP: ten tools, pinned", [len(MCP_TOOLS), sha256_prefixed(canonicalize(MCP_TOOLS))], [10, "sha256:4f846570d6836788dbc800eb7e7523aea59be68efe33214ca09e919639431a41"])
     spec_tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "spec", "v0_2", "mcp-tools.json")
     if os.path.exists(spec_tools):
         with open(spec_tools, encoding="utf-8") as spec_file:
@@ -5701,19 +5863,11 @@ def _selftest() -> int:
           [True, "approval_required", mcp.dispatch("POST", "/api/ops/wipe", {"x-a2app-token": "tok"}, {"reason": "spring"})[1]["approvalKey"]])
     del desk_ran[:]
     approved_call = {**wipe, "approval": wants[1]["approvalKey"]}
-    check("an approval sent as a header is not one", [tool(mcp, "run_operation", wipe, "tok", {h: wants[1]["approvalKey"]})[1].get("code") for h in ("x-a2app-approval", "x-lui-approval")], ["approval_required"] * 2)
-    check("a key for other arguments does not run it", [tool(mcp, "run_operation", {**approved_call, "args": {"reason": "else"}}, "tok")[1].get("code"), desk_ran], ["approval_required", []])
+    check("an approval sent as a header is not one", [tool(mcp, "run_operation", wipe, "tok", {h: wants[1]["approvalKey"]})[1]["reason"] for h in ("x-a2app-approval", "x-lui-approval")], ["asked", "asked"])
+    check("a key for other arguments does not run it", [tool(mcp, "run_operation", {**approved_call, "args": {"reason": "else"}}, "tok")[1]["reason"], desk_ran], ["mismatch", []])
     check("the approved call runs, as the caller, with the arguments as sent", [tool(mcp, "run_operation", approved_call, "tok")[1]["result"], desk_ran], [{"wiped": True}, [("wipe", {"reason": "spring"}, "owner")]])
     check("…audited as its caller's", [mcp.store.audit_tail(1)[0][k] for k in ("target", "credentialId", "agentName", "principal", "outcome")], ["op:wipe", ADMIN_CREDENTIAL_ID, "local", "owner", "ok"])
-    check("…once", tool(mcp, "run_operation", approved_call, "tok")[1].get("code"), "approval_required")
-    tmp = tempfile.mkdtemp(prefix="a2app-selftest-")
-    try:
-        on_disk = SqliteStore(os.path.join(tmp, "data", "db.sqlite"))
-        unsendable = {"operation": "wipe", "approval": "k\ud800", "idempotencyKey": "k\ud800"}
-        check("a key no header could carry is only a wrong one", tool(desk(store=on_disk), "run_operation", unsendable, "tok")[1].get("code"), "approval_required")
-        on_disk.close()
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    check("…once", tool(mcp, "run_operation", approved_call, "tok")[1]["reason"], "spent")
 
     job = mcp.trigger("note.due", {"note": "n1"}, "summarize")["taskId"]
     queue = lambda **of: [t["id"] for t in tool(mcp, "tasks", {"action": "list", **of}, "tok")[1]["tasks"]]  # noqa: E731
@@ -5737,6 +5891,216 @@ def _selftest() -> int:
     check("…the handshake too", [post(metered, {"jsonrpc": "2.0", "id": 1, "method": m})[0] for m in ("initialize", "ping", "initialize")], [200, 200, 429])
     check("a tool call is metered as the request it is, once", [tool(metered, "query_operation", {"operation": "count"}, "tok")[1].get("code") for _ in range(2)], [None, "rate_limited"])
 
+    # 16. Approvals (spec/v0_2/approvals.md): what a key covers, who it works for
+    #     and when it ends. Parity oracle: adapter-core's approval.test.mjs.
+    tagged_ops = [
+        {"name": "wipe", "destructive": True, "module": "desk", "params": {"reason": {"type": "string"}}},
+        {"name": "clear-done", "destructive": True, "preview": "list-done", "module": "desk", "params": {"tag": {"type": "string"}, "why": {"type": "string"}}},
+        {"name": "list-done", "destructive": False, "readOnly": True, "module": "desk", "params": {"tag": {"type": "string"}}},
+        {"name": "touch", "destructive": False, "module": "desk", "params": {}},
+        {"name": "unmade", "destructive": True, "module": "desk", "params": {}},
+    ]
+    tagged_seed = {"tasks": [{"id": "a", "title": "A", "done": True, "tag": "x"}, {"id": "b", "title": "B", "done": False, "tag": "x"}, {"id": "c", "title": "C", "done": False, "tag": "y"}]}
+    tagged_fields = [{"name": "title", "type": "string"}, {"name": "done", "type": "boolean"}, {"name": "tag", "type": "string"}]
+
+    previewed_with: list = []
+
+    def list_tagged(args, ctx, store):
+        previewed_with.append(args)
+        done = [r for r in store.list_records("tasks", {})["items"] if r.get("done") and args.get("tag") in (None, r.get("tag"))]
+        return {"tasks": [{"id": r["id"], "title": r["title"]} for r in sorted(done, key=lambda r: r["id"])]}
+
+    class Asked:
+        """One app whose destructive operations ask, and what they ran."""
+
+        def __init__(self, preview: Callable = list_tagged, operations: list = tagged_ops, store: Optional[Store] = None):
+            self.ran: list = []
+            note = lambda operation, answer: lambda args, ctx, store: self.ran.append((operation, args, ctx["principal"])) or answer  # noqa: E731
+            runners = {"wipe": note("wipe", {"wiped": True}), "clear-done": note("clear-done", {"cleared": True}), "list-done": preview, "touch": lambda a, c, s: {"ok": True}}
+            self.app = Adapter(
+                app_id="approval_test", app_name=None, entities={"tasks": {"module": "desk", "fields": tagged_fields}}, operations=operations,
+                store=store or Store(tagged_seed), token="T1", modules=[{"name": "desk"}], operation_runners=runners, clock=lambda: now[0],
+            )
+            self.app.limiter = _RateLimiter({}, lambda: now[0])
+            for secret, scopes in (("T2", ["*"]), ("T3", ["op:clear-done", "op:wipe"])):
+                grant = mint_credential(self.app.store, now[0], "owner", secret, scopes, 3600 * 24)[1]
+                self.app.store.put_grant({**grant, "tokenHash": hash_secret(secret)})
+
+        def op(self, name: str, args: Any = None, key: Optional[str] = None, token: str = "T1") -> dict:
+            sent = {"x-a2app-token": token, **({"x-a2app-approval": key} if key else {})}
+            status, answer, _ = self.app.dispatch("POST", f"/api/ops/{name}", sent, {} if args is None else args)
+            return {"status": status, **answer}
+
+        def set(self, rec_id: str, values: dict) -> None:
+            self.app.dispatch("PATCH", f"/api/collections/tasks/records/{rec_id}", {"x-a2app-token": "T1"}, values)
+
+    # Without a preview.
+    plain = Asked()
+    first_ask = plain.op("wipe", {"reason": "spring"})
+    check("asking: 428, with why", [first_ask[k] for k in ("status", "code", "reason", "message")], [428, "approval_required", "asked", 'Operation "wipe" is destructive and requires approval.'])
+    check("the key is sha256 of the call, and nothing is previewed", [first_ask["approvalKey"], "preview" in first_ask, "previewOperation" in first_ask], [approval_key("wipe", {"reason": "spring"}), False, False])
+    plain.set("b", {"done": True})
+    check("a change to the data does not end it: there is nothing to hold it to", plain.op("wipe", {"reason": "spring"}, first_ask["approvalKey"])["result"], {"wiped": True})
+    again_ask = plain.op("wipe", {"reason": "spring"}, first_ask["approvalKey"])
+    check("…once", [again_ask["reason"], again_ask["message"], len(plain.ran)],
+          ["spent", "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.", 1])
+    other_args = plain.op("wipe", {"reason": "else"}, first_ask["approvalKey"])
+    check("other arguments are another call", [other_args["reason"], other_args["message"]], ["mismatch", "Approval key does not match this exact call. Nothing was run: ask again."])
+    check("a key that is not one", plain.op("wipe", {}, "nope")["reason"], "mismatch")
+    check("bad arguments are refused before anyone is asked", plain.op("wipe", {"nope": 1})["code"], "unknown_field")
+    check("…and so is an operation with no runner", [plain.op("unmade")["status"], "approvalKey" in plain.op("unmade")], [501, False])
+
+    # For one caller.
+    shared = Asked()
+    ours = shared.op("wipe")
+    theirs = shared.op("wipe", {}, ours["approvalKey"], "T2")
+    check("another credential's key does not run it", [theirs["status"], theirs["reason"], len(shared.ran)], [428, "spent", 0])
+    check("…the one that asked still can, and the other was given one of its own",
+          [shared.op("wipe", {}, ours["approvalKey"])["result"], shared.op("wipe", {}, theirs["approvalKey"], "T2")["result"]], [{"wiped": True}] * 2)
+    held_by = lambda credential, principal: {"credentialId": credential, "principal": principal}  # noqa: E731
+    bound = Store()
+    bound.bind("x", lambda: now[0], set())
+    key_of = judge_approval(bound, "wipe", {}, held_by("c1", "p1"), None, None)[1]["approvalKey"]
+    check(
+        "a key is for the credential AND the principal",
+        [judge_approval(bound, "wipe", {}, held_by(*who), key_of, None)[1]["reason"] for who in (("c2", "p1"), ("c1", "p2"))]
+        + [judge_approval(bound, "wipe", {}, held_by("c1", "p1"), key_of, None)],
+        ["spent", "spent", None],
+    )
+
+    # A refusal is not a dead end.
+    stale = shared.op("wipe")
+    now[0] += APPROVAL_TTL_MS + 1
+    late = shared.op("wipe", {}, stale["approvalKey"])
+    check("a key expires, and the refusal carries one that works", [late["status"], late["reason"], shared.op("wipe", {}, late["approvalKey"])["result"]], [428, "spent", {"wiped": True}])
+    renewed_ask = shared.op("wipe")
+    now[0] += 9 * 60_000
+    shared.op("wipe")
+    now[0] += 9 * 60_000
+    check("asking again restarts the ten minutes", shared.op("wipe", {}, renewed_ask["approvalKey"])["result"], {"wiped": True})
+    tmp = tempfile.mkdtemp(prefix="a2app-selftest-")
+    try:
+        db_path = os.path.join(tmp, "data", "db.sqlite")
+        before = SqliteStore(db_path, tagged_seed)
+        kept_key = Asked(store=before).op("clear-done")["approvalKey"]
+        before.close()
+        after = SqliteStore(db_path)
+        check("a key outlives a restart, for the same data", Asked(store=after).op("clear-done", {}, kept_key)["result"], {"cleared": True})
+        unsendable = {"operation": "wipe", "approval": "k\ud800", "idempotencyKey": "k\ud800"}
+        check("a key no header could carry is only a wrong one", tool(Asked(store=after).app, "run_operation", unsendable, "T1")[1].get("reason"), "mismatch")
+        after.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # With a preview: an approval covers what the person was shown.
+    seen = Asked()
+    first_ask = seen.op("clear-done", {"why": "tidy"})
+    check("the 428 says what it would do, and points at it", [first_ask[k] for k in ("status", "reason", "preview", "previewOperation", "message")],
+          [428, "asked", {"tasks": [{"id": "a", "title": "A"}]}, "list-done", 'Operation "clear-done" is destructive and requires approval. What it would do is in `preview`.'])
+    check("…and how much was cut only when something was", "previewOmitted" in first_ask, False)
+    seen.set("b", {"done": True})
+    changed = seen.op("clear-done", {"why": "tidy"}, first_ask["approvalKey"])
+    check("one more done: nothing runs, and the new list is shown", [changed["status"], changed["reason"], [t["id"] for t in changed["preview"]["tasks"]], changed["approvalKey"] != first_ask["approvalKey"], seen.ran],
+          [428, "changed", ["a", "b"], True, []])
+    check("…which is said", changed["message"], "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.")
+    seen.set("b", {"done": False})
+    check("the old key is spent, not waiting for the list to change back", seen.op("clear-done", {"why": "tidy"}, first_ask["approvalKey"])["reason"], "spent")
+    seen.set("b", {"done": True})
+    rerun = seen.op("clear-done", {"why": "tidy"}, seen.op("clear-done", {"why": "tidy"})["approvalKey"])
+    check("approved again, it runs as the caller, with its own arguments", [rerun["result"], seen.ran], [{"cleared": True}, [("clear-done", {"why": "tidy"}, "owner")]])
+    standing = seen.op("clear-done")
+    seen.set("c", {"title": "renamed, not done"})
+    seen.app.dispatch("POST", "/api/collections/tasks/records", {"x-a2app-token": "T1"}, {"title": "new, not done"})
+    seen.op("touch")
+    seen.op("wipe")
+    check("unrelated writes do not end an approval", seen.op("clear-done", {}, standing["approvalKey"])["result"], {"cleared": True})
+    titled = seen.op("clear-done")
+    seen.set("a", {"title": "A, edited"})
+    check("a listed record that changes does: the person saw its title", seen.op("clear-done", {}, titled["approvalKey"])["reason"], "changed")
+    narrow = seen.op("clear-done", {"tag": "x"})
+    seen.set("c", {"done": True})
+    check("the preview takes the call's arguments, so a change outside them does not end it",
+          [[t["id"] for t in narrow["preview"]["tasks"]], seen.op("clear-done", {"tag": "x"}, narrow["approvalKey"])["result"]], [["a", "b"], {"cleared": True}])
+    seen.op("clear-done", {"why": "tidy", "tag": "x"})
+    check("…only those it declares", previewed_with[-1], {"tag": "x"})
+    narrow = seen.op("clear-done", {"tag": "x"})
+    check("a key for one set of arguments is not for another, nor for another caller",
+          [seen.op("clear-done", {"tag": "y"}, narrow["approvalKey"])["reason"], seen.op("clear-done", {"tag": "x"}, narrow["approvalKey"], "T2")["reason"]], ["mismatch", "spent"])
+    check("the destructive operation's scope is enough to be shown, though not to run the preview by itself",
+          [len(seen.op("clear-done", {"tag": "x"}, None, "T3")["preview"]["tasks"]), seen.op("list-done", {}, None, "T3")["code"]], [2, "insufficient_scope"])
+    check("asking is not an audited run of the preview", [e for e in seen.app.store.audit_tail(AUDIT_RETENTION) if e["target"] == "op:list-done" and e["outcome"] == "ok"], [])
+
+    # What is shown, and what is kept.
+    many = [{"id": f"t{i:03d}", "title": f"Task number {i}"} for i in range(400)]
+    long_list = {"tasks": many, "total": 400}
+    big = Asked(preview=lambda a, c, s: long_list)
+    cut_ask = big.op("clear-done")
+    check("a long preview is cut to the describe budget, saying how many were left out",
+          [_level_size(cut_ask["preview"]) <= DESCRIBE_BUDGET_CHARS, cut_ask["preview"]["total"], len(cut_ask["preview"]["tasks"]) + cut_ask["previewOmitted"], len(cut_ask["preview"]["tasks"]) > 0], [True, 400, 400, True])
+    long_list["tasks"] = many[:399] + [{"id": "t399", "title": "changed past the cut"}]
+    check("…and the key covers what was cut too", big.op("clear-done", {}, cut_ask["approvalKey"])["reason"], "changed")
+    array = fit_preview(many)
+    check("fit_preview: an array is cut", [len(array[0]) > 0, len(array[0]) + array[1], _level_size(array[0]) <= DESCRIBE_BUDGET_CHARS], [True, 400, True])
+    check("…what can't be cut is left out, and what fits is as it was", [fit_preview({"text": "x" * 5000}), fit_preview({"a": [1]}), fit_preview(["x" * 5000])], [(None, 1), ({"a": [1]}, 0), ([], 1)])
+    two_lists, left_out = fit_preview({"short": [1, 2], "long": ["x" * 100] * 50})
+    check("…and only the longest list is cut", [two_lists["short"], len(two_lists["long"]) + left_out, left_out > 0], [[1, 2], 50, True])
+    odd = Asked(preview=lambda a, c, s: {"n": math.nan, "t": (1, 2), "f": 2.0})
+    first_ask = odd.op("clear-done")
+    check("a preview is plain JSON, and compares as what it was shown as", [first_ask["preview"], odd.op("clear-done", {}, first_ask["approvalKey"])["result"]], [{"n": None, "t": [1, 2], "f": 2}, {"cleared": True}])
+    nothing = Asked(preview=lambda a, c, s: None).op("clear-done")
+    check("a preview that answers nothing", [nothing["preview"], nothing["previewOperation"]], [None, "list-done"])
+    ticks: list = []
+    moving = Asked(preview=lambda a, c, s: {"now": ticks.append(1) or len(ticks)})
+    check("a preview that moves by itself never matches, and never runs", [moving.op("clear-done", {}, moving.op("clear-done")["approvalKey"])["reason"], moving.ran], ["changed", []])
+    # What adapter-core computes for this call and this answer.
+    check("the key is sha256 of the canonical {operation, args, preview}", Asked(preview=lambda a, c, s: {"tasks": [{"id": "a", "title": "é"}]}).op("clear-done", {"why": "tidy"})["approvalKey"],
+          "efe2d2c8df860feead2f781271667e5417b4b19579473c6cf5bf0817aedb020d")
+
+    # A preview that fails.
+    def fails(error: Exception) -> Callable:
+        def preview(args, ctx, store):
+            raise error
+        return preview
+
+    down = Asked(preview=fails(OperationError("upstream_down", "The list is not available.", 503, {"retry": True})))
+    unseen = down.op("clear-done")
+    check("a preview's own error is the answer", [unseen["status"], unseen["code"], unseen["retry"], "approvalKey" in unseen, down.ran], [503, "upstream_down", True, False, []])
+    crashed = [Asked(preview=p).op("clear-done") for p in (fails(RuntimeError("boom")), lambda a, c, s: {"at": object()})]
+    check("a crash refuses it too, and so does what is not JSON", [[c["status"], c["code"]] for c in crashed], [[500, "operation_failed"]] * 2)
+    check("…saying which", crashed[0]["message"], 'The preview of "clear-done" threw: boom')
+
+    # The declaration.
+    without = [{k: v for k, v in o.items() if k != "preview"} for o in tagged_ops]
+    check("a preview is part of schemaVersion", Asked().app.identity()["schemaVersion"] != Asked(operations=without).app.identity()["schemaVersion"], True)
+    check(
+        "…where @a2app/rules puts it",
+        schema_fingerprint(
+            {"tasks": {"module": "planning", "fields": [{"name": "title", "type": "string", "required": True, "max": 200}]}},
+            [{"name": "clear-done", "destructive": True, "preview": "list-done", "module": "planning", "entity": "tasks", "params": {"tag": {"type": "string"}}},
+             {"name": "list-done", "readOnly": True, "module": "planning", "params": {"tag": {"type": "string"}}}],
+        ),
+        "sv_971acd93",
+    )
+    attached = Asked(operations=[{**o, "entity": "tasks"} if o["name"] == "clear-done" else o for o in tagged_ops])
+    check("describe publishes it on the operation", [o.get("preview") for o in attached.app.dispatch("GET", "/api/_a2app/describe/desk/tasks", {"x-a2app-token": "T1"}, None)[1]["operations"]], ["list-done"])
+    for why, change, says in (
+        ("it is not declared", {"clear-done": {"preview": "nope"}}, 'operation clear-done: preview names "nope", which is not declared'),
+        ("it changes things", {"list-done": {"readOnly": False}}, 'operation clear-done: preview names "list-done", which must be readOnly and not destructive'),
+        ("it destroys things", {"list-done": {"destructive": True}}, 'operation clear-done: preview names "list-done", which must be readOnly and not destructive'),
+        ("it is not a name", {"clear-done": {"preview": {"path": "x"}}}, 'operation clear-done: preview is the name of a read-only operation, got {"path":"x"}'),
+        ("it is null", {"clear-done": {"preview": None}}, "operation clear-done: preview is the name of a read-only operation, got null"),
+        ("nothing is destroyed", {"touch": {"preview": "list-done", "params": {"tag": {"type": "string"}}}}, "operation touch: preview is for a destructive operation: nothing else is approved"),
+        ("it takes what the call does not", {"list-done": {"params": {"since": {"type": "datetime"}}}}, 'operation clear-done: preview "list-done" takes "since", which clear-done does not'),
+        ("it takes it as something else", {"list-done": {"params": {"tag": {"type": "number"}}}}, 'operation clear-done: preview "list-done" takes "tag" as number, clear-done as string'),
+        ("it requires what the call leaves out", {"list-done": {"params": {"tag": {"type": "string", "required": True}}}}, 'operation clear-done: preview "list-done" requires "tag", which clear-done leaves optional'),
+    ):
+        try:
+            Asked(operations=[{**o, **change.get(o["name"], {})} for o in tagged_ops])
+            problem = "started"
+        except ValueError as e:
+            problem = str(e).split("\n  - ", 1)[1]
+        check(f"an app does not start when a preview is wrong: {why}", problem, says)
+
     if failures:
         print("a2app_adapter selftest FAILED:\n  - " + "\n  - ".join(failures))
         return 1
@@ -5745,7 +6109,7 @@ def _selftest() -> int:
         "task queue, host and network policy, auth primitives, ceiling, ownership, accounts, device sign-in and "
         "confirmation, task credentials, JCS and approval keys, persistence across a restart, operation guard, "
         "idempotency, typed refusals, describe, decoding, viewers, rate limits, static files, transports, the MCP "
-        "endpoint)"
+        "endpoint, approvals, previews)"
     )
     return 0
 

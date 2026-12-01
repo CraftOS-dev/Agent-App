@@ -17,14 +17,13 @@
 // lives in the same SQLite file as the records, so a restart loses none of it.
 //
 // Parity oracle: adapters/adapter-core/src (server.ts, store.ts, describe.ts,
-// canon.ts, auth.ts, accounts.ts, credentials.ts, device.ts, approval.ts,
-// mcp.ts) and the pure rules in adapters/rules/src, so a Go app and a Node app
-// answer identical requests identically, verified by the conformance suites.
-// Where JavaScript itself decides an answer (how a number prints, what
-// Number("0x1A") is, the order of a body's keys), the "JavaScript semantics"
-// section below says so once. HTTP wiring lives in `main.go`; this file never
-// touches net/http. An agent evolves the app by editing `schema.go`, never this
-// file.
+// canon.ts, auth.ts, accounts.ts, credentials.ts, device.ts, mcp.ts) and the
+// pure rules in adapters/rules/src, so a Go app and a Node app answer identical
+// requests identically, verified by the conformance suites. Where JavaScript
+// itself decides an answer (how a number prints, what Number("0x1A") is, the
+// order of a body's keys), the "JavaScript semantics" section below says so
+// once. HTTP wiring lives in `main.go`; this file never touches net/http. An
+// agent evolves the app by editing `schema.go`, never this file.
 package main
 
 import (
@@ -1070,9 +1069,6 @@ func operationPrint(o M) string {
 	if getStr(o, "entity") != "" {
 		parts = append(parts, "on="+getStr(o, "entity"))
 	}
-	if getStr(o, "preview") != "" {
-		parts = append(parts, "preview="+getStr(o, "preview"))
-	}
 	if params, ok := o["params"].(M); ok && len(params) > 0 {
 		parts = append(parts, "params="+stableJSON(params))
 	}
@@ -1438,65 +1434,6 @@ func transportsProblem(value any) string {
 		return rule + ", got " + stableJSON(value)
 	}
 	return ""
-}
-
-/* -- previews (spec/v0_2/approvals.md §3) ----------------------------------- */
-
-// previewProblems is every problem with the previews these operations name, as
-// `<operation>: …`. Parity oracle: adapters/rules/src/preview.ts, so the gate
-// refuses at build time exactly what an adapter would refuse to serve.
-func previewProblems(operations []M) []string {
-	problems := []string{}
-	byName := map[string]M{}
-	for _, o := range operations {
-		byName[getStr(o, "name")] = o
-	}
-	for _, o := range operations {
-		declared, has := o["preview"]
-		if !has {
-			continue
-		}
-		opName := getStr(o, "name")
-		at := opName + ": preview"
-		named, isName := declared.(string)
-		if !isName || named == "" {
-			problems = append(problems, at+" is the name of a read-only operation, got "+stableJSON(declared))
-			continue
-		}
-		if !getBool(o, "destructive") {
-			problems = append(problems, at+" is for a destructive operation: nothing else is approved")
-		}
-		target, known := byName[named]
-		if !known {
-			problems = append(problems, at+` names "`+named+`", which is not declared`)
-			continue
-		}
-		// It runs before anyone has approved anything, so it must change nothing.
-		if !getBool(target, "readOnly") || getBool(target, "destructive") {
-			problems = append(problems, at+` names "`+named+`", which must be readOnly and not destructive`)
-		}
-		// It is run with the call's own arguments, so it can ask for nothing else.
-		own, _ := o["params"].(M)
-		takes, _ := target["params"].(M)
-		names := make([]string, 0, len(takes))
-		for name := range takes {
-			names = append(names, name)
-		}
-		sort.Strings(names) // a Go map keeps no declaration order
-		for _, name := range names {
-			param, _ := takes[name].(M)
-			given, has := own[name].(M)
-			switch {
-			case !has:
-				problems = append(problems, at+` "`+named+`" takes "`+name+`", which `+opName+" does not")
-			case jsMemberString(given, "type") != jsMemberString(param, "type"):
-				problems = append(problems, at+` "`+named+`" takes "`+name+`" as `+jsMemberString(param, "type")+", "+opName+" as "+jsMemberString(given, "type"))
-			case getBool(param, "required") && !getBool(given, "required"):
-				problems = append(problems, at+` "`+named+`" requires "`+name+`", which `+opName+" leaves optional")
-			}
-		}
-	}
-	return problems
 }
 
 /* ------------------------------------------------------------ rate limiter */
@@ -2094,8 +2031,7 @@ var storeSchema = []string{
 	"CREATE INDEX IF NOT EXISTS grants_by_token ON grants (token_hash)",
 	// The auth tables (users, sessions, invites, devices).
 	"CREATE TABLE IF NOT EXISTS auth (tbl TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (tbl, key))",
-	// Approval keys issued and not yet used, each under the caller and the call it
-	// was issued for, with when it stops working (unix ms).
+	// Approval keys issued and not yet used, with when they stop working (unix ms).
 	"CREATE TABLE IF NOT EXISTS approvals (key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, data TEXT NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
@@ -2868,15 +2804,6 @@ type OperationError struct {
 
 func (e *OperationError) Error() string { return e.Message }
 
-// reply is the refusal as it is served.
-func (e *OperationError) reply() (int, M) {
-	status := e.HTTPStatus
-	if status == 0 {
-		status = 400
-	}
-	return errEnv(status, e.Code, e.Message, e.Extra)
-}
-
 // declaredEntities is an app's ENTITIES as the adapter takes them: a list of
 // entities, each naming itself with "name", in the order describe shows them.
 // An older schema.go declares a map instead, which still works, in name order.
@@ -3264,9 +3191,6 @@ func (a *Adapter) modelProblems() []string {
 		}
 	}
 
-	for _, problem := range previewProblems(a.operations) {
-		problems = append(problems, "operation "+problem)
-	}
 	if a.declaredTransports != nil {
 		if problem := transportsProblem(*a.declaredTransports); problem != "" {
 			problems = append(problems, problem)
@@ -3646,9 +3570,6 @@ func (a *Adapter) describeEntity(module, name string, d M, access accessView, sh
 			decl["idempotent"] = true
 		}
 		decl["entity"] = name
-		if preview := getStr(o, "preview"); preview != "" {
-			decl["preview"] = preview
-		}
 		ops = append(ops, decl)
 	}
 	path := module + "/" + name
@@ -5297,39 +5218,36 @@ func (a *Adapter) handleOperation(headers map[string]string, name string, body b
 		}
 	}
 
+	// Approval: a destructive op needs the content-addressed key of this exact
+	// call, issued by a first call and used once.
+	if getBool(decl, "destructive") {
+		key := approvalKey(name, body.raw)
+		provided := firstHeader(headers, "x-a2app-approval", "x-lui-approval")
+		if provided == "" {
+			a.store.approvalIssue(key)
+			return errEnv(428, codeApprovalRequired,
+				`Operation "`+name+`" is destructive and requires approval.`, M{"approvalKey": key})
+		}
+		if provided != key || !a.store.approvalConsume(key) {
+			return errEnv(428, codeApprovalRequired,
+				"Approval key does not match this exact call (or has expired).", M{"approvalKey": key})
+		}
+	}
+
 	runner, ok := a.runners[name]
 	if !ok || runner == nil {
 		return errEnv(501, "not_implemented", `This app declares "`+name+`" but implements no operation runner.`, nil)
 	}
-
-	// Approval: a destructive op needs the key for this exact call, and for what
-	// the app says the call would do now.
-	if getBool(decl, "destructive") {
-		var shown *shownPreview
-		if named := getStr(decl, "preview"); named != "" {
-			result, err := a.runPreview(named, args, ctx)
-			if err != nil {
-				// What cannot be previewed is not run: the person would be approving blind.
-				var refused *OperationError
-				if errors.As(err, &refused) {
-					return refused.reply()
-				}
-				return errEnv(500, "operation_failed", `The preview of "`+name+`" threw: `+err.Error(), nil)
-			}
-			shown = &shownPreview{operation: named, result: result}
-		}
-		presented := firstHeader(headers, "x-a2app-approval", "x-lui-approval")
-		if status, refusal := a.judgeApproval(name, body.raw, ctx, presented, shown); refusal != nil {
-			return status, refusal
-		}
-	}
-
 	result, err := a.runOperation(runner, args, ctx)
 	if err != nil {
 		var refused *OperationError
 		if errors.As(err, &refused) {
 			a.writeAudit(actor, target, "", "rejected", refused.Code)
-			return refused.reply()
+			status := refused.HTTPStatus
+			if status == 0 {
+				status = 400
+			}
+			return errEnv(status, refused.Code, refused.Message, refused.Extra)
 		}
 		a.writeAudit(actor, target, "", "rejected", "operation_failed")
 		return errEnv(500, "operation_failed", `Operation "`+name+`" threw: `+err.Error(), nil)
@@ -5362,173 +5280,6 @@ func (a *Adapter) runOperation(runner OperationRunner, args M, ctx M) (result an
 		}
 	}()
 	return runner(args, ctx, a.store.forCaller(getStr(ctx, "principal")))
-}
-
-// runPreview is what a destructive call would do, as its preview answers it.
-// Read-only and run with the caller's own reach, so it shows what this
-// caller's call would do, given the arguments of the call it declares. It
-// takes no approval and is not audited: it is part of asking.
-func (a *Adapter) runPreview(name string, args M, ctx M) (any, error) {
-	runner := a.runners[name]
-	if runner == nil {
-		return nil, errors.New(`no runner for operation "` + name + `"`)
-	}
-	takes, _ := a.opByName[name]["params"].(M)
-	taken := M{}
-	for k, v := range args {
-		if hasKey(takes, k) {
-			taken[k] = v
-		}
-	}
-	result, err := a.runOperation(runner, taken, ctx)
-	if err != nil {
-		return nil, err
-	}
-	return plainJSON(result)
-}
-
-/* -- approval ----------------------------------------------------------------------- */
-// Asking for approval (spec/v0_2/approvals.md). A destructive call is refused
-// once, with a key, and runs when the key comes back. The key says what was
-// approved: the operation, its arguments, and — when the operation names a
-// preview — what the app said the call would do. So an approval ends when the
-// thing it would do changes, and not when anything else does. Parity oracle:
-// adapter-core approval.ts.
-
-// shownPreview is what an operation's preview answered, as plain JSON.
-type shownPreview struct {
-	operation string
-	result    any
-}
-
-// plainJSON is a preview's answer with anything JSON does not carry removed,
-// so the key is computed over what a caller is shown.
-func plainJSON(value any) (any, error) {
-	data, err := marshalJSON(value)
-	if err != nil {
-		return nil, err
-	}
-	plain, _ := ParseBody(data)
-	return plain, nil
-}
-
-// fitPreview is a preview cut to the describe budget, with how many entries
-// were left out. The key always covers the whole of it: what is cut is only
-// what is shown.
-func fitPreview(result any, budget int) (any, int) {
-	size := func(v any) int { return jsLength(stableJSON(v)) }
-	if size(result) <= budget {
-		return result, 0
-	}
-	// The longest prefix of `list` that fits once `wrap` has placed it.
-	cut := func(list []any, wrap func(kept []any) any) (shown any, omitted int, fits bool) {
-		low, high := 0, len(list)
-		for low < high {
-			mid := (low + high + 1) / 2
-			if size(wrap(list[:mid])) <= budget {
-				low = mid
-			} else {
-				high = mid - 1
-			}
-		}
-		shown = wrap(list[:low])
-		return shown, len(list) - low, size(shown) <= budget
-	}
-	switch t := result.(type) {
-	case []any:
-		if shown, omitted, fits := cut(t, func(kept []any) any { return kept }); fits {
-			return shown, omitted
-		}
-		return nil, len(t)
-	case M:
-		// The list in the answer is what grows, so it is what is cut: the longest,
-		// and of two as long the first by name (a Go map keeps no written order).
-		longest, most := "", -1
-		for name, v := range t {
-			if list, isList := v.([]any); isList {
-				if n := size(list); n > most || (n == most && jsCompare(name, longest) < 0) {
-					longest, most = name, n
-				}
-			}
-		}
-		if most >= 0 {
-			place := func(kept []any) any {
-				placed := make(M, len(t))
-				for k, v := range t {
-					placed[k] = v
-				}
-				placed[longest] = kept
-				return placed
-			}
-			if shown, omitted, fits := cut(t[longest].([]any), place); fits {
-				return shown, omitted
-			}
-		}
-	}
-	return nil, 1
-}
-
-// judgeApproval judges one destructive call: a nil refusal to run it, or the
-// 428 to send. Every refusal carries a key that works, issued to this caller:
-// one that did not would send a caller that retries with it round for ever.
-func (a *Adapter) judgeApproval(operation string, args any, ctx M, presented string, shown *shownPreview) (int, M) {
-	if args == nil {
-		args = M{}
-	}
-	plain := approvalKey(operation, args)
-	key := plain
-	if shown != nil {
-		key = sha256Hex(canonicalize(M{"operation": operation, "args": args, "preview": shown.result}))
-	}
-	// Issued to the caller that asked, for this call: another caller's key, or
-	// the same caller's key for another call, is not in the table under this name.
-	entry := func(k string) string {
-		return getStr(ctx, "credentialId") + "|" + getStr(ctx, "principal") + "|" + plain + "|" + k
-	}
-
-	// asked: no key was presented. changed: what the call would do is not what
-	// was approved. spent: the key expired, was used, or was issued to another
-	// caller. mismatch: it is for another call.
-	reason := "asked"
-	if presented != "" {
-		held := a.store.approvalConsume(entry(presented))
-		switch {
-		case held && presented == key:
-			return 0, nil
-		case held:
-			reason = "changed"
-		case presented == key:
-			reason = "spent"
-		default:
-			reason = "mismatch"
-		}
-	}
-	a.store.approvalIssue(entry(key))
-
-	message := ""
-	switch reason {
-	case "asked":
-		message = `Operation "` + operation + `" is destructive and requires approval.`
-		if shown != nil {
-			message += " What it would do is in `preview`."
-		}
-	case "changed":
-		message = "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again."
-	case "spent":
-		message = "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again."
-	case "mismatch":
-		message = "Approval key does not match this exact call. Nothing was run: ask again."
-	}
-	extra := M{"approvalKey": key, "reason": reason}
-	if shown != nil {
-		fitted, omitted := fitPreview(shown.result, describeBudgetChars)
-		extra["preview"] = fitted
-		extra["previewOperation"] = shown.operation
-		if omitted > 0 {
-			extra["previewOmitted"] = omitted
-		}
-	}
-	return errEnv(428, codeApprovalRequired, message, extra)
 }
 
 /* -- tasks / events ---------------------------------------------------------------- */
@@ -6732,8 +6483,8 @@ var mcpTools = func() []mcpTool {
 		},
 		{
 			name: "run_operation",
-			description: "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what it would do " +
-				"in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
+			description: "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call: " +
+				"a person approves it, and the same call is made again with `approval`.",
 			properties: []mcpProperty{
 				{name: "operation", Type: "string"},
 				{name: "args", Type: "object", Description: "Its declared parameters."},
@@ -8348,7 +8099,7 @@ func selftest() int {
 		// The tool list: the spec's, word for word. An app is standalone, so the
 		// list is pinned; in the framework's own tree it is compared too.
 		check("ten tools", len(mcpTools), 10)
-		check("…the spec's, by the hash of their JSON", sha256Hex(string(mcpToolList)), "f6040a52cbea519561125ec50312a8a5a26fb57dadbda4240b1e719967eb5850")
+		check("…the spec's, by the hash of their JSON", sha256Hex(string(mcpToolList)), "57673a95e3b98beabfd72bf36c03be85439f9679f22d22216c960c04d01a0f57")
 		if spec, err := os.ReadFile(filepath.Join("..", "..", "..", "spec", "v0_2", "mcp-tools.json")); err == nil {
 			var compact bytes.Buffer
 			_ = json.Compact(&compact, spec)
@@ -8525,15 +8276,15 @@ func selftest() int {
 		wants := answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"}}`, adminBearer))
 		key := getStr(wants, "approvalKey")
 		_, httpAsk := call(app, "POST", "/api/ops/wipe", map[string]string{"x-a2app-token": "admin-token"}, M{"reason": "spring"})
-		check("a destructive operation asks first, with the key HTTP gives", []any{wants["code"], wants["reason"], key}, []any{codeApprovalRequired, "asked", httpAsk["approvalKey"]})
-		check("a key for other arguments does not run it", answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"else"},"approval":"`+key+`"}`, adminBearer))["reason"], "mismatch")
+		check("a destructive operation asks first, with the key HTTP gives", []any{wants["code"], key}, []any{codeApprovalRequired, httpAsk["approvalKey"]})
+		check("a key for other arguments does not run it", ofTool(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"else"},"approval":"`+key+`"}`, adminBearer)), codeApprovalRequired)
 		check("an approval sent as a header is not one",
-			answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"}}`, plus(adminBearer, "x-a2app-approval", key, "x-lui-approval", key)))["reason"], "asked")
+			ofTool(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"}}`, plus(adminBearer, "x-a2app-approval", key, "x-lui-approval", key))), codeApprovalRequired)
 		check("…so nothing has run", ranOps, []string{})
 		check("the approved call runs, as the caller's principal, with the arguments as sent",
 			[]any{answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"},"approval":"`+key+`"}`, adminBearer))["result"], ranOps},
 			[]any{M{"wiped": true}, []string{"wipe spring owner"}})
-		check("…once", answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"},"approval":"`+key+`"}`, adminBearer))["reason"], "spent")
+		check("…once", ofTool(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"},"approval":"`+key+`"}`, adminBearer)), codeApprovalRequired)
 		audited := false
 		for _, entry := range app.store.auditTail(50) {
 			audited = audited || (entry.Target == "op:wipe" && entry.Outcome == "ok" && entry.CredentialID != nil && *entry.CredentialID == "cred_local")
@@ -8625,280 +8376,6 @@ func selftest() int {
 		check("…falling back to its id", app.mcpServerInfo()["name"], mcpAppID)
 	}
 
-	// 16. Approvals (spec/v0_2/approvals.md): what a key covers, who it works
-	//     for, and when it ends. An approval covers what the person was shown, so
-	//     a call that would now do something else does not run — and it survives
-	//     everything that does not change what the call would do.
-	approvalOps := func() []M {
-		return []M{
-			{"name": "wipe", "destructive": true, "module": "desk", "params": M{"reason": M{"type": "string"}}},
-			{"name": "clear-done", "destructive": true, "preview": "list-done", "module": "desk", "params": M{"tag": M{"type": "string"}, "why": M{"type": "string"}}},
-			{"name": "list-done", "readOnly": true, "module": "desk", "params": M{"tag": M{"type": "string"}}},
-			{"name": "touch", "entity": "tasks", "module": "desk", "params": M{}},
-			{"name": "drop", "destructive": true, "preview": "list-done", "entity": "tasks", "module": "desk", "params": M{"tag": M{"type": "string"}}},
-		}
-	}
-	cleared := []M{}
-	var previewWith OperationRunner
-	listDone := func(args M, _ M, store *Store) (any, error) {
-		result, err := store.listRecords("tasks", M{"sort": "id"})
-		tasks := []M{}
-		for _, rec := range toMList(result["items"]) {
-			if rec["done"] == true && (getStr(args, "tag") == "" || rec["tag"] == args["tag"]) {
-				tasks = append(tasks, M{"id": rec["id"], "title": rec["title"]})
-			}
-		}
-		return M{"tasks": tasks}, err
-	}
-	approvalApp := func(change func(*AdapterConfig)) (*Adapter, error) {
-		cfg := AdapterConfig{
-			AppID: "approvals", Token: "T1", Modules: []M{{"name": "desk"}}, Operations: approvalOps(),
-			Store: NewStore(map[string][]M{"tasks": {
-				{"id": "a", "title": "A", "done": true, "tag": "x"}, {"id": "b", "title": "B", "done": false, "tag": "x"}, {"id": "c", "title": "C", "done": false, "tag": "y"},
-			}}),
-			Entities: []M{{"name": "tasks", "module": "desk", "fields": []M{
-				{"name": "title", "type": "string"}, {"name": "done", "type": "boolean"}, {"name": "tag", "type": "string"},
-			}}},
-			Runners: map[string]OperationRunner{
-				"wipe": func(M, M, *Store) (any, error) { return M{"wiped": true}, nil },
-				"clear-done": func(args M, ctx M, _ *Store) (any, error) {
-					cleared = append(cleared, M{"args": args, "as": ctx["principal"]})
-					return M{"cleared": true}, nil
-				},
-				"list-done": func(args M, ctx M, store *Store) (any, error) {
-					if previewWith != nil {
-						return previewWith(args, ctx, store)
-					}
-					return listDone(args, ctx, store)
-				},
-				"touch": func(M, M, *Store) (any, error) { return M{"ok": true}, nil },
-			},
-		}
-		if change != nil {
-			change(&cfg)
-		}
-		return NewAdapter(cfg)
-	}
-	if app, err := approvalApp(nil); err != nil {
-		failures = append(failures, "could not build an adapter for the approval checks: "+err.Error())
-	} else {
-		clock := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
-		app.now = func() time.Time { return clock }
-		app.store.now = app.now
-		second, _ := app.mintCredential("owner", "two", []string{"*"}, 86400, "")
-		narrow, _ := app.mintCredential("owner", "three", []string{"op:clear-done"}, 86400, "")
-		send := func(token, name string, args M, key string) M {
-			headers := map[string]string{"x-a2app-token": token}
-			if key != "" {
-				headers["x-a2app-approval"] = key
-			}
-			status, reply := call(app, "POST", "/api/ops/"+name, headers, args)
-			reply["status"] = status
-			return reply
-		}
-		op := func(name string, args M, key string) M { return send("T1", name, args, key) }
-		keyOf := func(reply M) string { return getStr(reply, "approvalKey") }
-		set := func(id string, fields M) {
-			call(app, "PATCH", "/api/collections/tasks/records/"+id, map[string]string{"x-a2app-token": "T1"}, fields)
-		}
-		shownIDs := func(reply M) []string {
-			shown, _ := reply["preview"].(M)
-			ids := []string{}
-			for _, t := range toMList(shown["tasks"]) {
-				ids = append(ids, getStr(t, "id"))
-			}
-			return ids
-		}
-
-		// Without a preview.
-		first := op("wipe", M{"reason": "spring"}, "")
-		check("asking: 428, with why", []any{first["status"], first["code"], first["reason"], first["message"]},
-			[]any{428, codeApprovalRequired, "asked", `Operation "wipe" is destructive and requires approval.`})
-		check("the key is what it always was: sha256 of the call", keyOf(first), sha256Hex(`{"args":{"reason":"spring"},"operation":"wipe"}`))
-		check("nothing is previewed", hasKey(first, "preview") || hasKey(first, "previewOperation"), false)
-		set("b", M{"done": true})
-		check("a change to the data does not end it: there is nothing to hold it to", op("wipe", M{"reason": "spring"}, keyOf(first))["result"], M{"wiped": true})
-		set("b", M{"done": false})
-		spent := op("wipe", M{"reason": "spring"}, keyOf(first))
-		check("…once", []any{spent["reason"], spent["message"]},
-			[]any{"spent", "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again."})
-		other := op("wipe", M{"reason": "else"}, keyOf(first))
-		check("other arguments are another call", []any{other["reason"], other["message"]}, []any{"mismatch", "Approval key does not match this exact call. Nothing was run: ask again."})
-		check("a key that is not one", op("wipe", M{}, "nope")["reason"], "mismatch")
-		check("bad arguments are refused before anyone is asked", op("wipe", M{"nope": 1.0}, "")["code"], codeUnknownField)
-		noRunner := op("drop", M{}, "")
-		check("an operation with no runner is 501 before anyone is asked", []any{noRunner["status"], noRunner["code"]}, []any{501, "not_implemented"})
-
-		// For one caller, and never a dead end.
-		ours := op("wipe", M{}, "")
-		theirs := send(second, "wipe", M{}, keyOf(ours))
-		check("another credential's key does not run it", []any{theirs["status"], theirs["reason"]}, []any{428, "spent"})
-		check("…and the one that asked still can", op("wipe", M{}, keyOf(ours))["result"], M{"wiped": true})
-		check("the other was given one of its own", send(second, "wipe", M{}, keyOf(theirs))["result"], M{"wiped": true})
-		late := op("wipe", M{}, "")
-		clock = clock.Add(approvalTTL + time.Millisecond)
-		expired := op("wipe", M{}, keyOf(late))
-		check("a key expires", []any{expired["status"], expired["reason"]}, []any{428, "spent"})
-		check("…and the refusal carries one that works", op("wipe", M{}, keyOf(expired))["result"], M{"wiped": true})
-		again := op("wipe", M{}, "")
-		clock = clock.Add(9 * time.Minute)
-		op("wipe", M{}, "")
-		clock = clock.Add(9 * time.Minute)
-		check("asking again restarts the ten minutes", op("wipe", M{}, keyOf(again))["result"], M{"wiped": true})
-
-		// With a preview.
-		asked := op("clear-done", M{"why": "tidy"}, "")
-		check("the 428 says what it would do", []any{asked["status"], asked["reason"], asked["preview"], asked["previewOperation"], hasKey(asked, "previewOmitted"), asked["message"]},
-			[]any{428, "asked", M{"tasks": []any{M{"id": "a", "title": "A"}}}, "list-done", false, "Operation \"clear-done\" is destructive and requires approval. What it would do is in `preview`."})
-		check("…with a key over the whole of it", keyOf(asked), sha256Hex(`{"args":{"why":"tidy"},"operation":"clear-done","preview":{"tasks":[{"id":"a","title":"A"}]}}`))
-		set("b", M{"done": true})
-		changed := op("clear-done", M{"why": "tidy"}, keyOf(asked))
-		check("one more done: nothing runs, and the new list is shown", []any{changed["status"], changed["code"], changed["reason"], shownIDs(changed), len(cleared)},
-			[]any{428, codeApprovalRequired, "changed", []string{"a", "b"}, 0})
-		check("…saying so", changed["message"], "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.")
-		set("b", M{"done": false})
-		check("the old key is spent, not waiting for the list to change back", op("clear-done", M{"why": "tidy"}, keyOf(asked))["reason"], "spent")
-		set("b", M{"done": true})
-		check("approved again, it runs as the caller, with its own arguments",
-			[]any{op("clear-done", M{"why": "tidy"}, keyOf(op("clear-done", M{"why": "tidy"}, "")))["result"], cleared},
-			[]any{M{"cleared": true}, []M{{"args": M{"why": "tidy"}, "as": "owner"}}})
-		standing := op("clear-done", M{}, "")
-		set("c", M{"title": "renamed, not done"})
-		call(app, "POST", "/api/collections/tasks/records", map[string]string{"x-a2app-token": "T1"}, M{"title": "new, not done"})
-		op("touch", M{}, "")
-		op("wipe", M{}, "")
-		check("unrelated writes do not end an approval", op("clear-done", M{}, keyOf(standing))["result"], M{"cleared": true})
-		named := op("clear-done", M{}, "")
-		set("a", M{"title": "A, edited"})
-		check("a listed record that changes does", op("clear-done", M{}, keyOf(named))["reason"], "changed")
-		tagged := op("clear-done", M{"tag": "x"}, "")
-		set("c", M{"done": true})
-		check("the preview takes the call's arguments, so a change outside them does not end it",
-			[]any{shownIDs(tagged), op("clear-done", M{"tag": "x"}, keyOf(tagged))["result"]}, []any{[]string{"a", "b"}, M{"cleared": true}})
-		var asPreviewed []M
-		previewWith = func(args M, ctx M, store *Store) (any, error) {
-			asPreviewed = append(asPreviewed, M{"args": args, "as": ctx["credentialId"]})
-			return listDone(args, ctx, store)
-		}
-		op("clear-done", M{"tag": "x", "why": "tidy"}, "")
-		previewWith = nil
-		check("…the ones it declares, as the caller", asPreviewed, []M{{"args": M{"tag": "x"}, "as": "cred_local"}})
-		forX := op("clear-done", M{"tag": "x"}, "")
-		check("a key for one set of arguments is not for another", op("clear-done", M{"tag": "y"}, keyOf(forX))["reason"], "mismatch")
-		check("another caller's key is not this one's", send(second, "clear-done", M{"tag": "x"}, keyOf(forX))["reason"], "spent")
-		check("the destructive operation's scope is enough to be shown", shownIDs(send(narrow, "clear-done", M{"tag": "x"}, "")), []string{"a", "b"})
-		check("…though not to run the preview by itself", send(narrow, "list-done", M{}, "")["code"], codeInsufficientScope)
-		previewed := false
-		for _, entry := range app.store.auditTail(auditRetention) {
-			previewed = previewed || (entry.Target == "op:list-done" && entry.Outcome == "ok")
-		}
-		check("asking is not an audited run of the preview", previewed, false)
-		app.limiter = newRateLimiter(map[string]int{"ops": 2}, func() int64 { return 0 })
-		check("…nor a second call against the caller's budget", []any{op("clear-done", M{}, "")["status"], op("clear-done", M{}, "")["status"], op("clear-done", M{}, "")["status"]}, []any{428, 428, 429})
-		app.limiter = newRateLimiter(nil, func() int64 { return 0 })
-
-		// What is shown, and what is kept.
-		many := make([]any, 400)
-		for i := range many {
-			many[i] = M{"id": fmt.Sprintf("t%03d", i), "title": fmt.Sprintf("Task number %d", i)}
-		}
-		previewWith = func(M, M, *Store) (any, error) { return M{"tasks": many, "total": len(many)}, nil }
-		long := op("clear-done", M{}, "")
-		longShown, _ := long["preview"].(M)
-		check("a long preview is cut to the describe budget, saying how many were left out",
-			[]any{levelSize(longShown) <= describeBudgetChars, longShown["total"], len(toAnyList(longShown["tasks"])) + intOf(long["previewOmitted"])}, []any{true, 400.0, 400})
-		many[399] = M{"id": "t399", "title": "changed past the cut"}
-		check("…and the key covers what was cut too", op("clear-done", M{}, keyOf(long))["reason"], "changed")
-		cutList, cutOmitted := fitPreview(many, describeBudgetChars)
-		check("fitPreview: an array", []any{len(toAnyList(cutList)) > 0, len(toAnyList(cutList)) + cutOmitted}, []any{true, 400})
-		cutText, textOmitted := fitPreview(M{"text": strings.Repeat("x", 5000)}, describeBudgetChars)
-		check("fitPreview: what can't be cut is left out", []any{cutText, textOmitted}, []any{nil, 1})
-		whole, wholeOmitted := fitPreview(M{"a": []any{1.0}}, describeBudgetChars)
-		check("fitPreview: what fits is as it was", []any{whole, wholeOmitted}, []any{M{"a": []any{1.0}}, 0})
-		previewWith = func(M, M, *Store) (any, error) { return M{"n": math.NaN(), "i": 1, "list": []string{"x"}}, nil }
-		odd := op("clear-done", M{}, "")
-		check("a preview is plain JSON, and compares as what it was shown as",
-			[]any{odd["preview"], op("clear-done", M{}, keyOf(odd))["result"]}, []any{M{"n": nil, "i": 1.0, "list": []any{"x"}}, M{"cleared": true}})
-		previewWith = func(M, M, *Store) (any, error) { return nil, nil }
-		nothing := op("clear-done", M{}, "")
-		check("a preview that answers nothing is still shown", []any{hasKey(nothing, "preview"), nothing["preview"]}, []any{true, nil})
-		moves := 0
-		previewWith = func(M, M, *Store) (any, error) { moves++; return M{"now": moves}, nil }
-		check("a preview that moves by itself never matches, and never runs", op("clear-done", M{}, keyOf(op("clear-done", M{}, "")))["reason"], "changed")
-
-		// A preview that fails refuses the call.
-		ran := len(cleared)
-		previewWith = func(M, M, *Store) (any, error) {
-			return nil, &OperationError{Code: "upstream_down", Message: "The list is not available.", HTTPStatus: 503, Extra: M{"retry": true}}
-		}
-		down := op("clear-done", M{}, "")
-		check("a preview's own error is the answer", []any{down["status"], down["code"], down["retry"], hasKey(down, "approvalKey")}, []any{503, "upstream_down", true, false})
-		previewWith = func(M, M, *Store) (any, error) { panic("boom") }
-		crash := op("clear-done", M{}, "")
-		check("a crash refuses it too", []any{crash["status"], crash["code"], crash["message"], len(cleared)}, []any{500, "operation_failed", `The preview of "clear-done" threw: boom`, ran})
-		previewWith = nil
-		delete(app.runners, "list-done")
-		check("…as does a preview with no runner", op("clear-done", M{}, "")["message"], `The preview of "clear-done" threw: no runner for operation "list-done"`)
-
-		// The declaration.
-		_, entityLevel := call(app, "GET", "/api/_a2app/describe/desk/tasks", map[string]string{"x-a2app-token": "T1"}, nil)
-		published := map[string]any{}
-		for _, o := range toMList(entityLevel["operations"]) {
-			published[getStr(o, "name")] = o["preview"]
-		}
-		check("describe publishes a preview on its operation", published, map[string]any{"touch": nil, "drop": "list-done"})
-	}
-	without := approvalOps()
-	for _, o := range without {
-		delete(o, "preview")
-	}
-	check("a preview is part of schemaVersion", schemaFingerprint(nil, approvalOps()) != schemaFingerprint(nil, without), true)
-	check("…where the reference puts it", operationPrint(M{"name": "drop", "destructive": true, "module": "desk", "entity": "tasks", "preview": "list-done", "params": M{"tag": M{"type": "string"}}}),
-		`drop:d:mod=desk:on=tasks:preview=list-done:params={"tag":{"type":"string"}}`)
-	for _, c := range []struct {
-		operation string
-		change    M
-		says      string
-	}{
-		{"clear-done", M{"preview": "nope"}, `clear-done: preview names "nope", which is not declared`},
-		{"list-done", M{"readOnly": false}, `clear-done: preview names "list-done", which must be readOnly and not destructive`},
-		{"clear-done", M{"preview": M{"path": "x"}}, `clear-done: preview is the name of a read-only operation, got {"path":"x"}`},
-		{"clear-done", M{"preview": ""}, `clear-done: preview is the name of a read-only operation, got ""`},
-		{"touch", M{"preview": "list-done", "params": M{"tag": M{"type": "string"}}}, `touch: preview is for a destructive operation: nothing else is approved`},
-		{"list-done", M{"params": M{"since": M{"type": "datetime"}}}, `clear-done: preview "list-done" takes "since", which clear-done does not`},
-		{"list-done", M{"params": M{"tag": M{"type": "number"}}}, `clear-done: preview "list-done" takes "tag" as number, clear-done as string`},
-		{"list-done", M{"params": M{"tag": M{"type": "string", "required": true}}}, `clear-done: preview "list-done" requires "tag", which clear-done leaves optional`},
-	} {
-		_, err := approvalApp(func(cfg *AdapterConfig) {
-			for _, o := range cfg.Operations {
-				if getStr(o, "name") == c.operation {
-					for k, v := range c.change {
-						o[k] = v
-					}
-				}
-			}
-		})
-		check("an app does not start when "+c.says, err != nil && strings.Contains(err.Error(), "\n  - operation "+c.says), true)
-	}
-	if approvalDir, err := os.MkdirTemp("", "a2app-approval-"); err == nil {
-		defer os.RemoveAll(approvalDir)
-		boot := func() *Adapter {
-			store, err := NewSqliteStore(filepath.Join(approvalDir, "db.sqlite"), nil)
-			must(err)
-			app, err := approvalApp(func(cfg *AdapterConfig) { cfg.Store = store })
-			must(err)
-			return app
-		}
-		admin := map[string]string{"x-a2app-token": "T1"}
-		before := boot()
-		_, asked := call(before, "POST", "/api/ops/clear-done", admin, M{})
-		before.store.Close()
-		after := boot()
-		check("an approval of a preview outlives a restart, for the same data",
-			statusOf(call(after, "POST", "/api/ops/clear-done", plus(admin, "x-a2app-approval", getStr(asked, "approvalKey")), M{})), 200)
-		after.store.Close()
-	}
-
 	if len(failures) > 0 {
 		fmt.Println("a2app_adapter selftest FAILED:\n  - " + strings.Join(failures, "\n  - "))
 		return 1
@@ -8906,6 +8383,6 @@ func selftest() int {
 	fmt.Println("a2app_adapter selftest ok (guard, predicates, fingerprint, JavaScript semantics and the approval key, " +
 		"referential deletes, listing, sqlite store and persistence, host and network policy, auth primitives, " +
 		"resolution order and ceiling, device confirmation, operations, records, tasks, events, viewers, describe, restart, " +
-		"transports and MCP, approvals and previews)")
+		"transports and MCP)")
 	return 0
 }

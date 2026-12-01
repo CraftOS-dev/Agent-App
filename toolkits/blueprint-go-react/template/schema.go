@@ -30,8 +30,6 @@
 // This starter models a to-do list. Replace it with your own entities.
 package main
 
-import "sort"
-
 var ENTITIES = []M{
 	{
 		"name":    "tasks",
@@ -71,23 +69,10 @@ func mine(ctx M, rec M) M {
 // whether it is available on a given record, and the adapter derives the
 // "blocked" reason from it. Comparisons only — never a natural-language rule.
 var OPERATIONS = []M{
-	// Its arguments don't say which tasks go, so it names a `preview`: a
-	// read-only operation that does. The person approves that list, and the
-	// approval ends if the list changes.
 	{
 		"name":        "clear-done",
 		"description": "Delete every task whose status is done.",
 		"destructive": true,
-		"preview":     "list-done",
-		"module":      "planning",
-		"params":      M{},
-	},
-	{
-		"name":        "list-done",
-		"description": "The tasks whose status is done.",
-		"destructive": false,
-		"readOnly":    true,
-		"idempotent":  true,
 		"module":      "planning",
 		"params":      M{},
 	},
@@ -186,22 +171,6 @@ var OPERATION_RUNNERS = map[string]OperationRunner{
 			}
 		}
 		return M{"removed": removed}, nil
-	},
-	// Only what decides clear-done, in a stable order: a preview that moved by
-	// itself would end every approval.
-	"list-done": func(_ M, ctx M, store *Store) (any, error) {
-		result, err := store.listRecords("tasks", M{})
-		if err != nil {
-			return nil, err
-		}
-		tasks := []M{}
-		for _, rec := range toMList(result["items"]) {
-			if rec["status"] == "done" && mine(ctx, rec) != nil {
-				tasks = append(tasks, M{"id": rec["id"], "title": rec["title"]})
-			}
-		}
-		sort.Slice(tasks, func(i, j int) bool { return getStr(tasks[i], "id") < getStr(tasks[j], "id") })
-		return M{"tasks": tasks}, nil
 	},
 	"count-tasks": func(_ M, ctx M, store *Store) (any, error) {
 		result, err := store.listRecords("tasks", M{})

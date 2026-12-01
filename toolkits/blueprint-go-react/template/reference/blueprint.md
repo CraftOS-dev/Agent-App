@@ -124,9 +124,7 @@ A declared operation is required only for behavior beyond that. Declare it in
 ```go
 var OPERATIONS = []M{
 	{"name": "clear-done", "description": "Delete every done task.",
-		"destructive": true, "preview": "list-done", "module": "planning", "params": M{}},
-	{"name": "list-done", "description": "The done tasks.",
-		"readOnly": true, "destructive": false, "module": "planning", "params": M{}},
+		"destructive": true, "module": "planning", "params": M{}},
 	{"name": "complete-task", "description": "Mark one task done.",
 		"module": "planning", "entity": "tasks",
 		"appliesWhen": M{"field": "status", "ne": "done"},
@@ -143,19 +141,6 @@ var OPERATION_RUNNERS = map[string]OperationRunner{
 			}
 		}
 		return M{"removed": removed}, nil
-	},
-	// clear-done's preview: shown to whoever approves, and the approval ends if
-	// it changes. Only what decides the call, in a stable order.
-	"list-done": func(_ M, _ M, store *Store) (any, error) {
-		tasks := []M{}
-		result, _ := store.listRecords("tasks", M{})
-		for _, rec := range toMList(result["items"]) {
-			if rec["status"] == "done" {
-				tasks = append(tasks, M{"id": rec["id"], "title": rec["title"]})
-			}
-		}
-		sort.Slice(tasks, func(i, j int) bool { return getStr(tasks[i], "id") < getStr(tasks[j], "id") })
-		return M{"tasks": tasks}, nil
 	},
 	"complete-task": func(args M, _ M, store *Store) (any, error) {
 		task := store.getRecord("tasks", getStr(args, "task"))

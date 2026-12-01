@@ -55,23 +55,10 @@ pub fn entities() -> Value {
 // "blocked" reason from it. Comparisons only — never a natural-language rule.
 pub fn operations() -> Value {
     json!([
-        // Its arguments don't say which tasks go, so it names a `preview`: a
-        // read-only operation that does. The person approves that list, and the
-        // approval ends if the list changes.
         {
             "name": "clear-done",
             "description": "Delete every task whose status is done.",
             "destructive": true,
-            "preview": "list-done",
-            "module": "planning",
-            "params": {},
-        },
-        {
-            "name": "list-done",
-            "description": "The tasks whose status is done.",
-            "destructive": false,
-            "readOnly": true,
-            "idempotent": true,
             "module": "planning",
             "params": {},
         },
@@ -176,7 +163,6 @@ pub fn seed() -> Value {
 pub fn operation_runner(name: &str) -> Option<Runner> {
     match name {
         "clear-done" => Some(run_clear_done),
-        "list-done" => Some(run_list_done),
         "count-tasks" => Some(run_count_tasks),
         "complete-task" => Some(run_complete_task),
         "request-triage" => Some(run_request_triage),
@@ -211,18 +197,6 @@ fn run_clear_done(_args: &Value, ctx: &Value, store: &mut Store) -> Result<Value
         }
     }
     Ok(json!({ "removed": removed }))
-}
-
-// Only what decides clear-done, in a stable order: a preview that moved by
-// itself would end every approval.
-fn run_list_done(_args: &Value, ctx: &Value, store: &mut Store) -> Result<Value, String> {
-    let mut done: Vec<Value> = my_tasks(ctx, store)?
-        .iter()
-        .filter(|rec| rec.get("status").and_then(Value::as_str) == Some("done"))
-        .map(|rec| json!({ "id": rec["id"], "title": rec["title"] }))
-        .collect();
-    done.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Ok(json!({ "tasks": done }))
 }
 
 fn run_count_tasks(_args: &Value, ctx: &Value, store: &mut Store) -> Result<Value, String> {

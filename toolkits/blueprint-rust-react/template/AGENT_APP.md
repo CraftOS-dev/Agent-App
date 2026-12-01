@@ -20,8 +20,7 @@ exactly one, and describe's root screen lists them. They are declared in
   `created` (datetime, read-only).
 
 ## Operations
-- **clear-done** — deletes every task whose status is done. `destructive`; its `preview` is list-done.
-- **list-done** — the tasks whose status is done. `readOnly`, `idempotent`.
+- **clear-done** — deletes every task whose status is done. `destructive`.
 - **count-tasks** — counts the tasks. `readOnly`, `idempotent`.
 - **complete-task** — marks one task done. Acts on `tasks`; available while the
   task is not already done.

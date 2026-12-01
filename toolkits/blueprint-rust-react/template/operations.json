@@ -4,16 +4,6 @@
       "name": "clear-done",
       "description": "Delete every task whose status is done.",
       "destructive": true,
-      "preview": "list-done",
-      "module": "planning",
-      "params": {}
-    },
-    {
-      "name": "list-done",
-      "description": "The tasks whose status is done.",
-      "destructive": false,
-      "readOnly": true,
-      "idempotent": true,
       "module": "planning",
       "params": {}
     },

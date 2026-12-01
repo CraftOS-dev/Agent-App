@@ -17,10 +17,8 @@
 //!
 //! An agent reaches the app over HTTP, through the CLI, or over MCP
 //! (spec/v0_2/transports.md): one tool call is one request through `dispatch`,
-//! so no rule is written twice. A destructive call runs once its exact form, and
-//! what it would do, has been approved (spec/v0_2/approvals.md). Parity oracle:
-//! adapter-core's mcp.ts and approval.ts, and @a2app/rules' transports.ts and
-//! preview.ts.
+//! so no rule is written twice. Parity oracle: adapter-core's mcp.ts, and
+//! @a2app/rules' transports.ts.
 //!
 //! The pure validation rules below MUST match `@a2app/rules`
 //! (adapters/rules/src) so a Rust app and a Node app reject identical payloads
@@ -977,9 +975,6 @@ fn operation_print(o: &Value) -> String {
     parts.push(format!("mod={}", js_string(get(o, "module"))));
     if truthy(get(o, "entity")) {
         parts.push(format!("on={}", js_string(get(o, "entity"))));
-    }
-    if truthy(get(o, "preview")) {
-        parts.push(format!("preview={}", js_string(get(o, "preview"))));
     }
     if truthy(get(o, "params")) && !js_object(get(o, "params")).is_empty() {
         parts.push(format!("params={}", stable_json(get(o, "params"))));
@@ -2224,8 +2219,7 @@ impl Store {
     // idempotency / approvals -------------------------------------------------
     // An idempotency key is scoped (`<entity>` for a create, `<entity>#<id>` for
     // an update, `op:<name>` for an operation) and holds for 24 hours. An
-    // approval key, kept under its caller and its call (see `approval_entry`),
-    // holds for 10 minutes and is consumed by its one use.
+    // approval key holds for 10 minutes and is consumed by its one use.
 
     fn idem_get(&mut self, scope: &str, key: &str) -> Option<String> {
         let found: Option<(String, i64)> = match &self.backend {
@@ -2652,187 +2646,6 @@ pub fn approval_key(name: &str, args: &Value) -> String {
     hash_secret(&stable_json(&json!({ "operation": name, "args": args })))
 }
 
-/* ---------------------------------------------------------------- approvals
- *
- * Asking for approval (spec/v0_2/approvals.md; oracle: adapter-core approval.ts).
- *
- * A destructive call is refused once, with a key, and runs when the key comes
- * back. The key says what was approved: the operation, its arguments, and — when
- * the operation names a preview — what the app said the call would do. So an
- * approval ends when the thing it would do changes, and not when anything else
- * does.
- */
-
-/// What an operation's preview answered.
-struct Preview {
-    operation: String,
-    result: Value,
-}
-
-/// Why a destructive call was not run, as a sentence. `reason` is `asked` (no
-/// key was presented), `changed` (what it would do is not what was approved),
-/// `spent` (the key expired, was used, or was issued to another caller) or
-/// `mismatch` (the key is for another call).
-fn approval_message(reason: &str, operation: &str, previewed: bool) -> String {
-    match reason {
-        "changed" => "What this call would do has changed since it was approved. Nothing was run: \
-                      see `preview`, and ask again."
-            .to_string(),
-        "spent" => "This approval key expired, was already used, or was issued to another caller. \
-                    Nothing was run: ask again."
-            .to_string(),
-        "mismatch" => "Approval key does not match this exact call. Nothing was run: ask again.".to_string(),
-        _ => {
-            let shown = if previewed { " What it would do is in `preview`." } else { "" };
-            format!("Operation \"{operation}\" is destructive and requires approval.{shown}")
-        }
-    }
-}
-
-/// A preview cut to `budget` characters, with how many entries were left out.
-/// The key always covers the whole of it: what is cut is only what is shown.
-fn fit_preview(result: &Value, budget: usize) -> (Value, usize) {
-    let size = |v: &Value| js_len(&js_json(v));
-    if size(result) <= budget {
-        return (result.clone(), 0);
-    }
-    // The longest prefix of `list` that fits once `wrap` has placed it.
-    let cut = |list: &[Value], wrap: &dyn Fn(&[Value]) -> Value| -> Option<(Value, usize)> {
-        let (mut low, mut high) = (0usize, list.len());
-        while low < high {
-            let mid = (low + high + 1) / 2;
-            if size(&wrap(&list[..mid])) <= budget {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        let preview = wrap(&list[..low]);
-        (size(&preview) <= budget).then(|| (preview, list.len() - low))
-    };
-    match result {
-        Value::Array(list) => cut(list, &|kept| json!(kept)).unwrap_or((Value::Null, list.len())),
-        Value::Object(map) => {
-            // The list in the answer is what grows, so it is what is cut: the
-            // longest, and the first of two as long.
-            let lists = js_key_order(map).into_iter().filter_map(|(key, v)| v.as_array().map(|list| (key, list, size(v))));
-            let longest = lists.reduce(|best, next| if next.2 > best.2 { next } else { best });
-            longest
-                .and_then(|(key, list, _)| {
-                    cut(list, &|kept| {
-                        let mut shown = map.clone();
-                        shown.insert(key.clone(), json!(kept));
-                        Value::Object(shown)
-                    })
-                })
-                .unwrap_or((Value::Null, 1))
-        }
-        _ => (Value::Null, 1),
-    }
-}
-
-/// The name an approval key is kept under: issued to the caller that asked, for
-/// this call (`plain`, its content-addressed key). Another caller's key, or the
-/// same caller's key for another call, is not in the table under this name.
-fn approval_entry(ctx: &Value, plain: &str, key: &str) -> String {
-    format!("{}|{}|{plain}|{key}", get_str(ctx, "credentialId"), get_str(ctx, "principal"))
-}
-
-/// Judge one destructive call: None to run it, or the refusal to send — its
-/// message, and the fields it adds.
-///
-/// Every refusal carries a key that works, issued to this caller: one that did
-/// not would send a caller that retries with it round for ever.
-fn judge_approval(
-    store: &mut Store,
-    operation: &str,
-    args: &Value,
-    ctx: &Value,
-    presented: Option<&str>,
-    preview: Option<&Preview>,
-) -> Option<(String, Vec<(&'static str, Value)>)> {
-    let plain = approval_key(operation, args);
-    let key = match preview {
-        None => plain.clone(),
-        Some(p) => hash_secret(&stable_json(&json!({ "operation": operation, "args": args, "preview": p.result }))),
-    };
-
-    let mut reason = "asked";
-    if let Some(presented) = presented {
-        let held = store.approval_consume(&approval_entry(ctx, &plain, presented));
-        reason = match (held, presented == key) {
-            (true, true) => return None,
-            (true, false) => "changed",
-            (false, true) => "spent",
-            (false, false) => "mismatch",
-        };
-    }
-    store.approval_issue(&approval_entry(ctx, &plain, &key));
-
-    let mut extra = vec![("approvalKey", json!(key)), ("reason", json!(reason))];
-    if let Some(p) = preview {
-        let (shown, omitted) = fit_preview(&p.result, DESCRIBE_BUDGET_CHARS);
-        extra.push(("preview", shown));
-        extra.push(("previewOperation", json!(p.operation)));
-        if omitted > 0 {
-            extra.push(("previewOmitted", json!(omitted)));
-        }
-    }
-    Some((approval_message(reason, operation, preview.is_some()), extra))
-}
-
-/// Every problem with the previews these operations name, as `<operation>: …`.
-/// A destructive operation may name a read-only one that says what it would do
-/// (spec/v0_2/approvals.md §3).
-///
-/// Parity oracle: `previewProblems` in adapters/rules/src/preview.ts.
-fn preview_problems(operations: &Value) -> Vec<String> {
-    let mut problems = Vec::new();
-    let list = operations.as_array().map(|a| a.as_slice()).unwrap_or_default();
-    let params = |o: &Value| match get(o, "params") {
-        p if p.is_object() || p.is_array() => js_object(p),
-        _ => Map::new(),
-    };
-    let text = |v: Option<&Value>| v.map_or_else(|| "undefined".to_string(), js_string);
-    for o in list {
-        let Some(declared) = o.get("preview") else { continue };
-        let op_name = text(o.get("name"));
-        let at = format!("{op_name}: preview");
-        let Some(named) = declared.as_str().filter(|n| !n.is_empty()) else {
-            problems.push(format!("{at} is the name of a read-only operation, got {}", js_json(declared)));
-            continue;
-        };
-        if get(o, "destructive") != &json!(true) {
-            problems.push(format!("{at} is for a destructive operation: nothing else is approved"));
-        }
-        let Some(target) = list.iter().rev().find(|t| get(t, "name").as_str() == Some(named)) else {
-            problems.push(format!("{at} names \"{named}\", which is not declared"));
-            continue;
-        };
-        // It runs before anyone has approved anything, so it must change nothing.
-        if get(target, "readOnly") != &json!(true) || get(target, "destructive") == &json!(true) {
-            problems.push(format!("{at} names \"{named}\", which must be readOnly and not destructive"));
-        }
-        // It is run with the call's own arguments, so it can ask for nothing else.
-        let own = params(o);
-        for (name, param) in params(target) {
-            match own.get(&name) {
-                None => problems.push(format!("{at} \"{named}\" takes \"{name}\", which {op_name} does not")),
-                Some(given) if given.get("type") != param.get("type") => problems.push(format!(
-                    "{at} \"{named}\" takes \"{name}\" as {}, {op_name} as {}",
-                    text(param.get("type")),
-                    text(given.get("type"))
-                )),
-                Some(given) if get(&param, "required") == &json!(true) && get(given, "required") != &json!(true) => {
-                    problems.push(format!("{at} \"{named}\" requires \"{name}\", which {op_name} leaves optional"));
-                }
-                Some(_) => {}
-            }
-        }
-    }
-    problems
-}
-
 /* ---------------------------------------------------------------------- MCP
  *
  * The MCP binding (spec/v0_2/transports.md §6; oracle: adapter-core mcp.ts):
@@ -2985,8 +2798,7 @@ fn mcp_tools() -> &'static [McpTool] {
             McpTool {
                 name: "run_operation",
                 description: "Run an operation. A destructive one answers approval_required with an approvalKey for \
-                              that exact call, and what it would do in `preview` where the app says: a person \
-                              approves it, and the same call is made again with `approval`.",
+                              that exact call: a person approves it, and the same call is made again with `approval`.",
                 properties: json!({
                     "operation": string,
                     "args": { "type": "object", "description": "Its declared parameters." },
@@ -3619,7 +3431,6 @@ fn model_problems(modules: &Value, entity_defs: &Value, operations: &Value) -> V
             ));
         }
     }
-    problems.extend(preview_problems(operations).into_iter().map(|p| format!("operation {p}")));
     problems
 }
 
@@ -4137,9 +3948,6 @@ impl Adapter {
                 decl["idempotent"] = json!(true);
             }
             decl["entity"] = json!(name);
-            if truthy(get(o, "preview")) {
-                decl["preview"] = get(o, "preview").clone();
-            }
             ops.push(decl);
         }
         let path = format!("{module}/{name}");
@@ -5420,7 +5228,6 @@ impl Adapter {
         self.mcp_send(headers, "POST", &format!("{task}/{action}"), &[], Some(&Value::Object(body)), &[])
     }
 
-
     /// whoami answers whoever this app will actually serve, which is what
     /// `authorize` decides — so it asks the same question. The 401 that remains
     /// is the honest one: on a multi-user app `authorize` really would refuse.
@@ -5767,6 +5574,33 @@ impl Adapter {
             }
         }
 
+        // Approval: a destructive op needs the key for this exact call.
+        if truthy(get(&decl, "destructive")) {
+            let key = approval_key(name, args);
+            let provided = headers.get("x-a2app-approval").or_else(|| headers.get("x-lui-approval"));
+            match provided.filter(|p| !p.is_empty()) {
+                None => {
+                    self.store.approval_issue(&key);
+                    return Self::err_with(
+                        428,
+                        ERR_APPROVAL_REQUIRED,
+                        &format!("Operation \"{name}\" is destructive and requires approval."),
+                        &[("approvalKey", json!(key))],
+                    );
+                }
+                Some(provided) => {
+                    if provided != &key || !self.store.approval_consume(&key) {
+                        return Self::err_with(
+                            428,
+                            ERR_APPROVAL_REQUIRED,
+                            "Approval key does not match this exact call (or has expired).",
+                            &[("approvalKey", json!(key))],
+                        );
+                    }
+                }
+            }
+        }
+
         let Some(runner) = (self.runner_lookup)(name) else {
             return Self::err(
                 501,
@@ -5774,27 +5608,16 @@ impl Adapter {
                 &format!("This app declares \"{name}\" but implements no operation runner."),
             );
         };
-
-        // Approval: a destructive op needs the key for this exact call, and for
-        // what the app says the call would do now.
-        if truthy(get(&decl, "destructive")) {
-            let preview = match get(&decl, "preview").as_str().map(|named| self.run_preview(named, args, &ctx)) {
-                None => None,
-                Some(Ok(preview)) => Some(preview),
-                // What cannot be previewed is not run: the person would be
-                // approving blind.
-                Some(Err(e)) => return Self::operation_error(e, &format!("The preview of \"{name}\"")),
-            };
-            let presented = headers.get("x-a2app-approval").or_else(|| headers.get("x-lui-approval"));
-            let presented = presented.map(String::as_str).filter(|p| !p.is_empty());
-            let refusal = judge_approval(&mut self.store, name, args, &ctx, presented, preview.as_ref());
-            if let Some((message, extra)) = refusal {
-                return Self::err_with(428, ERR_APPROVAL_REQUIRED, &message, &extra);
-            }
-        }
-
-        match self.run_as(runner, args, &ctx) {
-            Ok(result) => {
+        // A task the runner queues records its caller as who asked. A runner
+        // that panics fails its own call, never the process.
+        let outcome = {
+            let scope = self.store.acting_for(get_str(&ctx, "principal"));
+            catch_unwind(AssertUnwindSafe(|| runner.run(args, &ctx, &mut *scope.0)))
+        };
+        let failed =
+            |message: &str| Self::err(500, "operation_failed", &format!("Operation \"{name}\" threw: {message}"));
+        match outcome {
+            Ok(Ok(result)) => {
                 if let Some(key) = &idem_key {
                     self.store.idem_put(&target, key, name);
                 }
@@ -5806,46 +5629,25 @@ impl Adapter {
                 self.audit(Some(&ctx), &target, None, true, None);
                 (200, json!({ "a2app": true, "ok": true, "operation": name, "result": result }))
             }
-            Err(e) => {
-                self.audit(Some(&ctx), &target, None, false, Some(e.code.as_deref().unwrap_or("operation_failed")));
-                Self::operation_error(e, &format!("Operation \"{name}\""))
+            Ok(Err(e)) => match &e.code {
+                Some(code) => {
+                    self.audit(Some(&ctx), &target, None, false, Some(code));
+                    let mut refusal = Self::err(e.status, code, &e.message);
+                    for (key, value) in e.extra {
+                        refusal.1[key.as_str()] = value;
+                    }
+                    refusal
+                }
+                None => {
+                    self.audit(Some(&ctx), &target, None, false, Some("operation_failed"));
+                    failed(&e.message)
+                }
+            },
+            Err(panic) => {
+                self.audit(Some(&ctx), &target, None, false, Some("operation_failed"));
+                failed(&panic_message(panic.as_ref()))
             }
         }
-    }
-
-    /// Run one runner as its caller: a task it queues records the caller as who
-    /// asked. A runner that panics fails its own call, never the process.
-    fn run_as(&mut self, runner: OperationRunner, args: &Value, ctx: &Value) -> Result<Value, OperationError> {
-        let scope = self.store.acting_for(get_str(ctx, "principal"));
-        catch_unwind(AssertUnwindSafe(|| runner.run(args, ctx, &mut *scope.0)))
-            .unwrap_or_else(|panic| Err(OperationError::failure(panic_message(panic.as_ref()))))
-    }
-
-    /// What a destructive call would do, as its preview says: run with the
-    /// caller's own reach and those of the call's arguments the preview takes.
-    /// It is part of asking, so it needs no scope or approval of its own, and is
-    /// neither metered nor audited.
-    fn run_preview(&mut self, named: &str, args: &Value, ctx: &Value) -> Result<Preview, OperationError> {
-        let Some(runner) = (self.runner_lookup)(named) else {
-            return Err(OperationError::failure(format!("no runner for operation \"{named}\"")));
-        };
-        let taken = js_object(get(&self.op_decl(named).unwrap_or_default(), "params"));
-        let given: Map<String, Value> = js_object(args).into_iter().filter(|(k, _)| taken.contains_key(k)).collect();
-        let result = self.run_as(runner, &Value::Object(given), ctx)?;
-        Ok(Preview { operation: named.to_string(), result })
-    }
-
-    /// The reply to an operation that did not succeed: a refusal with the code
-    /// it chose, or a failure of `what`.
-    fn operation_error(e: OperationError, what: &str) -> Reply {
-        let Some(code) = &e.code else {
-            return Self::err(500, "operation_failed", &format!("{what} threw: {}", e.message));
-        };
-        let mut refusal = Self::err(e.status, code, &e.message);
-        for (key, value) in e.extra {
-            refusal.1[key.as_str()] = value;
-        }
-        refusal
     }
 
     // -- tasks / events -----------------------------------------------------
@@ -6944,10 +6746,10 @@ fn check(failures: &mut Vec<String>, label: &str, actual: &Value, expected: &Val
     }
 }
 
-/// What the transport and approval checks are run against: one entity, and a
-/// destructive operation with and without a preview. Runners log each run in an
-/// entity of their own, so a check can say what did not run.
-fn desk(operations: Value) -> AdapterConfig {
+/// What the transport checks are run against: one entity, and operations of
+/// each kind. Runners log each run in an entity of their own, so a check can say
+/// what did not run.
+fn desk() -> AdapterConfig {
     fn logged(store: &mut Store, entry: Value) {
         let mut row = entry;
         row["id"] = json!(random_hex(8));
@@ -6960,25 +6762,6 @@ fn desk(operations: Value) -> AdapterConfig {
     fn clear_done(args: &Value, ctx: &Value, store: &mut Store) -> Result<Value, String> {
         logged(store, json!({ "op": "clear-done", "args": args, "principal": ctx["principal"] }));
         Ok(json!({ "cleared": true }))
-    }
-    /// What is done, in the tag asked for. A note named `broken`, `crashes` or
-    /// `moving` makes it refuse, panic, or answer differently each time.
-    fn list_done(args: &Value, _: &Value, store: &mut Store) -> Result<Value, OperationError> {
-        if store.get_record("notes", "broken").is_some() {
-            return Err(OperationError::new("upstream_down", "The list is not available.").status(503).with("retry", json!(true)));
-        }
-        if store.get_record("notes", "crashes").is_some() {
-            panic!("boom");
-        }
-        if store.get_record("notes", "moving").is_some() {
-            return Ok(json!({ "now": random_hex(8) }));
-        }
-        let listed = store.list_records("notes", &json!({ "sort": "id" })).map_err(|e| e.to_string())?;
-        let wanted = |r: &&Value| r["done"] == true && args.get("tag").map_or(true, |tag| &r["tag"] == tag);
-        let done = listed["items"].as_array().cloned().unwrap_or_default();
-        let done: Vec<Value> =
-            done.iter().filter(wanted).map(|r| json!({ "id": r["id"], "title": r["title"] })).collect();
-        Ok(json!({ "total": done.len(), "tasks": done }))
     }
     fn count(_: &Value, _: &Value, store: &mut Store) -> Result<Value, String> {
         logged(store, json!({ "op": "count" }));
@@ -6993,7 +6776,6 @@ fn desk(operations: Value) -> AdapterConfig {
         match name {
             "wipe" => Some(OperationRunner::from(wipe as Runner)),
             "clear-done" => Some(OperationRunner::from(clear_done as Runner)),
-            "list-done" => Some(OperationRunner::from(list_done as Runner<OperationError>)),
             "count" => Some(OperationRunner::from(count as Runner)),
             "stamp" => Some(OperationRunner::from(stamp as Runner)),
             _ => None,
@@ -7008,7 +6790,14 @@ fn desk(operations: Value) -> AdapterConfig {
             { "name": "done", "type": "boolean" },
             { "name": "tag", "type": "string" },
         ] } }),
-        operations,
+        operations: json!([
+            { "name": "wipe", "description": "Remove every note.", "destructive": true, "module": "desk",
+              "params": { "reason": { "type": "string" } } },
+            { "name": "clear-done", "destructive": true, "module": "desk", "entity": "notes", "params": {} },
+            { "name": "count", "destructive": false, "readOnly": true, "module": "desk", "params": {} },
+            { "name": "stamp", "destructive": false, "module": "desk",
+              "params": { "note": { "type": "ref", "entity": "notes", "required": true } } },
+        ]),
         store: Store::memory(json!({ "notes": [
             { "id": "a", "title": "A", "done": true, "tag": "x" },
             { "id": "b", "title": "B", "done": false, "tag": "x" },
@@ -7028,21 +6817,6 @@ fn desk(operations: Value) -> AdapterConfig {
         env: None,
         app_version: None,
     }
-}
-
-fn desk_operations() -> Value {
-    json!([
-        { "name": "wipe", "description": "Remove every note.", "destructive": true, "module": "desk",
-          "params": { "reason": { "type": "string" } } },
-        { "name": "clear-done", "destructive": true, "preview": "list-done", "module": "desk", "entity": "notes",
-          "params": { "tag": { "type": "string" }, "why": { "type": "string" } } },
-        { "name": "list-done", "destructive": false, "readOnly": true, "module": "desk",
-          "params": { "tag": { "type": "string" } } },
-        { "name": "count", "destructive": false, "readOnly": true, "module": "desk", "params": {} },
-        { "name": "stamp", "destructive": false, "module": "desk",
-          "params": { "note": { "type": "ref", "entity": "notes", "required": true } } },
-        { "name": "unbuilt", "destructive": true, "module": "desk", "params": {} },
-    ])
 }
 
 /// One request through `dispatch`, with these headers.
@@ -7099,7 +6873,7 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         app.store.all_records("ran").iter().map(|r| get_str(r, "op").to_string()).collect()
     };
     let built = |change: &dyn Fn(&mut AdapterConfig)| {
-        let mut config = desk(desk_operations());
+        let mut config = desk();
         change(&mut config);
         Adapter::new(config)
     };
@@ -7181,7 +6955,7 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         failures,
         "ten tools, pinned",
         &json!([tools.as_array().map(Vec::len), hash_secret(&js_json(tools))]),
-        &json!([10, "f6040a52cbea519561125ec50312a8a5a26fb57dadbda4240b1e719967eb5850"]),
+        &json!([10, "57673a95e3b98beabfd72bf36c03be85439f9679f22d22216c960c04d01a0f57"]),
     );
     let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spec/v0_2/mcp-tools.json");
     if let Some(spec) = std::fs::read_to_string(spec).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -7509,19 +7283,21 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
     check(
         failures,
         "MCP: a destructive operation asks first, with HTTP's key; an approval sent as a header is not one",
-        &json!([asked["_error"], asked["code"], body_of(&http_asked)["approvalKey"] == key, by_header["reason"], ran(&app).len()]),
-        &json!([true, "approval_required", true, "asked", 1]),
+        &json!([asked["_error"], asked["code"], body_of(&http_asked)["approvalKey"] == key, by_header["code"], ran(&app).len()]),
+        &json!([true, "approval_required", true, "approval_required", 1]),
     );
     check(
         failures,
         "MCP: a key for other arguments does not run it; the approved call runs, once, with the arguments as sent",
         &json!([
-            run(&mut app, json!({ "reason": "else" }), Some(&key), &[])["reason"],
+            run(&mut app, json!({ "reason": "else" }), Some(&key), &[])["code"],
             run(&mut app, spring(), Some(&key), &[])["result"],
-            run(&mut app, spring(), Some(&key), &[])["reason"],
+            run(&mut app, spring(), Some(&key), &[])["code"],
             app.store.all_records("ran").last().map(|r| json!([r["op"], r["args"], r["principal"]])),
         ]),
-        &json!(["mismatch", { "wiped": true }, "spent", ["wipe", { "reason": "spring" }, "owner"]]),
+        &json!([
+            "approval_required", { "wiped": true }, "approval_required", ["wipe", { "reason": "spring" }, "owner"],
+        ]),
     );
     let missing = tool(&mut app, "run_operation", json!({ "operation": "stamp" }), &[ADMIN]);
     check(failures, "MCP: an operation's parameters are guarded", &missing["code"], &json!("missing_required"));
@@ -7613,7 +7389,7 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
     if let Backend::Sqlite(db) = &store.backend {
         lock(db).execute_batch("DROP TABLE records").map_err(|e| e.to_string())?;
     }
-    let mut config = desk(desk_operations());
+    let mut config = desk();
     config.store = store;
     config.store.wants_seed = false;
     let mut broken = Adapter::new(config)?;
@@ -7629,326 +7405,6 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
     );
     drop(broken);
     let _ = std::fs::remove_dir_all(&tmp);
-    Ok(())
-}
-
-/// Approvals (spec/v0_2/approvals.md): what a key covers, who it works for, and
-/// when it ends. The case this exists for: an agent asks to clear what is done,
-/// the person marks one more thing done and approves, and both go. The other half
-/// matters as much: an approval survives everything that does not change what
-/// the call would do, or a busy app could never approve anything.
-fn selftest_approvals(failures: &mut Vec<String>) -> Result<(), String> {
-    fn op_as(app: &mut Adapter, token: &str, name: &str, args: Value, key: &Value) -> Value {
-        let mut headers = vec![("x-a2app-token", token)];
-        if let Some(key) = key.as_str() {
-            headers.push(("x-a2app-approval", key));
-        }
-        let answer = sent(app, "POST", &format!("/api/ops/{name}"), &headers, Some(args));
-        let mut out = body_of(&answer);
-        out["_status"] = json!(answer.status);
-        out
-    }
-    fn op(app: &mut Adapter, name: &str, args: Value, key: &Value) -> Value {
-        op_as(app, "admin-token", name, args, key)
-    }
-    fn set(app: &mut Adapter, id: &str, fields: Value) {
-        sent(app, "PATCH", &format!("/api/collections/notes/records/{id}"), &[("x-a2app-token", "admin-token")], Some(fields));
-    }
-    fn add(app: &mut Adapter, fields: Value) -> String {
-        let made = sent(app, "POST", "/api/collections/notes/records", &[("x-a2app-token", "admin-token")], Some(fields));
-        get_str(&body_of(&made), "id").to_string()
-    }
-    let ran = |app: &Adapter| app.store.all_records("ran").len();
-    let ids = |preview: &Value| -> Vec<Value> {
-        preview["tasks"].as_array().map(|a| a.iter().map(|t| t["id"].clone()).collect()).unwrap_or_default()
-    };
-    let none = Value::Null;
-
-    // Without a preview.
-    let mut app = Adapter::new(desk(desk_operations()))?;
-    let reason = || json!({ "reason": "spring" });
-    let asked = op(&mut app, "wipe", reason(), &none);
-    check(
-        failures,
-        "asking: 428, with why, and the key it always was; nothing is previewed",
-        &asked,
-        &json!({
-            "a2app": true, "ok": false, "code": "approval_required",
-            "message": "Operation \"wipe\" is destructive and requires approval.",
-            "approvalKey": approval_key("wipe", &reason()), "reason": "asked", "_status": 428,
-        }),
-    );
-    let key = asked["approvalKey"].clone();
-    set(&mut app, "b", json!({ "done": true }));
-    let first = op(&mut app, "wipe", reason(), &key);
-    let again = op(&mut app, "wipe", reason(), &key);
-    let other = op(&mut app, "wipe", json!({ "reason": "else" }), &key);
-    check(
-        failures,
-        "a change to the data does not end it; it runs once, and for no other arguments",
-        &json!([first["result"], again["reason"], again["message"], other["reason"], other["message"], ran(&app)]),
-        &json!([
-            { "wiped": true },
-            "spent", "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.",
-            "mismatch", "Approval key does not match this exact call. Nothing was run: ask again.",
-            1,
-        ]),
-    );
-    check(
-        failures,
-        "arguments are guarded before anyone is asked, and a call that cannot run asks for nothing",
-        &json!([
-            op(&mut app, "wipe", json!({ "nope": 1 }), &none)["code"],
-            op(&mut app, "unbuilt", json!({}), &none)["_status"],
-            op(&mut app, "wipe", json!({}), &json!(""))["reason"],
-        ]),
-        &json!(["unknown_field", 501, "asked"]),
-    );
-
-    // For one caller: the credential, and the principal.
-    let mut app = Adapter::new(desk(desk_operations()))?;
-    let (second, _) = app.mint_credential(OWNER, Some("two"), vec!["*".into()], 3600, None);
-    let asked = op(&mut app, "wipe", json!({}), &none)["approvalKey"].clone();
-    let borrowed = op_as(&mut app, &second, "wipe", json!({}), &asked);
-    let own = op(&mut app, "wipe", json!({}), &asked);
-    let theirs = op_as(&mut app, &second, "wipe", json!({}), &borrowed["approvalKey"]);
-    check(
-        failures,
-        "another credential's key does not run it, the one that asked still can, and the other was given its own",
-        &json!([borrowed["_status"], borrowed["reason"], own["result"], theirs["result"], ran(&app)]),
-        &json!([428, "spent", { "wiped": true }, { "wiped": true }, 2]),
-    );
-    let as_mia = json!({ "credentialId": "cred_local", "principal": "usr_mia" });
-    let held = json!({ "credentialId": "cred_local", "principal": OWNER });
-    judge_approval(&mut app.store, "wipe", &json!({}), &held, None, None);
-    let theirs = judge_approval(&mut app.store, "wipe", &json!({}), &as_mia, Some(&approval_key("wipe", &json!({}))), None);
-    check(failures, "…nor another principal's", &json!(theirs.map(|(_, extra)| extra[1].1.clone())), &json!("spent"));
-
-    // A refusal is not a dead end: it carries a key that works.
-    let asked = op(&mut app, "wipe", json!({}), &none)["approvalKey"].clone();
-    for (entry, _) in app.store.rows("approvals") {
-        app.store.put_row("approvals", &entry, &json!({ "expiresAt": epoch_ms_now() - 1 }));
-    }
-    let late = op(&mut app, "wipe", json!({}), &asked);
-    let retried = op(&mut app, "wipe", json!({}), &late["approvalKey"]);
-    let junk = op(&mut app, "wipe", json!({}), &json!("nope"));
-    check(
-        failures,
-        "a key expires, and one that is not a key is refused: each with one that works",
-        &json!([late["reason"], retried["result"], junk["reason"], op(&mut app, "wipe", json!({}), &junk["approvalKey"])["result"]]),
-        &json!(["spent", { "wiped": true }, "mismatch", { "wiped": true }]),
-    );
-
-    // Across a restart, for the same data.
-    let tmp = std::env::temp_dir().join(format!("a2app-selftest-{}", random_hex(8)));
-    let db_path = tmp.join("db.sqlite");
-    let restarted = |path: &Path| -> Result<Adapter, String> {
-        let mut config = desk(desk_operations());
-        config.store = Store::sqlite(path, config.store.seed)?;
-        Adapter::new(config)
-    };
-    let asked = op(&mut restarted(&db_path)?, "clear-done", json!({}), &none)["approvalKey"].clone();
-    let after = op(&mut restarted(&db_path)?, "clear-done", json!({}), &asked);
-    check(failures, "a key outlives a restart", &after["result"], &json!({ "cleared": true }));
-    let _ = std::fs::remove_dir_all(&tmp);
-
-    // With a preview.
-    let mut app = Adapter::new(desk(desk_operations()))?;
-    let (narrow, _) = app.mint_credential(OWNER, Some("three"), vec!["op:clear-done".into()], 3600, None);
-    let tidy = || json!({ "why": "tidy" });
-    let asked = op(&mut app, "clear-done", tidy(), &none);
-    check(
-        failures,
-        "the 428 says what it would do, and the key covers it",
-        &json!([
-            asked["_status"], asked["reason"], asked["message"], asked["preview"], asked["previewOperation"],
-            asked.get("previewOmitted"), asked["approvalKey"] != json!(approval_key("clear-done", &tidy())),
-        ]),
-        &json!([
-            428, "asked", "Operation \"clear-done\" is destructive and requires approval. What it would do is in `preview`.",
-            { "total": 1, "tasks": [{ "id": "a", "title": "A" }] }, "list-done", null, true,
-        ]),
-    );
-    check(
-        failures,
-        "…as the reference's key: sha256 of the RFC 8785 call and preview",
-        &json!(hash_secret(&stable_json(&json!({
-            "operation": "clear-done", "args": { "why": "tidy" }, "preview": { "total": 1, "tasks": [{ "id": "a", "title": "A" }] },
-        })))),
-        &asked["approvalKey"],
-    );
-    // The case this exists for.
-    set(&mut app, "b", json!({ "done": true }));
-    let changed = op(&mut app, "clear-done", tidy(), &asked["approvalKey"]);
-    set(&mut app, "b", json!({ "done": false }));
-    let back = op(&mut app, "clear-done", tidy(), &asked["approvalKey"]);
-    check(
-        failures,
-        "one more done: nothing runs, and the new list is shown with another key; the old one is spent",
-        &json!([
-            changed["_status"], changed["reason"], changed["message"], ids(&changed["preview"]), ran(&app),
-            changed["approvalKey"] != asked["approvalKey"], back["reason"],
-        ]),
-        &json!([
-            428, "changed",
-            "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.",
-            ["a", "b"], 0, true, "spent",
-        ]),
-    );
-    // Everything that does not change what it would do leaves it standing.
-    let standing = op(&mut app, "clear-done", tidy(), &none)["approvalKey"].clone();
-    set(&mut app, "c", json!({ "title": "renamed, not done" }));
-    add(&mut app, json!({ "title": "new, not done" }));
-    op(&mut app, "wipe", json!({}), &none);
-    let cleared = op(&mut app, "clear-done", tidy(), &standing);
-    let last = app.store.all_records("ran").last().map(|r| json!([r["op"], r["args"], r["principal"]]));
-    check(
-        failures,
-        "unrelated writes do not end an approval, and the call runs as its caller with its own arguments",
-        &json!([cleared["result"], last]),
-        &json!([{ "cleared": true }, ["clear-done", { "why": "tidy" }, "owner"]]),
-    );
-    let named = op(&mut app, "clear-done", json!({}), &none)["approvalKey"].clone();
-    set(&mut app, "a", json!({ "title": "A, edited" }));
-    let edited = op(&mut app, "clear-done", json!({}), &named);
-    check(failures, "a listed record that changes does", &edited["reason"], &json!("changed"));
-    // The preview takes the call's own arguments, and nothing else.
-    let in_x = || json!({ "tag": "x", "why": "tidy" });
-    let tagged = op(&mut app, "clear-done", in_x(), &none);
-    set(&mut app, "c", json!({ "done": true }));
-    let outside = op(&mut app, "clear-done", in_x(), &tagged["approvalKey"]);
-    let for_x = op(&mut app, "clear-done", in_x(), &none)["approvalKey"].clone();
-    let for_y = op(&mut app, "clear-done", json!({ "tag": "y" }), &for_x);
-    let scoped = op_as(&mut app, &narrow, "clear-done", in_x(), &none);
-    let alone = op_as(&mut app, &narrow, "list-done", json!({}), &none);
-    check(
-        failures,
-        "the preview takes the call's arguments, so a change outside them does not end it; its own scope is not asked for",
-        &json!([ids(&tagged["preview"]), outside["result"], for_y["reason"], ids(&scoped["preview"]), alone["code"]]),
-        &json!([["a"], { "cleared": true }, "mismatch", ["a"], "insufficient_scope"]),
-    );
-    check(
-        failures,
-        "asking is not an audited run of the preview",
-        &json!(app.store.audit_tail(1000).iter().filter(|e| e["target"] == "op:list-done").count()),
-        &json!(0),
-    );
-
-    // What is shown, and what is kept.
-    let mut big = Adapter::new(desk(desk_operations()))?;
-    for n in 0..200 {
-        big.store.put_record("notes", json!({ "id": format!("t{n:03}"), "title": format!("Note number {n}"), "done": true }));
-    }
-    let asked = op(&mut big, "clear-done", json!({}), &none);
-    let shown = ids(&asked["preview"]).len();
-    set(&mut big, "t199", json!({ "title": "changed past the cut" }));
-    let past = op(&mut big, "clear-done", json!({}), &asked["approvalKey"]);
-    check(
-        failures,
-        "a long preview is cut to the describe budget, saying how much was, and the key covers what was cut too",
-        &json!([
-            js_len(&js_json(&asked["preview"])) <= DESCRIBE_BUDGET_CHARS, asked["preview"]["total"], shown > 10,
-            json!(shown + asked["previewOmitted"].as_u64().unwrap_or(0) as usize), past["reason"],
-        ]),
-        &json!([true, 201, true, 201, "changed"]),
-    );
-    let many: Vec<Value> = (0..400).map(|i| json!({ "id": format!("t{i:03}") })).collect();
-    let (kept, omitted) = fit_preview(&json!(many), 2000);
-    let (lists, dropped) = fit_preview(&json!({ "few": [1], "many": many, "n": 1 }), 2000);
-    check(
-        failures,
-        "fitPreview: an array, the longest list of an object, what can't be cut, and what fits",
-        &json!([
-            kept.as_array().map(|a| a.len() + omitted), js_len(&js_json(&kept)) <= 2000,
-            lists["few"], lists["n"], lists["many"].as_array().map(|a| a.len() + dropped), dropped > 0,
-            fit_preview(&json!({ "text": "x".repeat(5000) }), 2000).0, fit_preview(&json!("x".repeat(5000)), 2000).1,
-            fit_preview(&json!({ "text": "x".repeat(5000), "list": [1] }), 2000).1, fit_preview(&json!({ "a": [1] }), 2000),
-        ]),
-        &json!([400, true, [1], 1, 400, true, null, 1, 1, [{ "a": [1] }, 0]]),
-    );
-    add(&mut big, json!({ "title": "x" }));
-    big.store.put_record("notes", json!({ "id": "moving", "title": "m" }));
-    let moving = op(&mut big, "clear-done", json!({}), &none)["approvalKey"].clone();
-    let moved = op(&mut big, "clear-done", json!({}), &moving);
-    check(failures, "a preview that moves by itself never matches, and never runs", &moved["reason"], &json!("changed"));
-
-    // A preview that fails refuses the call with its own error.
-    let mut app = Adapter::new(desk(desk_operations()))?;
-    app.store.put_record("notes", json!({ "id": "broken", "title": "x" }));
-    let refused = op(&mut app, "clear-done", json!({}), &none);
-    app.store.delete_record("notes", "broken");
-    app.store.put_record("notes", json!({ "id": "crashes", "title": "x" }));
-    let quiet = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let crashed = op(&mut app, "clear-done", json!({}), &none);
-    std::panic::set_hook(quiet);
-    check(
-        failures,
-        "a preview that fails refuses the call with its own error, and so does one that crashes",
-        &json!([
-            refused["_status"], refused["code"], refused["retry"], refused.get("approvalKey"),
-            crashed["_status"], crashed["code"], crashed["message"], ran(&app),
-        ]),
-        &json!([503, "upstream_down", true, null, 500, "operation_failed", "The preview of \"clear-done\" threw: boom", 0]),
-    );
-
-    // The declaration: published, fingerprinted, and held to its rules.
-    let described = body_of(&sent(&mut app, "GET", "/api/_a2app/describe/desk/notes", &[("x-a2app-token", "admin-token")], None));
-    check(failures, "describe publishes the preview", &described["operations"][0]["preview"], &json!("list-done"));
-    let with = json!([{ "name": "clear-done", "module": "planning", "destructive": true, "preview": "list-done", "entity": "tasks",
-                        "params": { "tag": { "type": "string" } } }]);
-    check(
-        failures,
-        "a preview is part of schemaVersion, where the reference puts it",
-        &json!([operation_print(&with[0]), schema_fingerprint(&json!({}), Some(&with))]),
-        &json!(["clear-done:d:mod=planning:on=tasks:preview=list-done:params={\"tag\":{\"type\":\"string\"}}", "sv_f97cf9d1"]),
-    );
-    let changed = |changes: Value| -> String {
-        let mut operations = desk_operations();
-        for o in operations.as_array_mut().into_iter().flatten() {
-            for (k, v) in changes.get(get_str(o, "name")).and_then(Value::as_object).cloned().unwrap_or_default() {
-                o[k.as_str()] = v;
-            }
-        }
-        Adapter::new(desk(operations)).err().unwrap_or_default().lines().skip(1).map(str::trim).collect::<Vec<_>>().join(" ")
-    };
-    let said = "- operation clear-done: preview";
-    for (why, changes, says) in [
-        ("it is not declared", json!({ "clear-done": { "preview": "nope" } }), format!("{said} names \"nope\", which is not declared")),
-        (
-            "it changes things",
-            json!({ "list-done": { "readOnly": false } }),
-            format!("{said} names \"list-done\", which must be readOnly and not destructive"),
-        ),
-        (
-            "it is not a name",
-            json!({ "clear-done": { "preview": { "path": "x" } } }),
-            format!("{said} is the name of a read-only operation, got {{\"path\":\"x\"}}"),
-        ),
-        ("it is null", json!({ "clear-done": { "preview": null } }), format!("{said} is the name of a read-only operation, got null")),
-        (
-            "nothing is destroyed",
-            json!({ "count": { "preview": "list-done", "params": { "tag": { "type": "string" } } } }),
-            "- operation count: preview is for a destructive operation: nothing else is approved".to_string(),
-        ),
-        (
-            "it takes what the call does not",
-            json!({ "list-done": { "params": { "since": { "type": "datetime" } } } }),
-            format!("{said} \"list-done\" takes \"since\", which clear-done does not"),
-        ),
-        (
-            "it takes it as something else",
-            json!({ "list-done": { "params": { "tag": { "type": "number" } } } }),
-            format!("{said} \"list-done\" takes \"tag\" as number, clear-done as string"),
-        ),
-        (
-            "it requires what the call leaves out",
-            json!({ "list-done": { "params": { "tag": { "type": "string", "required": true } } } }),
-            format!("{said} \"list-done\" requires \"tag\", which clear-done leaves optional"),
-        ),
-    ] {
-        check(failures, &format!("an app does not start when {why}"), &json!(changed(changes)), &json!(says));
-    }
     Ok(())
 }
 
@@ -9377,14 +8833,9 @@ pub fn selftest() -> i32 {
         &json!([5000, 4, "5003", "5003", 5000]),
     );
 
-    // 23. Transports and MCP; 24. approvals and previews.
-    for (what, run) in [
-        ("transports", selftest_transports as fn(&mut Vec<String>) -> Result<(), String>),
-        ("approvals", selftest_approvals),
-    ] {
-        if let Err(e) = run(&mut failures) {
-            failures.push(format!("the {what} checks errored: {e}"));
-        }
+    // 23. Transports and MCP.
+    if let Err(e) = selftest_transports(&mut failures) {
+        failures.push(format!("the transports checks errored: {e}"));
     }
 
     if !failures.is_empty() {
@@ -9398,7 +8849,7 @@ pub fn selftest() -> i32 {
          ownedBy and capability declarations, the runner's caller, JavaScript numbers, the reference's guard \
          vectors, fingerprint, approval keys and blocked reasons, device sign-in confirmation and loopback, \
          operation guard, typed errors, runner panics, idempotency, dataVersion, rate-limit audit, viewers, \
-         restart persistence, the event ring, transports and the app named, MCP, approvals and previews)"
+         restart persistence, the event ring, transports and the app named, MCP)"
     );
     0
 }

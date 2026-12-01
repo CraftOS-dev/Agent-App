@@ -261,7 +261,10 @@ Each declaration carries four things beyond its name:
 - `appliesWhen` — an optional condition over the record's own fields deciding
   whether it is available on a given record, e.g.
   `{ "field": "status", "ne": "done" }`. The adapter evaluates it and derives the
-  "blocked" reason from it. Comparisons only (`eq`, `ne`, `in`, `notIn`,
+  "blocked" reason from it, and refuses an agent's call on a record it does not
+  hold for (`operation_blocked`) on every transport, as long as one required `ref`
+  param names that record. Your own page is not refused: hide or disable the button
+  there. Comparisons only (`eq`, `ne`, `in`, `notIn`,
   `isBlank`, composed with `all`/`any`/`not`) — never a natural-language rule.
 
 **Flags:** mark data-deleting operations `"destructive": true` (they require

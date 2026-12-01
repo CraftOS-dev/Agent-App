@@ -81,6 +81,7 @@ pub const ERR_MISSING_REQUIRED: &str = "missing_required";
 pub const ERR_INVALID_FILTER: &str = "invalid_filter";
 pub const ERR_NOT_STORED: &str = "not_stored";
 pub const ERR_DUPLICATE_REQUEST: &str = "duplicate_request";
+pub const ERR_OPERATION_BLOCKED: &str = "operation_blocked";
 pub const ERR_APPROVAL_REQUIRED: &str = "approval_required";
 pub const ERR_INSUFFICIENT_SCOPE: &str = "insufficient_scope";
 pub const ERR_AMBIGUOUS_REF: &str = "ambiguous_ref";
@@ -5731,6 +5732,40 @@ impl Adapter {
         Value::Array(fields.collect())
     }
 
+    /// Why this call is refused by its operation's `appliesWhen`, with the
+    /// record's id, or None.
+    ///
+    /// The record is the one the operation's target parameter names; an operation
+    /// that names no one record is not held to it, and a record the caller cannot
+    /// see is the runner's to answer. Nor is the app's own page: what a person may
+    /// press there is the page's to decide. The reason reads the record's values,
+    /// so only a caller who may read it is told.
+    fn blocked_here(
+        &mut self,
+        decl: &Value,
+        args: &Value,
+        ctx: &Value,
+        headers: &HashMap<String, String>,
+    ) -> Option<(String, String)> {
+        let when = get(decl, "appliesWhen");
+        let entity = get(decl, "entity").as_str()?.to_string();
+        if !truthy(when) || ["ui", "session"].contains(&get_str(ctx, "credentialId")) {
+            return None;
+        }
+        let d = get(&self.entity_defs, &entity).clone();
+        let target = Self::target_param_of(decl, &entity)?;
+        let record_id = get(args, &target).as_str().filter(|id| !id.is_empty())?.to_string();
+        let record = self.store.get_record(&entity, &record_id).filter(|r| self.visible(&d, ctx, r))?;
+        let fields = Value::Array(Self::readable_fields(&d));
+        if evaluate_predicate(when, &record, &fields) {
+            return None;
+        }
+        if !self.access_for(headers).read(&entity) {
+            return Some((record_id, "its condition does not hold".to_string()));
+        }
+        Some((record_id, explain_predicate(when, &record, &fields)))
+    }
+
     fn handle_operation(&mut self, headers: &HashMap<String, String>, name: &str, args: &Value) -> Reply {
         if let Some(limited) = self.rate_gate(headers, "ops") {
             return limited;
@@ -5776,6 +5811,20 @@ impl Adapter {
                 &format!("This app declares \"{name}\" but implements no operation runner."),
             );
         };
+
+        // Whether it applies to its record now, as the record's screen says: a
+        // caller over any transport gets the one answer. After the replay check,
+        // so a repeated call that already ran is told that; before approval, so
+        // nobody is asked to approve what cannot run.
+        if let Some((record_id, why)) = self.blocked_here(&decl, args, &ctx, headers) {
+            self.audit(Some(&ctx), &target, Some(&record_id), false, Some(ERR_OPERATION_BLOCKED));
+            return Self::err_with(
+                409,
+                ERR_OPERATION_BLOCKED,
+                &format!("\"{name}\" is not available on this record: {why}"),
+                &[("operation", json!(name)), ("record", json!(record_id))],
+            );
+        }
 
         // Approval: a destructive op needs the key for this exact call, and for
         // what the app says the call would do now.

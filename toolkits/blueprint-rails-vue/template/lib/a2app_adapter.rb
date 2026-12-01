@@ -530,6 +530,7 @@ module A2appAdapter
     "MISSING_REQUIRED" => "missing_required",
     "NOT_STORED" => "not_stored",
     "DUPLICATE_REQUEST" => "duplicate_request",
+    "OPERATION_BLOCKED" => "operation_blocked",
     "APPROVAL_REQUIRED" => "approval_required",
     "INSUFFICIENT_SCOPE" => "insufficient_scope",
     "AMBIGUOUS_REF" => "ambiguous_ref",
@@ -4117,6 +4118,29 @@ module A2appAdapter
       end
     end
 
+    # Why this call is refused by its operation's `appliesWhen`, as [record id,
+    # reason], or nil.
+    #
+    # The record is the one the operation's target parameter names; an operation
+    # that names no one record is not held to it, and a record the caller cannot
+    # see is the runner's to answer. Nor is the app's own page: what a person may
+    # press there is the page's to decide. The reason reads the record's values,
+    # so only a caller who may read it is told.
+    def blocked_here(decl, args, ctx, headers)
+      when_p = decl["appliesWhen"]
+      entity = decl["entity"]
+      return nil if !when_p || !entity || %w[ui session].include?(ctx["credentialId"])
+      d = @entity_defs[entity]
+      target = target_param_of(decl, entity)
+      record_id = target && args[target]
+      return nil if d.nil? || !record_id.is_a?(String) || record_id.empty?
+      record = visible(d, ctx, @store.get_record(entity, record_id))
+      fields = readable_fields(d)
+      return nil if record.nil? || evaluate_predicate(when_p, record, fields)
+      [record_id, access_for(headers)["read"].call(entity) ? explain_predicate(when_p, record, fields) : "its condition does not hold"]
+    end
+    private :blocked_here
+
     def handle_operation(headers, name, raw_args)
       limited = rate_gate(headers, "ops")
       return limited if limited
@@ -4150,6 +4174,17 @@ module A2appAdapter
       runner = @runners[name]
       unless runner
         return err(501, "not_implemented", "This app declares \"#{name}\" but implements no operation runner.")
+      end
+
+      # Whether it applies to its record now, as the record's screen says: a
+      # caller over any transport gets the one answer. After the replay check, so
+      # a repeated call that already ran is told that; before approval, so nobody
+      # is asked to approve what cannot run.
+      record_id, why = blocked_here(decl, args, ctx, headers)
+      if why
+        write_audit(ctx, "op:#{name}", record_id, "rejected", ERROR_CODES["OPERATION_BLOCKED"])
+        return err(409, ERROR_CODES["OPERATION_BLOCKED"], "\"#{name}\" is not available on this record: #{why}",
+                   "operation" => name, "record" => record_id)
       end
 
       # Approval: a destructive call needs the key for this exact call, and for

@@ -28,6 +28,8 @@ import {
   buildRelation,
   buildRoot,
   modelProblems,
+  operationBlocked,
+  targetParamOf,
   FULL_ACCESS,
   NO_ACCESS,
   type Access,
@@ -1154,6 +1156,37 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
 
 
 
+  /**
+   * Why this call is refused by its operation's `appliesWhen`, or null.
+   *
+   * The record is the one the operation's target parameter names, which is how a
+   * record's screen offers it; an operation that names no one record is not held
+   * to it, and a record the caller cannot see is the runner's to answer. The app's
+   * own page is not held to it either: what a person may press there is the
+   * page's to decide, and a page built before this still works.
+   *
+   * The reason reads the record's values, so only a caller who may read it is
+   * told; the rest are told that it does not apply.
+   */
+  async function blockedHere(
+    decl: OperationDecl,
+    args: Record<string, unknown>,
+    ctx: CallContext,
+    req: A2AppRequest,
+  ): Promise<{ record: string; message: string } | null> {
+    if (decl.appliesWhen === undefined || decl.entity === undefined) return null;
+    if (ctx.credentialId === "ui" || ctx.credentialId === "session") return null;
+    const def = binding.entities()[decl.entity];
+    const target = targetParamOf(decl, decl.entity);
+    const id = target === null ? undefined : args[target];
+    if (!def || typeof id !== "string" || id === "") return null;
+    const record = visible(def, ctx, await binding.getRecord(decl.entity, id));
+    const reason = record === null ? null : operationBlocked(decl, def, record);
+    if (reason === null) return null;
+    const why = accessFor(req).canRead(decl.entity) ? reason : "its condition does not hold";
+    return { record: id, message: `"${decl.name}" is not available on this record: ${why}` };
+  }
+
   async function handleOperation(req: A2AppRequest, name: string): Promise<A2AppReply> {
     const limited = rateGate(req, "ops");
     if (limited) return limited;
@@ -1192,6 +1225,16 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
 
     if (!binding.runOperation) {
       return err(501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
+    }
+
+    // Whether it applies to its record now, as the record's screen says: a
+    // caller over any transport gets the one answer. After the replay check, so
+    // a repeated call that already ran is told that and not that it is blocked;
+    // before approval, so nobody is asked to approve what cannot run.
+    const blocked = await blockedHere(decl, args, ctx, req);
+    if (blocked) {
+      writeAudit(ctx, `op:${name}`, blocked.record, "rejected", ERROR_CODES.OPERATION_BLOCKED);
+      return err(409, ERROR_CODES.OPERATION_BLOCKED, blocked.message, { operation: name, record: blocked.record });
     }
 
     // Approval: a destructive op needs the key for this exact call, and for what

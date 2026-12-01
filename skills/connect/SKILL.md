@@ -295,6 +295,7 @@ nothing else: the credential says who you act for.
 | `403` | `forbidden_origin` | the request carried a browser origin the app does not accept | not yours to route around |
 | `403` | `forbidden_host` | the app does not answer to the hostname you reached it by | nothing — the owner sets `A2APP_PUBLIC_URL` |
 | `409` | `app_mismatch` | another app now answers at this address | stop; tell the person |
+| `409` | `operation_blocked` | the operation does not apply to that record as it is now; `message` says why | not yours to route around: tell the person |
 
 Telling these apart is what keeps a retry from being aimed at the wrong gate: a
 missing scope is a conversation with the person, a missing credential is step 39,

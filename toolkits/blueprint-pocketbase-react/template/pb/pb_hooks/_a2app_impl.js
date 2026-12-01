@@ -434,14 +434,9 @@ function describe(e, segments) {
       const row = { name: o.name, available: true };
       if (o.destructive) row.destructive = true;
       // The parameter that receives THIS record when the operation is invoked
-      // at its path: the one required `ref` to this entity. With none, or more
-      // than one, nothing is named and the caller passes it explicitly — the
-      // framework never guesses which record an operation meant.
-      const targets = Object.keys(o.params || {}).filter((p) => {
-        const decl = o.params[p] || {};
-        return decl.type === "ref" && decl.entity === name && decl.required === true;
-      });
-      if (targets.length === 1) row.targetParam = targets[0];
+      // at its path; without one, the caller passes it explicitly.
+      const target = targetParamOf(o, name);
+      if (target !== null) row.targetParam = target;
       if (o.appliesWhen && !rules.evaluatePredicate(o.appliesWhen, values, def)) {
         row.available = false;
         row.blocked = rules.explainPredicate(o.appliesWhen, values, def);
@@ -521,15 +516,6 @@ function describe(e, segments) {
     return out;
   }
 
-  /** A record as a plain value bag, so predicates read the same shape on every
-   *  stack. Only declared fields are read: a describe level must never become a
-   *  second, unguarded route to data the data API would have gated. */
-  function plainRecord(record, def) {
-    const out = { id: record.id };
-    for (let i = 0; i < def.length; i++) out[def[i].name] = record.get(def[i].name);
-    return out;
-  }
-
   function conventions() {
     return {
       writes: "Prefer a declared operation over a raw write where one exists.",
@@ -538,50 +524,60 @@ function describe(e, segments) {
       honesty: "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
     };
   }
+}
 
-  function mapFields(col) {
-    const out = [];
-    const names = col.fields.fieldNames();
-    const byName = col.fields.asMap();
-    for (let j = 0; j < names.length; j++) {
-      const f = byName[names[j]];
-      if (f.system) continue; // id/created/updated are not protocol fields
-      const nf = { name: f.name, type: protocolType(f) };
-      if (f.required) nf.required = true;
-      if (f.type() === "select" && f.values) nf.values = f.values;
-      if (f.type() === "relation" && f.collectionId) {
-        nf.entity = collectionNameOf(f.collectionId);
-      }
-      if (isDayKeyField(f)) nf.dayKey = true;
-      out.push(nf);
+/** A record as a plain value bag, so predicates read the same shape on every
+ *  stack. Only declared fields are read: a describe level must never become a
+ *  second, unguarded route to data the data API would have gated. */
+function plainRecord(record, def) {
+  const out = { id: record.id };
+  for (let i = 0; i < def.length; i++) out[def[i].name] = record.get(def[i].name);
+  return out;
+}
+
+/** A collection's fields in the protocol's vocabulary, as describe publishes them. */
+function mapFields(col) {
+  const out = [];
+  const names = col.fields.fieldNames();
+  const byName = col.fields.asMap();
+  for (let j = 0; j < names.length; j++) {
+    const f = byName[names[j]];
+    if (f.system) continue; // id/created/updated are not protocol fields
+    const nf = { name: f.name, type: protocolType(f) };
+    if (f.required) nf.required = true;
+    if (f.type() === "select" && f.values) nf.values = f.values;
+    if (f.type() === "relation" && f.collectionId) {
+      nf.entity = collectionNameOf(f.collectionId);
     }
-    return out;
+    if (isDayKeyField(f)) nf.dayKey = true;
+    out.push(nf);
   }
-  function collectionNameOf(id) {
-    try {
-      return $app.findCollectionByNameOrId(id).name;
-    } catch (_e) {
-      return undefined;
-    }
+  return out;
+}
+function collectionNameOf(id) {
+  try {
+    return $app.findCollectionByNameOrId(id).name;
+  } catch (_e) {
+    return undefined;
   }
-  function protocolType(f) {
-    switch (f.type()) {
-      case "number": return "number";
-      case "bool": return "boolean";
-      case "date": return "datetime";
-      case "json": return "json";
-      case "file": return "binary";
-      case "select": return f.maxSelect && f.maxSelect > 1 ? "list<enum>" : "enum";
-      case "relation": return f.maxSelect && f.maxSelect > 1 ? "list<ref>" : "ref";
-      default: return "string";
-    }
+}
+function protocolType(f) {
+  switch (f.type()) {
+    case "number": return "number";
+    case "bool": return "boolean";
+    case "date": return "datetime";
+    case "json": return "json";
+    case "file": return "binary";
+    case "select": return f.maxSelect && f.maxSelect > 1 ? "list<enum>" : "enum";
+    case "relation": return f.maxSelect && f.maxSelect > 1 ? "list<ref>" : "ref";
+    default: return "string";
   }
-  function isDayKeyField(f) {
-    if (f.type() !== "text") return false;
-    const max = f.max || 0;
-    if (max <= 0 || max > 12) return false;
-    return /^(due|day|date)$|_(date|day)$/i.test(f.name);
-  }
+}
+function isDayKeyField(f) {
+  if (f.type() !== "text") return false;
+  const max = f.max || 0;
+  if (max <= 0 || max > 12) return false;
+  return /^(due|day|date)$|_(date|day)$/i.test(f.name);
 }
 
 /* ----------------------------------------------------------------- guard */
@@ -1828,6 +1824,16 @@ function runOperation(e, name) {
   const manifest = readManifest();
   const env = { events: code.events, appId: manifest && manifest.id ? String(manifest.id) : "" };
 
+  // Whether it applies to its record now, as the record's screen says: a caller
+  // over any transport gets the one answer. After the replay check, so a repeated
+  // call that already ran is told that; before approval, so nobody is asked to
+  // approve what cannot run.
+  const blocked = blockedHere(e, decl, args, ctx, code);
+  if (blocked !== null) {
+    const why = `"${name}" is not available on this record: ${blocked.why}`;
+    return fail(e, 409, "operation_blocked", why, { operation: name, record: blocked.record });
+  }
+
   // Approval: a destructive operation needs the key for this exact call, and for
   // what the app says the call would do now.
   if (decl.destructive) {
@@ -1880,6 +1886,50 @@ function runOperation(e, name) {
   if (duplicate) return duplicateRequest(e, name);
   if (thrown !== null) return runnerFailed(e, thrown, `Operation "${name}" threw`);
   return e.json(200, { a2app: true, ok: true, operation: name, result: rules.plainJson(result) });
+}
+
+/**
+ * Why this call is refused by its operation's `appliesWhen`, with the record's
+ * id, or null.
+ *
+ * The record is the one the operation's target parameter names; an operation that
+ * names no one record is not held to it, and a record the caller cannot see is
+ * the runner's to answer. Nor is the app's own page: what a person may press
+ * there is the page's to decide. The reason reads the record's values, so only a
+ * caller who may read it is told.
+ */
+function blockedHere(e, decl, args, ctx, code) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  if (!decl.appliesWhen || !decl.entity || ctx.credentialId === "ui" || ctx.credentialId === "session") return null;
+  const target = targetParamOf(decl, decl.entity);
+  const id = target === null ? undefined : args[target];
+  if (typeof id !== "string" || id === "") return null;
+  let record;
+  let def;
+  try {
+    const col = $app.findCollectionByNameOrId(decl.entity);
+    def = rules.markReadOnly(mapFields(col), readOnlyDeclared()[col.name]);
+    record = $app.findRecordById(decl.entity, id);
+  } catch (_e) {
+    return null;
+  }
+  const ownerField = code.ownedBy[decl.entity];
+  if (ownerField && isMultiUser() && ctx.role !== "owner" && record.getString(ownerField) !== ctx.principal) return null;
+  const values = plainRecord(record, def);
+  if (rules.evaluatePredicate(decl.appliesWhen, values, def)) return null;
+  const held = resolve(e, false, accessEnv()).held || [];
+  const readable = held === "anonymous" || held.indexOf(`data:${decl.entity}:read`) !== -1;
+  return { record: id, why: readable ? rules.explainPredicate(decl.appliesWhen, values, def) : "its condition does not hold" };
+}
+
+/** The parameter that takes THIS record: the one required `ref` to this entity.
+ *  With none, or more than one, nothing is named, and nothing is guessed. */
+function targetParamOf(o, entity) {
+  const targets = Object.keys(o.params || {}).filter((p) => {
+    const decl = o.params[p] || {};
+    return decl.type === "ref" && decl.entity === entity && decl.required === true;
+  });
+  return targets.length === 1 ? targets[0] : null;
 }
 
 /** What a runner is handed, inside its transaction. */

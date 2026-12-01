@@ -57,6 +57,7 @@ ERROR_CODES = {
     "MISSING_REQUIRED": "missing_required",
     "NOT_STORED": "not_stored",
     "DUPLICATE_REQUEST": "duplicate_request",
+    "OPERATION_BLOCKED": "operation_blocked",
     "APPROVAL_REQUIRED": "approval_required",
     "INSUFFICIENT_SCOPE": "insufficient_scope",
     "AMBIGUOUS_REF": "ambiguous_ref",
@@ -3947,6 +3948,31 @@ class Adapter:
             out.append(field)
         return out
 
+    def _blocked_here(self, decl: dict, args: dict, ctx: dict, headers: dict) -> Optional[tuple]:
+        """Why this call is refused by its operation's `appliesWhen`, as
+        (record id, reason), or None.
+
+        The record is the one the operation's target parameter names; an
+        operation that names no one record is not held to it, and a record the
+        caller cannot see is the runner's to answer. Nor is the app's own page:
+        what a person may press there is the page's to decide. The reason reads
+        the record's values, so only a caller who may read it is told.
+        """
+        when, entity = decl.get("appliesWhen"), decl.get("entity")
+        if not when or not entity or ctx["credentialId"] in ("ui", "session"):
+            return None
+        d = self.entity_defs.get(entity)
+        target = self._target_param(decl, entity)
+        record_id = args.get(target) if target is not None else None
+        if not d or not isinstance(record_id, str) or record_id == "":
+            return None
+        record = self._visible(d, ctx, self.store.get_record(entity, record_id))
+        fields = self._readable_fields(d)
+        if record is None or evaluate_predicate(when, record, fields):
+            return None
+        readable = self._access_for(headers)["read"](entity)
+        return record_id, explain_predicate(when, record, fields) if readable else "its condition does not hold"
+
     def _handle_operation(self, headers, name, body):
         limited = self._rate_gate(headers, "ops")
         if limited:
@@ -3978,6 +4004,16 @@ class Adapter:
         runner = self.runners.get(name)
         if not runner:
             return self._err(501, "not_implemented", f'This app declares "{name}" but implements no operation runner.')
+
+        # Whether it applies to its record now, as the record's screen says: a
+        # caller over any transport gets the one answer. After the replay check,
+        # so a repeated call that already ran is told that; before approval, so
+        # nobody is asked to approve what cannot run.
+        blocked = self._blocked_here(decl, args, ctx, headers)
+        if blocked is not None:
+            record_id, why = blocked
+            self._audit(ctx, f"op:{name}", record_id, "rejected", ERROR_CODES["OPERATION_BLOCKED"])
+            return self._err(409, ERROR_CODES["OPERATION_BLOCKED"], f'"{name}" is not available on this record: {why}', operation=name, record=record_id)
 
         # Approval: a destructive op needs the key for this exact call, and for
         # what the app says the call would do now.

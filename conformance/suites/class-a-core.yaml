@@ -388,6 +388,40 @@ checks:
         violations.0.field: bogus
       len: { violations: 1 }
 
+  # --- Applicability: what a record's screen says, its operation is held to ---
+  - name: a card that is not done
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: To finish } }
+    expect:
+      status: 200
+      save: { toFinish: id }
+
+  - name: an operation that applies runs
+    request: { method: POST, path: /api/ops/finish-card, token: full, headers: { idempotency-key: finish-1 }, body: { card: "${toFinish}" } }
+    expect:
+      status: 200
+      match: { ok: true }
+
+  - name: the card is done now
+    request: { method: PATCH, path: "/api/collections/cards/records/${toFinish}", token: full, body: { done: true } }
+    expect: { status: 200 }
+
+  - name: so it is refused, with the reason the record's screen gives
+    request: { method: POST, path: /api/ops/finish-card, token: full, body: { card: "${toFinish}" } }
+    expect:
+      status: 409
+      match: { a2app: true, ok: false, code: operation_blocked, operation: finish-card, record: "${toFinish}" }
+      contains: done
+
+  - name: a repeat of the call that ran is told that, not that it is blocked
+    request: { method: POST, path: /api/ops/finish-card, token: full, headers: { idempotency-key: finish-1 }, body: { card: "${toFinish}" } }
+    expect:
+      status: 409
+      match: { code: duplicate_request }
+
+  - name: a record that is not there is the operation's own to answer
+    request: { method: POST, path: /api/ops/finish-card, token: full, body: { card: card_nope } }
+    expect: { status: 200 }
+
   # --- Approval --------------------------------------------------------------
   - name: a destructive op without approval returns the content-addressed key
     request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }

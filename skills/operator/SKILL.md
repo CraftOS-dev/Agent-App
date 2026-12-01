@@ -196,8 +196,9 @@ design.
    content-addressed key for that exact call, and what it would do where the app
    says; the human approves, then you re-invoke with the key — you never self-approve.
    A record screen marks an unavailable operation `blocked`, with the reason
-   drawn from that record's own values. **Believe it.** Retrying a blocked
-   operation, or routing around it, is working against the app's own state.
+   drawn from that record's own values. **Believe it**: the app refuses the call on
+   every transport (`operation_blocked`). Retrying a blocked operation, or routing
+   around it, is working against the app's own state.
 4. **Raw data access when a screen is the wrong shape** — filtered queries and
    direct writes:
    `a2app <dir> data <entity> list --filter '...' --sort '-created' --limit 20`

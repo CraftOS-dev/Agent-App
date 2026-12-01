@@ -20,10 +20,13 @@ A transport is conforming when a caller using it gets all of these, from the app
 2. **Credential and ceiling.** Every call is checked against `credential scopes ∩ what the principal may do now` (`auth.md` §3).
 3. **Describe.** One level per request, within the describe budget. A transport never publishes the whole model at once.
 4. **The guard.** Raw input is validated before the backend sees it, and what was stored is read back.
-5. **Approval.** A destructive operation answers `approval_required` with a key bound to that exact call ([`approvals.md`](approvals.md)).
-6. **Idempotency.** A write can carry a key, and a replay of it is `duplicate_request`.
-7. **Errors.** The app's own envelope, with its machine `code`, unchanged.
-8. **Audit.** The call is recorded against the credential, the agent's name and the principal.
+5. **Applicability.** An operation whose `appliesWhen` does not hold on the record it is called on answers `operation_blocked` and does not run.
+6. **Approval.** A destructive operation answers `approval_required` with a key bound to that exact call ([`approvals.md`](approvals.md)).
+7. **Idempotency.** A write can carry a key, and a replay of it is `duplicate_request`.
+8. **Errors.** The app's own envelope, with its machine `code`, unchanged.
+9. **Audit.** The call is recorded against the credential, the agent's name and the principal.
+
+The record of **applicability** is the one named by the operation's target parameter (`targetParam` on a record's screen): its one required `ref` to its `entity`. It is judged as the caller sees it, after idempotency and before approval. An operation with no such parameter is not held to it, and a record the caller cannot see is the operation's own to answer. Nor is the app's own page held to it: what a person may press there is the page's to decide. The reason says what the record holds, so it goes only to a caller that may read it.
 
 ## 2. Declaring
 
@@ -142,6 +145,7 @@ A tool's answer is the app's own JSON, as one text block, with `isError` true wh
 |---|---|
 | `app_mismatch` | 409 |
 | `not_read_only` | 400 |
+| `operation_blocked` | 409, with `operation` and `record` |
 
 ## 8. Conformance
 

@@ -133,6 +133,7 @@ export const ERROR_CODES = {
   MISSING_REQUIRED: "missing_required",
   NOT_STORED: "not_stored",
   DUPLICATE_REQUEST: "duplicate_request",
+  OPERATION_BLOCKED: "operation_blocked",
   APPROVAL_REQUIRED: "approval_required",
   INSUFFICIENT_SCOPE: "insufficient_scope",
   AMBIGUOUS_REF: "ambiguous_ref",

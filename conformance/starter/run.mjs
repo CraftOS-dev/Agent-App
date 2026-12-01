@@ -417,6 +417,22 @@ if (subject) {
   else skip("the parameter that takes a record", Object.keys(declared).length > 0 ? "a record's screen names none" : `no operation of ${subject.name} takes one`);
 }
 
+// What a module's `access` says is what the caller may do there: everything,
+// nothing that changes anything, or something between.
+const accessWith = async (scopes) => {
+  const made = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `access ${run}`, scopes, expiresIn: 600 } })).json;
+  const root = (await call("GET", "/api/_a2app/describe", { headers: { "x-a2app-token": made?.token ?? "" } })).json;
+  await call("DELETE", `/api/_a2app/credentials/${made?.credential?.credentialId}`);
+  return (root?.modules ?? []).find((m) => m.name === "planning")?.access;
+};
+const reads = ["data:tasks:read"];
+check("a module the caller has in full is full", await accessWith(["*"]), "full");
+check("…one it only reads is read-only", await accessWith(reads), "read-only");
+check("…and still is with a read-only operation", await accessWith([...reads, "op:count-tasks"]), "read-only");
+check("…one whose records it writes, and no operation, is partial", await accessWith([...reads, "data:tasks:write"]), "partial");
+check("…and so is one where an operation is all it may change", await accessWith([...reads, "op:request-triage"]), "partial");
+check("…and the app's own credential has it in full", (await call("GET", "/api/_a2app/describe")).json?.modules?.find((m) => m.name === "planning")?.access, "full");
+
 /* ------------------------------------------------------------ tasks, events */
 
 const queueArgs = async () => {

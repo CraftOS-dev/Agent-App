@@ -9,8 +9,8 @@
  * So every handler below is a self-contained one-liner that `require()`s the
  * implementation module INSIDE its own body and calls into it; all the logic —
  * identity, describe, the record guards, operations, the app→agent task queue
- * and event log, and who may do what (accounts, sessions, credentials, device
- * sign-in) — lives in `_a2app_impl.js`.
+ * and event log, who may do what (accounts, sessions, credentials, device
+ * sign-in) and the MCP endpoint — lives in `_a2app_impl.js`.
  * (`require()` is cached per runtime, so the module loads once per pooled VM.)
  *
  * Runtime: PocketBase JSVM (Goja) on the 0.39 line (pb-serve.mjs pins the
@@ -81,6 +81,16 @@ routerAdd("POST", "/api/_a2app/tasks/{id}/{action}", (e) =>
 routerAdd("GET", "/api/_a2app/events", (e) => require(`${__hooks}/_a2app_impl.js`).listEvents(e));
 routerAdd("GET", "/api/_a2app/context", (e) => require(`${__hooks}/_a2app_impl.js`).context(e));
 
+/* ------------------------------------------ MCP (spec/v0_2/transports.md §6) */
+
+// The app as an MCP server, at an address that names the app. POST only: every
+// other method answers 405, rather than the router's 404 or the View's page.
+routerAdd("POST", "/api/_a2app/mcp/{id}", (e) => require(`${__hooks}/_a2app_impl.js`).mcp(e, e.request.pathValue("id")), $apis.bodyLimit(5 * 1024 * 1024));
+routerAdd("GET", "/api/_a2app/mcp/{id}", (e) => require(`${__hooks}/_a2app_impl.js`).mcp(e, e.request.pathValue("id")));
+routerAdd("PUT", "/api/_a2app/mcp/{id}", (e) => require(`${__hooks}/_a2app_impl.js`).mcp(e, e.request.pathValue("id")));
+routerAdd("PATCH", "/api/_a2app/mcp/{id}", (e) => require(`${__hooks}/_a2app_impl.js`).mcp(e, e.request.pathValue("id")));
+routerAdd("DELETE", "/api/_a2app/mcp/{id}", (e) => require(`${__hooks}/_a2app_impl.js`).mcp(e, e.request.pathValue("id")));
+
 /* ------------------------------------- who may do what (spec/v0_2/auth.md) */
 
 routerAdd("GET", "/api/_a2app/whoami", (e) => require(`${__hooks}/_a2app_impl.js`).whoami(e));
@@ -131,8 +141,8 @@ routerAdd("GET", "/_a2app/update.js", (e) => require(`${__hooks}/_a2app_impl.js`
 // PocketBase serves records, realtime, files and batch itself, outside the
 // adapter's routes, and decides what each caller sees with collection rules
 // evaluated against `e.auth`. This middleware resolves the caller in front of
-// them (host, origin, credential or session, scope) and makes it `e.auth`, and
-// puts the host/origin half in front of the adapter's own routes (see
+// them (host, app, origin, credential or session, scope) and makes it `e.auth`,
+// and puts the host/app/origin part in front of the adapter's own routes (see
 // nativeGate in _a2app_impl.js). One middleware covers every one of those
 // paths, and unlike the onRecord*Request events it can read the request's Host
 // header, which the DNS-rebinding check needs.
@@ -146,6 +156,12 @@ routerUse((e) => require(`${__hooks}/_a2app_impl.js`).nativeGate(e));
 // either throws an ApiError (rejection) or calls `e.next()`.
 onRecordCreateRequest((e) => require(`${__hooks}/_a2app_impl.js`).guard(e));
 onRecordUpdateRequest((e) => require(`${__hooks}/_a2app_impl.js`).guard(e));
+
+// Around the statement that writes a record: one that came with an
+// Idempotency-Key puts the key in the same transaction (see keyedWrite). Every
+// other save passes straight through.
+onRecordCreateExecute((e) => require(`${__hooks}/_a2app_impl.js`).keyedWrite(e));
+onRecordUpdateExecute((e) => require(`${__hooks}/_a2app_impl.js`).keyedWrite(e));
 
 // Delete was the unhooked one. An app that guards deletion inside an operation
 // guards its own UI; the native records route is the other way in, and it went

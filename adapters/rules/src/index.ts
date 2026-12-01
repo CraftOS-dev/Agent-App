@@ -35,6 +35,10 @@ export * from "./predicate.js";
  *  adapter publishes and a client follows. One definition for all three. */
 export * from "./transports.js";
 
+/** Previews of destructive operations (spec/v0_2/approvals.md): checked by the
+ *  gate, and by the adapter when it starts. */
+export * from "./preview.js";
+
 /**
  * The per-response describe budget, in characters (A2APP-SPEC 1). Every describe
  * level fits this at any app size; an app whose module or entity would overflow
@@ -550,6 +554,7 @@ function operationPrint(o: OperationPrint): string {
   const parts = [flags.length ? `${o.name}:${flags.join("")}` : o.name];
   parts.push(`mod=${o.module}`);
   if (o.entity) parts.push(`on=${o.entity}`);
+  if (o.preview) parts.push(`preview=${o.preview}`);
   if (o.params && Object.keys(o.params).length > 0) parts.push(`params=${stableJson(o.params)}`);
   if (o.appliesWhen) parts.push(`when=${stableJson(o.appliesWhen)}`);
   return parts.join(":");
@@ -584,6 +589,7 @@ export interface OperationPrint {
   /** required for the same reason as EntityPrint.module */
   module: string;
   entity?: string;
+  preview?: string;
   params?: Record<string, unknown>;
   appliesWhen?: unknown;
 }

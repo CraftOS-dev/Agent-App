@@ -101,7 +101,11 @@ get a different answer. What to do instead:
 - `insufficient_scope` names the scope you lack in `required`. Tell the person: they
   give it on the app's account page (`/_a2app/account`), or approve a new sign-in.
 - `approval_required`: tell the person exactly what the call would do, and stop until
-  they say yes in so many words. There is no page for it: their answer to you is the
+  they say yes in so many words. Where the answer has `preview`, that is the app's own
+  list of what would go: show it to them (`previewOmitted` means it was cut, and
+  `previewOperation` lists the rest). Where it has none, look first and say what you
+  found. `reason: "changed"` means it would now do something else than they approved:
+  show them the new `preview` and ask again — the new key is not approved. There is no page for it: their answer to you is the
   approval, and the key only ties it to that call. If they can't be reached, leave it
   undone and say so. Asking again later is cheap, and an approval you gave yourself
   isn't one.
@@ -187,8 +191,8 @@ design.
 3. **Act in place.** `a2app <dir> <module> <entity> <id> <operation> --param value`.
    The path is what identifies the operation, so you invoke it where you found
    it. A `destructive` operation returns `approval_required` with a
-   content-addressed key for that exact call; the human approves, then you
-   re-invoke with the key — you never self-approve.
+   content-addressed key for that exact call, and what it would do where the app
+   says; the human approves, then you re-invoke with the key — you never self-approve.
    A record screen marks an unavailable operation `blocked`, with the reason
    drawn from that record's own values. **Believe it.** Retrying a blocked
    operation, or routing around it, is working against the app's own state.

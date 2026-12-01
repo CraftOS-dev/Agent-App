@@ -205,6 +205,14 @@ async function invokeOperation(
     const parsed = res.json as Record<string, unknown> | null;
     log.error(String(parsed?.["message"] ?? `HTTP ${res.status}`));
     if (parsed?.["code"] === "approval_required" && typeof parsed["approvalKey"] === "string") {
+      // What the app says the call would do is what the person approves; a key
+      // is held to it, so it is shown before the line that would run it.
+      if (parsed["preview"] !== undefined) {
+        log.warn("What it would do now, for the person to see:");
+        log.raw(`  ${JSON.stringify(parsed["preview"])}`);
+        const omitted = parsed["previewOmitted"];
+        if (omitted !== undefined) log.raw(`  … and ${String(omitted)} more: a2app ${app} … ${String(parsed["previewOperation"])}`);
+      }
       log.warn("This is a destructive operation. A human must approve it, then re-run:");
       // The retry line repeats every argument. An approval key is bound to the
       // exact call it was issued for, so a hint that dropped the parameters

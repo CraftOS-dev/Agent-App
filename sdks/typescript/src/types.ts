@@ -70,6 +70,9 @@ export interface OperationDecl {
   idempotent?: boolean;
   /** the entity this operation acts on; absent = module-level */
   entity?: string;
+  /** a destructive operation's preview: the read-only operation whose answer
+   *  comes with its 428 (spec/v0_2/approvals.md §3) */
+  preview?: string;
   /** typed parameters, in the same vocabulary as entity fields */
   params: Record<string, DescribeField>;
 }

@@ -384,6 +384,7 @@ class PluginRegistration(unittest.TestCase):
         text = self.call("agent_app_list", dir="crm", entity="deals")
         self.assertIn("framework CLI not found", text)
         self.assertIn("npm i -g agent-app-framework", text)
+        self.assertIn("over its MCP server or HTTP", text, "a running app is still reachable")
 
     def test_cli_children_get_none_of_the_hosts_secrets(self) -> None:
         os.environ.update({"OPENAI_API_KEY": "sk-host", "NODE_AUTH_TOKEN": "npm-host"})

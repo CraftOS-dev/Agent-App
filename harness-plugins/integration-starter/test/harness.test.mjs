@@ -12,11 +12,13 @@
  * offered to the built `agent-app`, and which binary and scope accept it must
  * be what the engine routes it to.
  *
- * Runs against the compiled engine (`dist/`), standard library only. No network.
+ * Runs against the compiled engine (`dist/`), standard library only. No network but
+ * an app of its own on this machine.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +30,7 @@ process.env.A2APP_HOME = home;
 const file = join(home, "harnesses.json");
 
 const engine = await import("../dist/index.js");
-const { a2appTools, binFor, buildKickoffPrompt, FRAMEWORK_BLUEPRINTS, FRAMEWORK_VERBS, harnessesFile, parseInstallEvent, registerA2AppPlugin, registerHarnessProfile, REGISTRY_VERBS } = engine;
+const { a2appTools, binFor, buildKickoffPrompt, FRAMEWORK_BLUEPRINTS, FRAMEWORK_VERBS, harnessesFile, parseInstallEvent, registerA2AppPlugin, registerHarnessProfile, REGISTRY_VERBS, runA2App, runOperate } = engine;
 
 const profile = { id: "myharness", name: "My Harness", routes: [{ mode: "headless", command: "myharness", args: ["run", "{prompt}"] }] };
 const read = () => JSON.parse(readFileSync(file, "utf8"));
@@ -203,6 +205,80 @@ try {
     }
   } else {
     console.log("  (router vs the CLI's command table: skipped — build framework/cli to check it)");
+  }
+
+  /* ── A CLI that is not installed ── */
+  const missing = await runA2App("definitely-not-a2app-xyz", ["./app"]);
+  assert.equal(missing.ok, false);
+  assert.match(missing.stderr, /framework CLI not found \(looked for "definitely-not-a2app-xyz"\)/);
+  assert.match(missing.stderr, /npm i -g agent-app-framework/, "it names the package to install");
+  assert.match(missing.stderr, /over its MCP server or HTTP/, "and a running app is still reachable");
+
+  /* ── The app's order, which the tools follow ── */
+  const asked = [];
+  let who = "desk";
+  let refuse = false;
+  const app = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const send = (status, json) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json));
+      if (req.url === "/.well-known/a2app.json") return send(200, { a2app: true, protocol: "0.2", app: { id: who, name: "Desk" }, transports: ["cli", "mcp", "http"], mcpUrl: "/api/_a2app/mcp/desk" });
+      const over = req.url === "/api/_a2app/mcp/desk" ? "mcp" : "http";
+      asked.push({ over, token: (req.headers.authorization ?? "").replace("Bearer ", "") || (req.headers["x-a2app-token"] ?? null), app: req.headers["x-a2app-app"] ?? null });
+      const said = refuse ? { ok: false, code: "insufficient_scope", message: "No." } : { a2app: true, over };
+      if (over === "http") return send(refuse ? 403 : 200, said);
+      return send(200, { jsonrpc: "2.0", id: JSON.parse(body).id, result: { isError: refuse, content: [{ type: "text", text: JSON.stringify(said) }] } });
+    });
+  });
+  await new Promise((r) => app.listen(0, "127.0.0.1", r));
+  const desk = mkdtempSync(join(tmpdir(), "a2app-starter-desk-"));
+  writeFileSync(join(desk, ".agent-token"), "owners-own\n");
+  const gone = "definitely-not-a2app-xyz";
+  const env = { A2APP_TOKEN: process.env.A2APP_TOKEN, A2APP_APP: process.env.A2APP_APP };
+  delete process.env.A2APP_TOKEN;
+  delete process.env.A2APP_APP;
+  const write = { http: { method: "POST", path: "/api/ops/tidy", body: {} }, mcp: { tool: "run_operation", args: { operation: "tidy" } } };
+  /** One call on an app whose manifest has these transports: what came back, and what the app was asked. */
+  const operate = async (transports, cli) => {
+    asked.length = 0;
+    writeFileSync(join(desk, "manifest.json"), JSON.stringify({ id: "desk", port: app.address().port, ...(transports ? { transports } : {}) }));
+    return { result: await runOperate(cli, { dir: desk, argv: [desk, "tidy"], wire: write }), asked: asked.map((a) => a.over) };
+  };
+  try {
+    assert.deepEqual((await operate(undefined, FAKE.cli)).asked, [], "the CLI is first where the app says nothing: the app is not asked another way");
+    assert.deepEqual((await operate(undefined, gone)).asked, ["mcp"], "without the CLI, the next one the app serves");
+    assert.deepEqual([asked[0].token], ["owners-own"], "with the app's own credential, as the CLI has");
+    assert.deepEqual((await operate(["http", "cli"], FAKE.cli)).asked, ["http"], "HTTP first is HTTP, the CLI installed or not");
+    assert.equal(asked[0].app, "desk", "and the call names the app");
+    assert.deepEqual((await operate(["mcp", "cli"], FAKE.cli)).asked, ["mcp"], "and MCP first is MCP");
+
+    refuse = true;
+    const no = await operate(["mcp", "http", "cli"], FAKE.cli);
+    assert.deepEqual([no.asked, no.result.ok, no.result.json?.code], [["mcp"], false, "insufficient_scope"], "a refusal is the app's answer: no other transport is tried");
+    refuse = false;
+
+    process.env.A2APP_TOKEN = "task-credential";
+    process.env.A2APP_APP = "desk";
+    await operate(["http"], FAKE.cli);
+    assert.deepEqual(asked.map((a) => a.token), ["task-credential"], "A2APP_TOKEN, for the app A2APP_APP names");
+    process.env.A2APP_APP = "another";
+    const wrong = await operate(["http"], gone);
+    assert.deepEqual([wrong.asked, wrong.result.ok], [[], false], "and for no other, with no other credential in its place");
+    assert.match(wrong.result.stderr, /A2APP_TOKEN is for the app another/);
+    delete process.env.A2APP_TOKEN;
+    delete process.env.A2APP_APP;
+
+    who = "someone_else";
+    const moved = await operate(["http"], gone);
+    assert.deepEqual([moved.asked, moved.result.ok], [[], false], "another app at the address is sent nothing");
+  } finally {
+    for (const [name, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await new Promise((r) => app.close(r));
+    rmSync(desk, { recursive: true, force: true });
   }
 
   /* ── The toolkits the build form offers ── */

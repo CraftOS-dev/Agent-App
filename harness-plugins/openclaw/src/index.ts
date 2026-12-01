@@ -78,8 +78,8 @@ const BUILD_WAIT_MS = 2 * 60 * 60 * 1000;
  *  request through the framework skills rather than general knowledge. */
 const AGENT_GUIDANCE =
   "The /agent-app command is the front door to the Agent App Framework. An Agent App is a " +
-  "self-contained full-stack web app operated through its A2App adapter (the `a2app` CLI) — " +
-  "never by driving the UI. When a message asks to build, change, run, import, verify, or " +
+  "self-contained full-stack web app operated through its A2App adapter (the `a2app` CLI, or the " +
+  "app's MCP server or HTTP where the operator skill says so) — never by driving the UI. When a message asks to build, change, run, import, verify, or " +
   "connect to an app, load the matching framework skill and follow it end to end: creator " +
   "(build a NEW app), modify (change an EXISTING app), operator (use/read/run an app, no code " +
   "changes), importer (install from the marketplace, import a zip/folder/git source, adopt or " +
@@ -95,8 +95,8 @@ const sessionKeyFor = (path: string): string => `subagent:agent-app:${appSession
 const sessionPreamble = (name: string, path: string): string =>
   `You are working on the Agent App "${name}" at \`${path}\`. For a code or feature change ` +
   "load the **modify** skill; for using the app (data, tasks, reports) load the **operator** " +
-  "skill. Work through the `agent-app` and `a2app` CLIs, respect the ownership boundary, and " +
-  "never drive the app UI.";
+  "skill, which says when the app is operated over its MCP server or HTTP instead of `a2app`. Work through " +
+  "the `agent-app` and `a2app` CLIs otherwise, respect the ownership boundary, and never drive the app UI.";
 
 /** Subset of OpenClaw's plugin runtime, typed locally — the SDK types resolve
  *  only inside OpenClaw's own toolchain. */

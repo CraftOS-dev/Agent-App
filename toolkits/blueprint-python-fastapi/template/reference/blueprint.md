@@ -40,7 +40,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 | `reference/blueprint.md` | reference | this file — the stack map. |
 | `.gitignore` | **YOURS** | ignores `data/`, credentials, framework state, `__pycache__`. Extend as needed. |
 | `requirements.txt` | build | Python dependencies. Add your HTTP client (e.g. `httpx`) here when you call external APIs. |
-| `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `capabilities`; every other key hash-locked | app identity, `modules[]`, `authMode`, `pipeline` (install/build/start/health). |
+| `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `transports`, `capabilities`; every other key hash-locked | app identity, `modules[]`, `authMode`, `pipeline` (install/build/start/health). |
 | `main.py` | SYSTEM (hash-locked) | FastAPI wiring: every request meets the adapter first (body read under a size cap, Host checked on every path) and `adapter.dispatch()` answers `/api/_a2app/**`, `/api/collections/**`, `/api/ops/**` and `/.well-known/a2app.json`; serves the account page. Never edit. |
 | `a2app_adapter.py` | SYSTEM (hash-locked) | the adapter — served surface (identity, describe, guarded CRUD, operations, tasks/events, accounts, credentials, device sign-in) + the pure rules (guard, predicates, fingerprint) + the SQLite store + `--selftest`. Never edit. |
 | `a2app-account.html` | SYSTEM (hash-locked) | the framework's account page at `/_a2app/account`: sign in, accept an invite, people (owner), the agents acting for you. The same file in every blueprint. Never edit. |
@@ -107,7 +107,9 @@ in **two places that must agree**, then implement it:
 ```python
 OPERATIONS = [
     {"name": "clear-done", "description": "Delete every done task.",
-     "destructive": True, "module": "planning", "params": {}},
+     "destructive": True, "preview": "list-done", "module": "planning", "params": {}},
+    {"name": "list-done", "description": "The done tasks.",
+     "readOnly": True, "destructive": False, "module": "planning", "params": {}},
     {"name": "complete-task", "description": "Mark one task done.",
      "module": "planning", "entity": "tasks",
      "appliesWhen": {"field": "status", "ne": "done"},
@@ -121,6 +123,12 @@ def _clear_done(args, ctx, store):
             removed += 1
     return {"removed": removed}
 
+# clear-done's preview: shown to whoever approves, and the approval ends if
+# it changes. Only what decides the call, in a stable order.
+def _list_done(args, ctx, store):
+    done = [rec for rec in store.list_records("tasks", {})["items"] if rec.get("status") == "done"]
+    return {"tasks": [{"id": rec["id"], "title": rec["title"]} for rec in sorted(done, key=lambda rec: rec["id"])]}
+
 def _complete_task(args, ctx, store):
     task = store.get_record("tasks", args.get("task"))
     if task is None:
@@ -129,7 +137,7 @@ def _complete_task(args, ctx, store):
     store.put_record("tasks", task)
     return {"ok": True, "task": task["id"], "status": task["status"]}
 
-OPERATION_RUNNERS = {"clear-done": _clear_done, "complete-task": _complete_task}
+OPERATION_RUNNERS = {"clear-done": _clear_done, "list-done": _list_done, "complete-task": _complete_task}
 ```
 
 - **Runner signature:** `(args, ctx, store) -> json-able dict`. `ctx` is who is

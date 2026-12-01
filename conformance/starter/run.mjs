@@ -419,19 +419,26 @@ if (subject) {
 
 // What a module's `access` says is what the caller may do there: everything,
 // nothing that changes anything, or something between.
-const accessWith = async (scopes) => {
-  const made = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `access ${run}`, scopes, expiresIn: 600 } })).json;
-  const root = (await call("GET", "/api/_a2app/describe", { headers: { "x-a2app-token": made?.token ?? "" } })).json;
-  await call("DELETE", `/api/_a2app/credentials/${made?.credential?.credentialId}`);
-  return (root?.modules ?? []).find((m) => m.name === "planning")?.access;
-};
-const reads = ["data:tasks:read"];
-check("a module the caller has in full is full", await accessWith(["*"]), "full");
-check("…one it only reads is read-only", await accessWith(reads), "read-only");
-check("…and still is with a read-only operation", await accessWith([...reads, "op:count-tasks"]), "read-only");
-check("…one whose records it writes, and no operation, is partial", await accessWith([...reads, "data:tasks:write"]), "partial");
-check("…and so is one where an operation is all it may change", await accessWith([...reads, "op:request-triage"]), "partial");
-check("…and the app's own credential has it in full", (await call("GET", "/api/_a2app/describe")).json?.modules?.find((m) => m.name === "planning")?.access, "full");
+if (subject) {
+  const of = (root) => (root?.modules ?? []).find((m) => m.name === subject.module)?.access;
+  const accessWith = async (scopes) => {
+    const made = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `access ${run}`, scopes, expiresIn: 600 } })).json;
+    const root = (await call("GET", "/api/_a2app/describe", { headers: { "x-a2app-token": made?.token ?? "" } })).json;
+    await call("DELETE", `/api/_a2app/credentials/${enc(made?.credential?.credentialId)}`);
+    return of(root);
+  };
+  const reads = [`data:${subject.name}:read`];
+  const here = (op) => op && op.module === subject.module;
+  // A module of one entity and nothing else is had in full by writing it.
+  const alone = [...model.entities.values()].filter((e) => e.module === subject.module).length === 1 && ![...model.operations.values()].some(here);
+  check("a module the caller has in full is full", await accessWith(["*"]), "full");
+  check("…one it only reads is read-only", await accessWith(reads), "read-only");
+  if (here(readOp)) check("…and still is with a read-only operation", await accessWith([...reads, `op:${readOp.name}`]), "read-only");
+  check("…one whose records it writes, and no operation, is partial", await accessWith([...reads, `data:${subject.name}:write`]), alone ? "full" : "partial");
+  const changer = [queueOp, destructiveOp].find(here);
+  if (changer) check("…and so is one where an operation is all it may change", await accessWith([...reads, `op:${changer.name}`]), "partial");
+  check("…and the app's own credential has it in full", of((await call("GET", "/api/_a2app/describe")).json), "full");
+}
 
 /* ------------------------------------------------------------ tasks, events */
 

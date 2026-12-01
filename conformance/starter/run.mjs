@@ -20,8 +20,6 @@
  *   --read-op <name>           a read-only operation that needs no arguments
  *   --record-op <name>         an operation of that entity that takes one record;
  *                              only called in ways the app must refuse
- *   --blocked-record <json>    fields that make a record of the entity one that an
- *                              operation does not apply to
  *   --queue-op <name>          an operation that queues a task: describe does not
  *                              say which does
  *   --queue-args <json>        its arguments, where describe does not say them;
@@ -338,36 +336,6 @@ if (recordOp) {
   skip("a required parameter", "no operation that takes one record of the entity (--record-op)");
   if (readOp) check("an undeclared parameter is refused", (await call("POST", `/api/ops/${enc(readOp.name)}`, { body: { [nope]: 1 } })).status, 400);
   else skip("an undeclared parameter", "no operation to call with one");
-}
-
-// What a record's screen says does not apply to it is refused however it is called.
-// One that should have been refused runs, so never a destructive one, and only on
-// a record made here.
-const blockedOn = async () => {
-  const fields = jsonArg("blocked-record", starter ? { status: "done" } : undefined);
-  const made = fields ? await add("Blocked", fields) : created;
-  const screen = (await call("GET", `${subject.screen}/${enc(made.json?.id)}`)).json;
-  const row = (screen?.operations ?? []).find((o) => o.available === false && !o.destructive && typeof o.targetParam === "string" && requiredParams(model.operations.get(o.name)).length === 1);
-  return row ? { row, id: made.json.id, args: { [row.targetParam]: made.json.id } } : null;
-};
-const blocked = subject ? await blockedOn() : null;
-if (blocked) {
-  const { row, id, args } = blocked;
-  const path = `/api/ops/${enc(row.name)}`;
-  const refused = await call("POST", path, { body: args });
-  check("an operation that does not apply to its record is refused", [refused.status, code(refused), refused.json?.operation, refused.json?.record], [409, "operation_blocked", row.name, id]);
-  ok("…with the reason the record's screen gives", String(refused.json?.message).includes(row.blocked));
-  if (typeof identity?.mcpUrl === "string") {
-    const overMcp = await tool("run_operation", { operation: row.name, args });
-    check("…and over MCP", [overMcp.isError, overMcp.answer], [true, refused.json]);
-  }
-  // A reason says what the record holds.
-  const unseeing = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `unseeing ${run}`, scopes: [`op:${row.name}`], expiresIn: 600 } })).json;
-  const told = await call("POST", path, { body: args, headers: { "x-a2app-token": unseeing?.token ?? "" } });
-  check("…and not why, to a caller that cannot read it", [code(told), String(told.json?.message).includes(row.blocked)], ["operation_blocked", false]);
-  await call("DELETE", `/api/_a2app/credentials/${enc(unseeing?.credential?.credentialId)}`);
-} else {
-  skip("an operation that does not apply", subject ? "no operation that takes one record is blocked on it (--blocked-record)" : "no record was made");
 }
 
 if (destructiveOp) {

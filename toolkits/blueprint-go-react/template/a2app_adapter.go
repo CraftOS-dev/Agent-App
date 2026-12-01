@@ -84,7 +84,6 @@ const (
 	codeInvalidEnum        = "invalid_enum"
 	codeNotStored          = "not_stored"
 	codeDuplicateRequest   = "duplicate_request"
-	codeOperationBlocked   = "operation_blocked"
 	codeApprovalRequired   = "approval_required"
 	codeInsufficientScope  = "insufficient_scope"
 	codeAmbiguousRef       = "ambiguous_ref"
@@ -5270,37 +5269,6 @@ func paramFields(decl M) []M {
 	return out
 }
 
-// blockedHere is why this call is refused by its operation's appliesWhen, with
-// the record's id, or "" when it applies.
-//
-// The record is the one the operation's target parameter names; an operation that
-// names no one record is not held to it, and a record the caller cannot see is
-// the runner's to answer. Nor is the app's own page: what a person may press
-// there is the page's to decide. The reason reads the record's values, so only a
-// caller who may read it is told.
-func (a *Adapter) blockedHere(decl, args, ctx M, headers map[string]string) (recordID, why string) {
-	when, declared := decl["appliesWhen"].(M)
-	entity := getStr(decl, "entity")
-	if !declared || entity == "" || ctx["credentialId"] == "ui" || ctx["credentialId"] == "session" {
-		return "", ""
-	}
-	d, known := a.entityDefs[entity]
-	target := targetParamOf(decl, entity)
-	id, named := args[target].(string)
-	if !known || target == "" || !named || id == "" {
-		return "", ""
-	}
-	fields := readableFields(d)
-	record := a.visible(d, ctx, a.store.getRecord(entity, id))
-	if record == nil || evaluatePredicate(when, record, fields) {
-		return "", ""
-	}
-	if !a.accessFor(headers).read(entity) {
-		return id, "its condition does not hold"
-	}
-	return id, explainPredicate(when, record, fields)
-}
-
 func (a *Adapter) handleOperation(headers map[string]string, name string, body bodyView) (int, M) {
 	if status, limited := a.rateGate(headers, "ops"); limited != nil {
 		return status, limited
@@ -5338,15 +5306,6 @@ func (a *Adapter) handleOperation(headers map[string]string, name string, body b
 	runner, ok := a.runners[name]
 	if !ok || runner == nil {
 		return errEnv(501, "not_implemented", `This app declares "`+name+`" but implements no operation runner.`, nil)
-	}
-
-	// Whether it applies to its record now, as the record's screen says: a caller
-	// over any transport gets the one answer. After the replay check, so a
-	// repeated call that already ran is told that; before approval, so nobody is
-	// asked to approve what cannot run.
-	if recordID, why := a.blockedHere(decl, args, ctx, headers); why != "" {
-		a.writeAudit(actor, target, recordID, "rejected", codeOperationBlocked)
-		return errEnv(409, codeOperationBlocked, `"`+name+`" is not available on this record: `+why, M{"operation": name, "record": recordID})
 	}
 
 	// Approval: a destructive op needs the key for this exact call, and for what

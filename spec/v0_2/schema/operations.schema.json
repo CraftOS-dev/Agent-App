@@ -31,7 +31,7 @@
           },
           "appliesWhen": {
             "$ref": "#/$defs/predicate",
-            "description": "decides whether this operation is available on a given record: the record screen shows it, and a call on a record it does not hold for is refused (transports.md section 1). Requires `entity`. Comparisons over the record's own fields only; natural-language conditions are prohibited (requirement_A2App.md 3.4, consistent with 6.1)."
+            "description": "decides whether this operation is available on a given record. Requires `entity`. Comparisons over the record's own fields only; natural-language conditions are prohibited (requirement_A2App.md 3.4, consistent with 6.1)."
           },
           "params": {
             "type": "object",

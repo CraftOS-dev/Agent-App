@@ -349,26 +349,11 @@ export function buildEntity(
  * named and the caller passes it explicitly — the framework never guesses which
  * record an operation meant.
  */
-export function targetParamOf(op: OperationDecl, entity: string): string | null {
+function targetParamOf(op: OperationDecl, entity: string): string | null {
   const candidates = Object.entries(op.params ?? {})
     .filter(([, p]) => p.type === "ref" && p.entity === entity && p.required === true)
     .map(([name]) => name);
   return candidates.length === 1 ? candidates[0]! : null;
-}
-
-/**
- * Why an operation does not apply to this record now, or null when it does. The
- * record screen says it, and the operation's own route holds a call to it: one
- * answer, whichever transport asked.
- */
-function blockedReason(op: OperationDecl, index: ReturnType<typeof indexFields>, record: StoredRecord): string | null {
-  if (!op.appliesWhen || evaluatePredicate(op.appliesWhen, record, index)) return null;
-  return explainPredicate(op.appliesWhen, record, index);
-}
-
-/** The same, for a caller that has the entity and not its index. */
-export function operationBlocked(op: OperationDecl, def: EntityDef, record: StoredRecord): string | null {
-  return op.appliesWhen ? blockedReason(op, indexFields(readableFields(def)), record) : null;
 }
 
 /**
@@ -403,10 +388,9 @@ export function buildRecord(
     if (o.destructive) row.destructive = true;
     const target = targetParamOf(o, entity);
     if (target !== null) row.targetParam = target;
-    const blocked = blockedReason(o, index, record);
-    if (blocked !== null) {
+    if (o.appliesWhen && !evaluatePredicate(o.appliesWhen, record, index)) {
       row.available = false;
-      row.blocked = blocked;
+      row.blocked = explainPredicate(o.appliesWhen, record, index);
     }
     return row;
   });

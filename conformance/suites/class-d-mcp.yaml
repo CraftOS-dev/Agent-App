@@ -219,18 +219,6 @@ checks:
       status: 200
       match: { isError: true, answer.code: missing_required }
 
-  - name: a done card
-    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Finished already, done: true } }
-    expect:
-      status: 200
-      save: { mcpFinished: id }
-
-  - name: an operation that does not apply to its record is refused
-    mcp: { tool: run_operation, args: { operation: finish-card, args: { card: "${mcpFinished}" } }, token: full }
-    expect:
-      status: 200
-      match: { isError: true, answer.code: operation_blocked, answer.record: "${mcpFinished}" }
-
   - name: a destructive operation answers with the key for that call
     mcp: { tool: run_operation, args: { operation: archive-board }, token: full }
     expect:

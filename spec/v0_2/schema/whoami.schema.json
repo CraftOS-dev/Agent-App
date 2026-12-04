@@ -11,6 +11,7 @@
     "principalName": { "type": ["string", "null"], "description": "display name of the principal" },
     "role": { "enum": ["owner", "member"], "description": "the principal's role; the owner sees every record" },
     "expiresAt": { "type": ["string", "null"], "description": "when the presented credential stops working; null when it does not expire or no credential was presented" },
-    "scopes": { "type": "array", "items": { "type": "string" }, "description": "effective scopes: the credential's grant intersected with what the principal may do now" }
+    "scopes": { "type": "array", "items": { "type": "string" }, "description": "effective scopes: the credential's grant intersected with what the principal may do now" },
+    "limited": { "type": "boolean", "description": "the presented credential gives less than the app's owner has (someone else's, or fewer scopes). An agent holding one works through a transport that carries it (transports.md section 4)" }
   }
 }

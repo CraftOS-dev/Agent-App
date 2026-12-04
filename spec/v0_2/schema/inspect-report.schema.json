@@ -25,6 +25,8 @@
         "version": { "type": "string" },
         "sha256": { "type": "string" },
         "commit": { "type": "string" },
+        "repository": { "type": "string" },
+        "path": { "type": "string" },
         "name": { "type": "string" }
       }
     },
@@ -33,7 +35,8 @@
       "properties": {
         "name": { "type": ["string", "null"] },
         "authMode": { "type": ["string", "null"] },
-        "modules": { "type": "array", "items": { "type": "string" } }
+        "modules": { "type": "array", "items": { "type": "string" } },
+        "transports": { "type": "array", "items": { "enum": ["cli", "mcp", "http"] }, "description": "the order agents try, declared or default (transports.md)" }
       }
     },
     "toolkit": {

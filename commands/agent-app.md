@@ -6,7 +6,8 @@ argument-hint: [what you want, e.g. "build a CRM" | "add a report to my expense 
 You are the entry point to the **Agent App Framework**. An Agent App is a
 self-contained full-stack web app that an agent operates through its A2App
 adapter — never by driving the UI. Build and evolve go through the `agent-app`
-CLI; operate goes through the `a2app` CLI. The method for each activity lives in
+CLI; operate goes through the `a2app` CLI, unless the app lists MCP or HTTP first
+or the CLI is not installed. The method for each activity lives in
 a framework **skill** — your job is to pick the right one, load it, and follow
 it. Do not build or operate an app from general knowledge outside these skills.
 
@@ -53,5 +54,5 @@ wherever it accepts a directory. Once inside an app directory, its own
 - Do not build or edit an app from general knowledge outside these skills — the
   ownership boundary, the Agent App Quality Standard, and the validation gate all
   live in them.
-- Do not drive the UI to operate an app; the adapter (`a2app`) is the only agent
-  surface. The UI is for humans and for walk-verify.
+- Do not drive the UI to operate an app; its adapter (by `a2app`, MCP or HTTP) is
+  the only agent surface. The UI is for humans and for walk-verify.

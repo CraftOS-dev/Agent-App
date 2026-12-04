@@ -1,0 +1,306 @@
+class: D
+name: MCP
+description: >
+  The app's MCP endpoint (spec/v0_2/transports.md section 6). MCP is another way
+  to say the same requests, so these are class A's guarantees met again from the
+  other side: each one asserts the app's own machine codes, in a tool's answer.
+  Found through identity's `mcpUrl`, and called in the stateless revision unless
+  a check names an earlier one.
+
+checks:
+  # --- Protocol ---------------------------------------------------------------
+  - name: server/discover names the versions and how to start
+    mcp: { method: server/discover }
+    expect:
+      status: 200
+      match: { result.resultType: complete, result.supportedVersions.0: "2026-07-28" }
+      has: [result.capabilities.tools, result.instructions, result.ttlMs, result.cacheScope]
+
+  - name: the tool list is ten tools, and does not grow with the app
+    mcp: { method: tools/list }
+    expect:
+      status: 200
+      len: { result.tools: 10 }
+      match: { result.tools.0.name: describe, result.tools.0.annotations.readOnlyHint: true }
+      maxCharsAt: { result.tools: 5000 }
+
+  - name: a handshake client is answered, without a session
+    mcp: { method: initialize, version: "2025-11-25", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: conformance, version: "1" } } }
+    expect:
+      status: 200
+      match: { result.protocolVersion: "2025-11-25" }
+      has: [result.serverInfo.name, result.capabilities.tools]
+
+  - name: and lists and calls tools in its own revision
+    mcp: { tool: whoami, version: "2025-11-25", token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.credentialId: cred_full }
+      absent: [result.resultType]
+
+  - name: a version the server does not speak is refused, naming the ones it does
+    mcp: { method: tools/list, version: "2099-01-01" }
+    expect:
+      status: 400
+      match: { error.code: -32022, error.data.supported.0: "2026-07-28" }
+
+  - name: a header that says another tool than the body is refused
+    mcp: { tool: delete_record, args: { entity: cards, id: card_seed }, token: full, headers: { mcp-name: describe } }
+    expect:
+      status: 400
+      match: { error.code: -32020 }
+
+  - name: and nothing was deleted
+    request: { method: GET, path: /api/collections/cards/records/card_seed, token: full }
+    expect: { status: 200 }
+
+  - name: an unknown method is an error, never a success
+    mcp: { method: resources/list }
+    expect:
+      status: 404
+      match: { error.code: -32601 }
+
+  - name: the endpoint takes POST only
+    request: { method: GET, path: /api/_a2app/mcp/conformance_kanban }
+    expect: { status: 405 }
+
+  # --- Identity (guarantee 1) -------------------------------------------------
+  - name: an address for another app is refused before it does anything
+    mcp: { tool: delete_record, args: { entity: cards, id: card_seed }, token: full, app: someone_else }
+    expect:
+      status: 409
+      match: { error.data.code: app_mismatch, error.data.expected: someone_else, error.data.actual: conformance_kanban }
+
+  - name: whoami says which app this is and who the caller acts for
+    mcp: { tool: whoami, token: readonly }
+    expect:
+      status: 200
+      match: { isError: false, answer.app.id: conformance_kanban, answer.credentialId: cred_ro, answer.principal: owner }
+      has: [answer.scopes, answer.schemaVersion, answer.serverNow, answer.transports]
+
+  - name: the order the app asks for is in the first answer an agent reads
+    mcp: { tool: describe, token: readonly }
+    expect:
+      status: 200
+      match: { isError: false, answer.level: root }
+      has: [answer.conventions.transports]
+
+  # --- Credential and ceiling (guarantee 2) -----------------------------------
+  - name: a credential this app never issued is 401 at the endpoint
+    mcp: { method: tools/list, token: a2a_not_ours }
+    expect:
+      status: 401
+      match: { ok: false, code: credential_invalid }
+
+  - name: without a credential a write is refused as over HTTP
+    mcp: { tool: create_record, args: { entity: lists, fields: { title: Nope } } }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: agent_token_required }
+
+  - name: a read-only grant may read
+    mcp: { tool: get_record, args: { entity: cards, id: card_seed }, token: readonly }
+    expect:
+      status: 200
+      match: { isError: false, answer.id: card_seed }
+
+  - name: a read-only grant may not write
+    mcp: { tool: create_record, args: { entity: cards, fields: { title: Nope } }, token: readonly }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: insufficient_scope, answer.required: "data:cards:write" }
+
+  - name: a page from another origin is refused
+    mcp: { method: tools/list, token: full, headers: { origin: "http://evil.example" } }
+    expect:
+      status: 403
+      match: { code: forbidden_origin }
+
+  - name: a bearer token is a credential on this endpoint only
+    request: { method: POST, path: /api/collections/lists/records, auth: "Bearer a2app_conformance_full", body: { title: Nope } }
+    expect:
+      status: 401
+      match: { code: agent_token_required }
+
+  # --- Describe (guarantee 3) -------------------------------------------------
+  - name: describe walks a level at a time, within the budget
+    mcp: { tool: describe, args: { path: board/cards }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.level: entity, answer.path: board/cards }
+      maxCharsAt: { answer: 2000 }
+
+  - name: a next move is a path as written
+    mcp: { tool: describe, args: { path: describe/board }, token: full }
+    expect:
+      status: 200
+      match: { answer.level: module }
+
+  - name: describe cannot be walked out of
+    mcp: { tool: describe, args: { path: "../../ops/archive-board" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: unknown_module }
+
+  # --- The guard (guarantee 4) ------------------------------------------------
+  - name: the guard reports every violation at once
+    mcp: { tool: create_record, args: { entity: cards, fields: { title: x, priority: extreme, nope: 1 } }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.ok: false }
+      len: { answer.violations: 2 }
+
+  - name: arguments a tool does not take are refused, not dropped
+    mcp: { tool: list_records, args: { entity: cards, perpage: 5 }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: usage }
+
+  # --- Idempotency (guarantee 6) ----------------------------------------------
+  - name: a keyed create succeeds
+    mcp: { tool: create_record, args: { entity: lists, fields: { title: Over MCP }, idempotencyKey: mcp-key-1 }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.title: Over MCP }
+      save: { mcpList: answer.id }
+
+  - name: a replay over MCP is refused, naming the record
+    mcp: { tool: create_record, args: { entity: lists, fields: { title: Over MCP }, idempotencyKey: mcp-key-1 }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: duplicate_request, answer.id: "${mcpList}" }
+
+  - name: and so is a replay over HTTP
+    request: { method: POST, path: /api/collections/lists/records, token: full, headers: { idempotency-key: mcp-key-1 }, body: { title: Over MCP } }
+    expect:
+      status: 409
+      match: { code: duplicate_request, id: "${mcpList}" }
+
+  - name: update_record changes the fields given
+    mcp: { tool: update_record, args: { entity: lists, id: "${mcpList}", fields: { position: 9 } }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.position: 9, answer.title: Over MCP }
+
+  - name: delete_record deletes it
+    mcp: { tool: delete_record, args: { entity: lists, id: "${mcpList}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.deleted: "${mcpList}" }
+
+  # --- Operations and approval (guarantee 5) ----------------------------------
+  - name: query_operation runs a read-only operation
+    mcp: { tool: query_operation, args: { operation: count-cards }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.result.count: 1 }
+
+  - name: query_operation refuses one that is not
+    mcp: { tool: query_operation, args: { operation: archive-board }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: not_read_only }
+
+  - name: nor one under an encoded name, which is another name
+    mcp: { tool: query_operation, args: { operation: "archive%2Dboard" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: unknown_operation }
+
+  - name: an id is what it says, not what it would decode to
+    mcp: { tool: get_record, args: { entity: cards, id: "card%5Fseed" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: record_not_found }
+
+  - name: an operation's required parameter is enforced
+    mcp: { tool: run_operation, args: { operation: finish-card, args: {} }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: missing_required }
+
+  - name: a done card
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Finished already, done: true } }
+    expect:
+      status: 200
+      save: { mcpFinished: id }
+
+  - name: an operation that does not apply to its record is refused
+    mcp: { tool: run_operation, args: { operation: finish-card, args: { card: "${mcpFinished}" } }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: operation_blocked, answer.record: "${mcpFinished}" }
+
+  - name: a destructive operation answers with the key for that call
+    mcp: { tool: run_operation, args: { operation: archive-board }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: approval_required }
+      save: { mcpApproval: answer.approvalKey }
+
+  - name: an approval sent as a header is not an approval
+    mcp: { tool: run_operation, args: { operation: archive-board }, token: full, headers: { x-a2app-approval: "${mcpApproval}" } }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: approval_required }
+
+  - name: the approved call runs
+    mcp: { tool: run_operation, args: { operation: archive-board, approval: "${mcpApproval}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.result.archived: true }
+
+  - name: and the key is spent
+    mcp: { tool: run_operation, args: { operation: archive-board, approval: "${mcpApproval}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: approval_required }
+
+  - name: a list, for it
+    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: To clear over MCP } }
+    expect:
+      status: 200
+      save: { mcpClearList: id }
+
+  - name: a done card, to clear
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done over MCP, done: true, list: "${mcpClearList}" } }
+    expect: { status: 200 }
+
+  - name: what an operation would do comes with the ask
+    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" } }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.reason: asked, answer.previewOperation: list-done, answer.preview.cards.0.title: Done over MCP }
+      save: { mcpCleared: answer.approvalKey }
+
+  - name: another done card
+    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done since, done: true, list: "${mcpClearList}" } }
+    expect: { status: 200 }
+
+  - name: an approval ends when what it covers changes
+    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" }, approval: "${mcpCleared}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: approval_required, answer.reason: changed }
+      len: { answer.preview.cards: 2 }
+      save: { mcpCleared: answer.approvalKey }
+
+  - name: and the new one runs
+    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" }, approval: "${mcpCleared}" }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.result.removed: 2 }
+
+  # --- Tasks ------------------------------------------------------------------
+  - name: tasks lists what the app queued
+    mcp: { tool: tasks, args: { action: list, status: completed }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.a2app: true }
+      has: [answer.tasks]
+
+  - name: a task that does not exist is not found
+    mcp: { tool: tasks, args: { action: claim, id: task_nope }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: task_not_found }

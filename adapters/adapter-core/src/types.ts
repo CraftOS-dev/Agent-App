@@ -111,6 +111,14 @@ export interface OperationDecl {
    * no arguments declares `{}`.
    */
   params: Record<string, ParamDef>;
+  /**
+   * For a destructive operation: the read-only operation that says what it would
+   * do (spec/v0_2/approvals.md §3). It is run with the same arguments when
+   * approval is asked for and again before the call runs; its answer is shown to
+   * whoever approves, and the approval ends when it changes. It holds only what
+   * decides the call: a clock or a random value would never match.
+   */
+  preview?: string;
   /** true for framework-provided ops; excluded from nothing, marked in canon */
   system?: boolean;
 }
@@ -254,6 +262,7 @@ export interface A2AppRequest {
 
 export interface A2AppReply {
   status: number;
+  /** undefined: the reply has no body */
   json: unknown;
   headers?: Record<string, string>;
 }
@@ -314,6 +323,12 @@ export interface A2AppConfig {
    * loopback only.
    */
   publicUrl?: string | null;
+  /**
+   * The transports agents reach the app by, in the order they try them
+   * (manifest.json's `transports`, spec/v0_2/transports.md §2). Omitted: cli,
+   * mcp, http. A list without `mcp` serves no MCP endpoint.
+   */
+  transports?: string[];
   /** declared event types. */
   events?: EventTypeDecl[];
   /** injectable clock, for deterministic tests. */

@@ -206,6 +206,10 @@ export async function run(args: string[], app: string): Promise<number> {
     log.ok(`dev instance of "${project.manifest.name}" is up at ${url} (pid ${pid})`);
     log.info("fresh database — only what your migrations/seed create exists; test data here is disposable");
     log.info("all `a2app` operate commands and `validate` now target this instance until promote or `stop --dev`");
+    log.warn(
+      "MCP tools already connected to this app, and HTTP requests to its usual address, still reach the LIVE app and its data: " +
+        `try the candidate with \`a2app\`, or at its own address, ${url}`,
+    );
     log.info(`next, for this app: validate → walk-verify (skill) → stop → promote → serve`);
     log.raw(
       JSON.stringify(

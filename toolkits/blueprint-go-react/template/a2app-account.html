@@ -288,11 +288,21 @@
             )));
         }
 
+        /** For an agent that connects over MCP: the address its settings ask for.
+         *  The app's own text, so it is used only as a path on this page's origin. */
+        function mcpAddress() {
+          if (typeof app.mcpUrl !== "string" || !/^\/[^/\\]/.test(app.mcpUrl)) return [];
+          return [
+            el("p", { class: "muted small" }, "For an agent that connects over MCP: this address (HTTP), with the token as its bearer token."),
+            el("div", { class: "code" }, new URL(app.mcpUrl, location.origin).href),
+          ];
+        }
+
         const give = form([
           field("Agent name", { name: "agentName", required: true, maxlength: 100, placeholder: "e.g. Claude Code on my laptop" }),
           el("label", null, "It can", el("select", { name: "access" },
-            el("option", { value: "all" }, "Do everything you can do"),
-            el("option", { value: "read" }, "Only read"))),
+            el("option", { value: "read", selected: true }, "Only read"),
+            el("option", { value: "all" }, "Do everything you can do"))),
           el("label", null, "For", el("select", { name: "days" },
             el("option", { value: "7" }, "7 days"),
             el("option", { value: "30", selected: true }, "30 days"),
@@ -310,8 +320,9 @@
           });
           if (!r.ok) return r.json.message || "Could not create it.";
           issued.replaceChildren(
-            el("p", { class: "notice" }, "Copy this token now: it is shown once. Give it to the agent as A2APP_TOKEN; it acts as you, and never for more than you can do."),
+            el("p", { class: "notice" }, "Copy this token now: it is shown once. Give it to the agent as A2APP_TOKEN" + (app.id ? `, with A2APP_APP=${app.id} so it goes to no other app` : "") + "; it acts as you, and never for more than you can do."),
             el("div", { class: "code" }, r.json.token),
+            ...mcpAddress(),
           );
           await load();
         });
@@ -417,6 +428,9 @@
         const minutesAgo = Math.max(0, Math.round((Date.now() - Date.parse(ask.requestedAt)) / 60000));
         const error = el("p", { class: "error", role: "alert" });
         const readOnly = el("input", { type: "checkbox", name: "readOnly" });
+        // Read-only unless the person chooses more: an agent that only reads
+        // cannot change anything by mistake.
+        readOnly.checked = true;
         show(
           header("Approve an agent"),
           el("section", null,
@@ -430,7 +444,7 @@
             el("p", { class: "small" }, el("strong", null, "Approve only a request your own agent just showed you."),
               " The name above is whatever the requester typed; a link someone sent you is not your agent asking."),
             el("p", { class: "small" }, `It asks to: ${askedAll ? "do everything you can do" : ask.scopes.join(", ")}, for ${days >= 1 ? `${days} day${days === 1 ? "" : "s"}` : `${Math.round(ask.expiresIn / 60)} minutes`}.`),
-            el("label", { class: "row small" }, readOnly, "Only let it read"),
+            el("label", { class: "row small" }, readOnly, "Only let it read (untick to let it make changes too)"),
             el("p", { class: "muted small" }, "It can never do more than you can, and it stops if your account is deactivated."),
             el("div", { class: "row" },
               el("button", {
@@ -472,7 +486,7 @@
 
       (async () => {
         const id = await api("GET", "/api/_a2app");
-        if (id.ok) app = { name: (id.json.app && id.json.app.name) || "This app", authMode: id.json.authMode || "none" };
+        if (id.ok) app = { name: (id.json.app && id.json.app.name) || "This app", authMode: id.json.authMode || "none", mcpUrl: id.json.mcpUrl, id: id.json.app && /^[\w.-]+$/.test(String(id.json.app.id)) ? id.json.app.id : null };
         document.title = `Account · ${app.name}`;
         window.addEventListener("hashchange", route);
         await route();

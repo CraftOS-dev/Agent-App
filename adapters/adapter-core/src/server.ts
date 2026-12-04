@@ -14,6 +14,8 @@ import {
   onDeleteOf,
   schemaFingerprint,
   ERROR_CODES,
+  transportsOf,
+  transportsProblem,
   type EntityPrint,
   type NormalizedField,
   type Violation,
@@ -26,19 +28,23 @@ import {
   buildRelation,
   buildRoot,
   modelProblems,
+  operationBlocked,
+  targetParamOf,
   FULL_ACCESS,
   NO_ACCESS,
   type Access,
   type DescribeDeps,
 } from "./describe.js";
-import { AGENT_TEXT, boundAppText } from "./agentText.js";
-import { approvalKey, canonicalize, sha256Prefixed } from "./canon.js";
+import { AGENT_TEXT, boundAppText, transportOrderText } from "./agentText.js";
+import { judgeApproval, plainJson, type Preview } from "./approval.js";
+import { canonicalize, sha256Prefixed } from "./canon.js";
 import { FileStateStore, InMemoryStateStore, knownEventTypes, type StateStore, type StoredTask } from "./store.js";
 import { RateLimiter, DEFAULT_RATE_LIMITS, type RouteClass } from "./rate.js";
 import { hostnameOf, isLoopbackName } from "./network.js";
 import { ACCOUNT_URL, createAccountRoutes, type Manager } from "./accounts.js";
 import { createCredentialRoutes, credentialWire, mintCredential, parseAgentName, TASK_CREDENTIAL_SECONDS } from "./credentials.js";
 import { createDeviceRoutes } from "./device.js";
+import { createMcpRoute, mcpPathFor } from "./mcp.js";
 import { hashSecret, parseCookies, type AccountRow, type SessionRow } from "./auth.js";
 import {
   OperationError,
@@ -257,6 +263,8 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
   // that omits real capability while answering 200.
   {
     const problems = modelProblems({ binding, operations, modules: config.modules, conventions });
+    const unusable = config.transports === undefined ? null : transportsProblem(config.transports);
+    if (unusable) problems.push(unusable);
     const declared = allScopes();
     for (const [capability, { scopes }] of Object.entries(config.capabilities ?? {})) {
       const unknown = scopes.filter((s) => s !== "*" && !declared.has(s));
@@ -366,7 +374,10 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       return ok(buildFind(describeDeps, find, access));
     }
 
-    if (segments.length === 0) return ok(buildRoot(describeDeps, access, { all: req.query["all"] === "true" }));
+    if (segments.length === 0) {
+      const deps = { ...describeDeps, conventions: () => conventions(isLimited(req)) };
+      return ok(buildRoot(deps, access, { all: req.query["all"] === "true" }));
+    }
 
     const [moduleName, entityName, recordId, relationName] = segments;
     const module = describeDeps.modules.find((m) => m.name === moduleName);
@@ -436,7 +447,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     return ok(buildRelation(moduleName!, entityName, recordId, relationName, target, rows));
   }
 
-  function conventions(): Record<string, unknown> {
+  function conventions(limited = false): Record<string, unknown> {
     return {
       writes: "Prefer a declared operation over a raw write where one exists.",
       labels:
@@ -445,10 +456,18 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       honesty:
         "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
       ...(config.conventions ?? {}),
+      // Last, so it is the order the app declares and publishes, whatever else
+      // its conventions say.
+      transports: transportOrderText(transports, limited),
     };
   }
 
   /* --------------------------------------------------------- identity */
+
+  /** The order this app asks agents to try (spec/v0_2/transports.md). Listing
+   *  `mcp` is what serves the endpoint; nothing declared lists all three. */
+  const transports = transportsOf(config.transports);
+  const mcpPath = transports.includes("mcp") ? mcpPathFor(binding.appId) : null;
 
   function identityDoc(): Record<string, unknown> {
     const d = now();
@@ -465,7 +484,9 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       serverTzOffsetMinutes: -d.getTimezoneOffset(),
       authMode: binding.authMode,
       accountUrl: ACCOUNT_URL,
+      transports,
     };
+    if (mcpPath !== null) doc.mcpUrl = mcpPath;
     if (config.env) doc.env = config.env;
     // Published only when the app actually has one: a field that is sometimes an
     // empty string would make a client's "did it change?" comparison lie the
@@ -740,6 +761,34 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     declaredScopes: allScopes,
   });
 
+  const mcpRoute =
+    mcpPath === null
+      ? null
+      : createMcpRoute({
+          appId: binding.appId,
+          appName: binding.appName,
+          adapterVersion: binding.adapterVersion,
+          identity: identityDoc,
+          transportsFor: (req) => transportOrderText(transports, req !== null && isLimited(req)),
+          modules: () => config.modules.map((m) => m.name),
+          route: handle,
+          isForeignOrigin,
+          // A credential that is not good is refused at once, as on every other
+          // route; on an app with accounts, so is having none. Elsewhere a caller
+          // with no credential reads, and its writes meet their own refusal.
+          refusal: (req) => {
+            const presented = credentialOf(req);
+            if (presented) return "reply" in presented ? presented.reply : null;
+            return multiUser ? unauthenticated(req, "This app needs a credential.") : null;
+          },
+          meter: (req) => rateGate(req, "data"),
+          operationReadOnly: (name) => {
+            const decl = opByName.get(name);
+            return decl ? decl.readOnly === true : null;
+          },
+          err,
+        });
+
   const deviceRoutes = createDeviceRoutes({
     store,
     now,
@@ -784,6 +833,18 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       canWrite: (entity) => held.has(`data:${entity}:write`),
       canRun: (operation) => held.has(`op:${operation}`),
     };
+  }
+
+  /**
+   * Whether this caller was given less than the app's owner has: a credential
+   * for someone else, or with fewer scopes than the owner's. A caller with no
+   * credential was given nothing, so nothing of its own is narrower.
+   */
+  function isLimited(req: A2AppRequest): boolean {
+    const presented = credentialOf(req);
+    if (presented === null || "reply" in presented || presented.grant.admin) return false;
+    const { info, held } = presented;
+    return info.role !== "owner" || [...allScopes()].some((scope) => !held.has(scope));
   }
 
   /**
@@ -1095,6 +1156,37 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
 
 
 
+  /**
+   * Why this call is refused by its operation's `appliesWhen`, or null.
+   *
+   * The record is the one the operation's target parameter names, which is how a
+   * record's screen offers it; an operation that names no one record is not held
+   * to it, and a record the caller cannot see is the runner's to answer. The app's
+   * own page is not held to it either: what a person may press there is the
+   * page's to decide, and a page built before this still works.
+   *
+   * The reason reads the record's values, so only a caller who may read it is
+   * told; the rest are told that it does not apply.
+   */
+  async function blockedHere(
+    decl: OperationDecl,
+    args: Record<string, unknown>,
+    ctx: CallContext,
+    req: A2AppRequest,
+  ): Promise<{ record: string; message: string } | null> {
+    if (decl.appliesWhen === undefined || decl.entity === undefined) return null;
+    if (ctx.credentialId === "ui" || ctx.credentialId === "session") return null;
+    const def = binding.entities()[decl.entity];
+    const target = targetParamOf(decl, decl.entity);
+    const id = target === null ? undefined : args[target];
+    if (!def || typeof id !== "string" || id === "") return null;
+    const record = visible(def, ctx, await binding.getRecord(decl.entity, id));
+    const reason = record === null ? null : operationBlocked(decl, def, record);
+    if (reason === null) return null;
+    const why = accessFor(req).canRead(decl.entity) ? reason : "its condition does not hold";
+    return { record: id, message: `"${decl.name}" is not available on this record: ${why}` };
+  }
+
   async function handleOperation(req: A2AppRequest, name: string): Promise<A2AppReply> {
     const limited = rateGate(req, "ops");
     if (limited) return limited;
@@ -1131,26 +1223,47 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       }
     }
 
-    // Approval: a destructive op needs a content-addressed key.
-    if (decl.destructive) {
-      const key = approvalKey(name, args);
-      const provided = req.headers["x-a2app-approval"] ?? req.headers["x-lui-approval"];
-      if (!provided) {
-        store.approvalIssue(key);
-        return err(428, ERROR_CODES.APPROVAL_REQUIRED, `Operation "${name}" is destructive and requires approval.`, {
-          approvalKey: key,
-        });
-      }
-      if (provided !== key || !store.approvalConsume(key)) {
-        return err(428, ERROR_CODES.APPROVAL_REQUIRED, "Approval key does not match this exact call (or has expired).", {
-          approvalKey: key,
-        });
-      }
-    }
-
     if (!binding.runOperation) {
       return err(501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
     }
+
+    // Whether it applies to its record now, as the record's screen says: a
+    // caller over any transport gets the one answer. After the replay check, so
+    // a repeated call that already ran is told that and not that it is blocked;
+    // before approval, so nobody is asked to approve what cannot run.
+    const blocked = await blockedHere(decl, args, ctx, req);
+    if (blocked) {
+      writeAudit(ctx, `op:${name}`, blocked.record, "rejected", ERROR_CODES.OPERATION_BLOCKED);
+      return err(409, ERROR_CODES.OPERATION_BLOCKED, blocked.message, { operation: name, record: blocked.record });
+    }
+
+    // Approval: a destructive op needs the key for this exact call, and for what
+    // the app says the call would do now.
+    if (decl.destructive) {
+      let preview: Preview | null = null;
+      if (decl.preview !== undefined) {
+        // Read-only and run with the caller's own reach, so it shows what this
+        // caller's call would do. It takes no approval and is not audited: it is
+        // part of asking.
+        const previewer = opByName.get(decl.preview)!;
+        const taken = previewer.params ?? {};
+        const previewArgs = Object.fromEntries(Object.entries(args).filter(([k]) => Object.hasOwn(taken, k)));
+        // Held to its own declaration, as a call of it is.
+        const refused = validate(paramFields(previewer), previewArgs, { requireRequired: true });
+        if (refused.length) return guardEnvelope(refused, now().toISOString());
+        try {
+          preview = { operation: decl.preview, result: plainJson(await binding.runOperation(decl.preview, previewArgs, ctx)) };
+        } catch (e) {
+          // What cannot be previewed is not run: the person would be approving blind.
+          if (e instanceof OperationError) return err(e.httpStatus, e.code, e.message, e.extra ?? {});
+          return err(500, "operation_failed", `The preview of "${name}" threw: ${(e as Error).message}`);
+        }
+      }
+      const presented = req.headers["x-a2app-approval"] ?? req.headers["x-lui-approval"];
+      const refusal = judgeApproval(store, { operation: name, args, ctx, presented, preview });
+      if (refusal) return err(428, ERROR_CODES.APPROVAL_REQUIRED, refusal.message, refusal.extra);
+    }
+
     try {
       const result = await binding.runOperation(name, args, ctx);
       if (idemKey) store.idempotencyPut(idemScope, idemKey, name);
@@ -1384,6 +1497,19 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       noteViewer(req);
       return ok(identityDoc());
     }
+    // A caller that says which app it means is answered only by that app
+    // (transports §5). Identity is above: it is how a caller learns the id.
+    const meant = req.headers["x-a2app-app"];
+    if (meant !== undefined && meant !== "" && meant !== binding.appId && isAdapterNamespace(path)) {
+      return err(409, ERROR_CODES.APP_MISMATCH, `This call is for app "${meant}", and the app here is "${binding.appId}".`, {
+        expected: meant,
+        actual: binding.appId,
+      });
+    }
+    if (mcpRoute) {
+      const reply = await mcpRoute(req, path);
+      if (reply) return reply;
+    }
     // How many people have this app open. A COUNT only, and behind a credential:
     // unauthenticated, "how many people are using this right now" is a fact a
     // deployed app should not hand to anyone who asks.
@@ -1437,6 +1563,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
         // reach `accessFor` renders on describe — one source, so the two cannot
         // disagree.
         scopes: caller.held === "anonymous" ? [...reachAsScopes(accessFor(req))].sort() : [...caller.held].sort(),
+        limited: isLimited(req),
       });
     }
     if (path.startsWith("/api/_a2app/auth/")) {

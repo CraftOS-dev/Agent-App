@@ -26,6 +26,7 @@ import {
 import { BODY_CONTROL_FLAGS, buildBody, coerceScalar, flag, positionals } from "../lib/args.js";
 import { UsageError } from "../lib/project.js";
 import { connect, labelFor } from "../lib/target.js";
+import { announceTransport } from "../lib/transportNotice.js";
 import { log } from "../lib/log.js";
 import { callerRefused, reportRefusal } from "../lib/refusal.js";
 
@@ -52,6 +53,7 @@ export async function run(args: string[], app: string): Promise<number> {
     );
   }
   const { client, target, caller } = await connect(app);
+  await announceTransport(client, target);
 
   // `data schema` is entity NAMES, grouped by module — never the whole model.
   // Field detail is one level in, which is what keeps this bounded at any app

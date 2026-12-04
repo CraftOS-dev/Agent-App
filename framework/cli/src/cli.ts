@@ -56,7 +56,7 @@ const COMMANDS: Record<string, CommandMeta> = {
     summary: "Scaffold a new Agent App on a blueprint (`agent-app blueprints` lists them): framework files + ownership canon",
     surface: "agent-app",
     scope: "app",
-    args: "--blueprint <id> [--name <name>] [--port <n>] [--auth-mode none|multi-user] [--checkpoints ui|chat]",
+    args: "--blueprint <id> [--name <name>] [--port <n>] [--auth-mode none|multi-user] [--transport cli|mcp|http] [--checkpoints ui|chat]",
   },
   import: {
     summary: "Install this folder in place through the install pipeline (untrusted): credentials, data and runtime state dropped, system files re-vendored from a local toolkit, fresh identity + port",
@@ -178,14 +178,13 @@ const COMMANDS: Record<string, CommandMeta> = {
 };
 
 /**
- * The first path segments `a2app` keeps for the protocol surface. Everything
- * else in that position is a module name, which is why these eight are forbidden
- * as module names (framework spec 5.1) — a module called `data` would be
- * permanently unreachable, and the build gate rejects one.
+ * The first path segments `a2app` reads as a command. Everything else in that
+ * position is a module name, and so is one written `./tasks`: the place, where an
+ * app has a module of that name, rather than the command.
  *
- * Kept in lockstep with `RESERVED_PATH_SEGMENTS` in `@a2app/rules`, which the
- * gate checks against; this copy exists so the dispatcher does not have to load
- * the rules package to route a command.
+ * Kept in lockstep with `RESERVED_PATH_SEGMENTS` in `@a2app/rules`; this copy
+ * exists so the dispatcher does not have to load the rules package to route a
+ * command.
  */
 const RESERVED_SEGMENTS = new Set(["data", "identity", "whoami", "context", "tasks", "events", "login", "logout"]);
 
@@ -228,7 +227,7 @@ function usage(surface: Surface): void {
     log.raw(`  ${target} is a directory, a registered id/name, or an http(s) URL.`);
     log.raw(`  A URL operates a REMOTE app: its identity is verified and pinned, and the`);
     log.raw(`  credential comes from A2APP_TOKEN or the credential store — never from the app.\n`);
-    log.raw(`  Reserved (never module names):`);
+    log.raw(`  Commands (a module of the same name is ./<name>):`);
   } else {
     log.raw(`  Usage: ${surface} ${target} <verb> [args] [--flags]   (the app comes first)\n`);
   }

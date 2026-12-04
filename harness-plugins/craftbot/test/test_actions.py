@@ -131,6 +131,7 @@ class Actions(unittest.TestCase):
         out = actions["agent_app_marketplace_list"]["fn"]({})
         self.assertEqual(out["status"], "error")
         self.assertIn("npm i -g agent-app-framework", out["message"])
+        self.assertIn("over its MCP server or HTTP", out["message"], "a running app is still reachable")
 
 
 if __name__ == "__main__":

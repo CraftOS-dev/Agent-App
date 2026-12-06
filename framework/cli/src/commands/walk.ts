@@ -239,13 +239,13 @@ function renderLevel(level: DescribeLevel | null, app: string): number {
       log.raw(renderRoot(level));
       break;
     case "module":
-      log.raw(renderModule(level));
+      log.raw(renderModule(level, app));
       break;
     case "entity":
-      log.raw(renderEntityLevel(level));
+      log.raw(renderEntityLevel(level, app));
       break;
     case "record":
-      log.raw(renderRecord(level));
+      log.raw(renderRecord(level, app));
       break;
     case "relation":
       log.raw(
@@ -284,7 +284,18 @@ function renderRoot(level: DescribeRoot): string {
   return [`${level.app.name ?? level.app.id} — ${level.modules.length} modules`, "", ...rows].join("\n");
 }
 
-function renderModule(level: DescribeModule): string {
+/**
+ * An operation as the line that runs it, at the path that identifies it.
+ *
+ * A bare name next to a path invites a guess at how the two combine (`boards
+ * list`, `boards.list` at the root), and each wrong guess costs an agent a turn.
+ * The line it would have built is printed instead, so the caller copies it.
+ */
+function invocation(app: string, path: string, operation: string): string {
+  return `a2app ${app} ${placeWords(path)} ${word(operation)}`;
+}
+
+function renderModule(level: DescribeModule, app: string): string {
   const lines = [`${level.path}${level.summary ? ` — ${level.summary}` : ""}`, ""];
   if (level.entities.length > 0) {
     const width = Math.max(...level.entities.map((e) => e.name.length));
@@ -292,15 +303,15 @@ function renderModule(level: DescribeModule): string {
   }
   if (level.operations.length > 0) {
     lines.push("", "  HERE");
-    const width = Math.max(...level.operations.map((o) => o.name.length));
     for (const o of level.operations) {
-      lines.push(`  ${o.name.padEnd(width)}  ${o.summary ?? ""}${o.destructive ? "   needs approval" : ""}`.trimEnd());
+      lines.push(`  ${invocation(app, level.path, o.name)}${o.destructive ? "   needs approval" : ""}`);
+      if (o.summary) lines.push(`      ${o.summary}`);
     }
   }
   return lines.join("\n") + truncationNote(level.truncated);
 }
 
-function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>): string {
+function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>, app: string): string {
   const entries = Object.entries(level.fields);
   const width = Math.max(0, ...entries.map(([n]) => n.length));
   const fields = entries.map(([name, f]) => {
@@ -312,26 +323,35 @@ function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>): 
   });
   const lines = [`${level.path} — ${entries.length} fields`, "", "  FIELDS", ...fields];
   if (level.operations.length > 0) {
+    // An entity's operations run at one record's path: the walk reads a word
+    // after the entity as an id. So each is shown there, and the parameter that
+    // path fills (the one required ref to this entity) is left out of it.
+    const entity = level.path.split("/").pop();
     lines.push("", "  HERE");
     for (const o of level.operations) {
-      const signature = Object.entries(o.params)
+      const params = Object.entries(o.params);
+      const targets = params.filter(([, p]) => p.type === "ref" && p.entity === entity && p.required === true);
+      const target = targets.length === 1 ? targets[0]![0] : null;
+      const signature = params
+        .filter(([n]) => n !== target)
         .map(([n, p]) => (p.required ? `--${n} <${p.type}>` : `[--${n} <${p.type}>]`))
         .join(" ");
-      lines.push(`  ${o.name} ${signature}`.trimEnd() + (o.destructive ? "   needs approval" : ""));
+      const line = `  ${invocation(app, `${level.path}/{id}`, o.name)} ${signature}`.trimEnd();
+      lines.push(line + (o.destructive ? "   needs approval" : ""));
       if (o.description) lines.push(`      ${o.description}`);
     }
   }
   return lines.join("\n");
 }
 
-function renderRecord(level: DescribeRecord): string {
+function renderRecord(level: DescribeRecord, app: string): string {
   const lines = [`${level.path}${level.label ? ` — ${level.label}` : ""}`, ""];
   if (level.operations.length > 0) {
     lines.push("  HERE");
     for (const o of level.operations) {
       lines.push(
         o.available
-          ? `  ${o.name}${o.destructive ? "   needs approval" : ""}`
+          ? `  ${invocation(app, level.path, o.name)}${o.destructive ? "   needs approval" : ""}`
           : `  ${o.name}   blocked: ${o.blocked}`,
       );
     }

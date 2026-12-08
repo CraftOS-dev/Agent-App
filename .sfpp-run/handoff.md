@@ -1,16 +1,17 @@
 # Handoff
 
 ## Status
-agent-app-2 · Build
+agent-app-2 · Fix
 
 ## Branch
 sfpp/agent-app-2
 
 ## Check
-not run yet
+PASS (no checks configured)
 
 ## Open findings
-none
+- F1 [blocker] The file is absent from the worktree and the diff. The builder notes say 'Check: not run yet' and 'Done this session' is empty.
+- F2 [blocker] The file is absent from the worktree and the diff.
 
 ## Acceptance criteria
 - AC1: docs/agent-app-framework.md exists and follows the SRS layout used in toolkits/blueprint-sidecar/template/reference/requirements.md (Introduction, Product Description, Features, Non-Functional Requirements, Data Requirements, External Interfaces, Out of Scope) with numbered, falsifiable requirements.

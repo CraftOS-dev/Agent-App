@@ -10,7 +10,7 @@ sfpp/agent-app-2
 PASS (no checks configured)
 
 ## Open findings
-- F1 [blocker] The file is absent from the worktree and the diff. The builder notes say 'Check: not run yet' and 'Done this session' is empty.
+- F1 [blocker] The file is absent from the worktree and the diff. Glob on docs/** returns no files.
 - F2 [blocker] The file is absent from the worktree and the diff.
 
 ## Acceptance criteria

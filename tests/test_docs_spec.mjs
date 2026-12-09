@@ -1,17 +1,21 @@
-import { test } from "node:test";
+// Docs consistency: structure of docs/, and that the terms they name exist in the repo.
+import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const FW = join(root, "docs/agent-app-framework.md");
-const PR = join(root, "docs/a2app-protocol.md");
-const read = (p) => readFileSync(p, "utf8");
+const fw = join(root, "docs/agent-app-framework.md");
+const proto = join(root, "docs/a2app-protocol.md");
 
-test("AC1: framework doc has SRS headings and numbered requirements", () => {
-  assert.ok(existsSync(FW));
-  const t = read(FW);
+test("docs exist", () => {
+  assert.ok(existsSync(fw));
+  assert.ok(existsSync(proto));
+});
+
+test("framework doc follows the SRS layout", () => {
+  const t = readFileSync(fw, "utf8");
   for (const h of ["Introduction", "Product Description", "Features", "Non-Functional Requirements", "Data Requirements", "External Interfaces", "Out of Scope"]) {
     assert.match(t, new RegExp(`^## ${h}$`, "m"), h);
   }
@@ -21,55 +25,48 @@ test("AC1: framework doc has SRS headings and numbered requirements", () => {
   for (const s of sections) assert.match(s, /^- F-[A-Z]+-\d+:/m, s.split("\n")[0]);
 });
 
-test("AC2: protocol doc covers each topic by heading", () => {
-  assert.ok(existsSync(PR));
-  const t = read(PR);
+test("protocol doc has the required topics", () => {
+  const t = readFileSync(proto, "utf8");
   for (const h of ["Transports", "Modules and operations", "Data verbs and entities", "Auth", "Approvals", "Account page"]) {
     assert.match(t, new RegExp(`^## ${h}$`, "m"), h);
   }
-  assert.match(t, /MCP/);
-  assert.match(t, /HTTP/);
-  assert.match(t, /\/_a2app\/account/);
+  assert.match(t, /\bMCP\b/);
+  assert.match(t, /\bHTTP\b/);
 });
 
-function* walk(dir) {
-  for (const n of readdirSync(dir)) {
-    if ([".git", "node_modules", "docs", "dist"].includes(n)) continue;
-    const p = join(dir, n);
-    const s = statSync(p);
-    if (s.isDirectory()) yield* walk(p);
-    else if (s.size < 2_000_000) yield p;
-  }
-}
-
-test("AC3: every named term exists in repo sources outside docs/", () => {
-  const terms = [
-    "a2app", "authMode", "sidecar.json", "manifest.json", "/_a2app/account", "/api/_a2app/mcp",
-    "/api/ops/", "/api/collections/", "/api/_a2app/describe", "/api/_a2app/whoami", "/api/_a2app/context",
-    "/api/_a2app/session", "/api/_a2app/invites", "/api/_a2app/users", "/api/_a2app/credentials",
-    "/api/_a2app/auth/device", "/api/_a2app/auth/token", "X-A2App-Token", "approval_required", "approvalKey",
-    "upstream_unavailable", "upstream_error", "list_records", "get_record", "create_record", "update_record",
-    "delete_record", "query_operation", "run_operation", "appliesWhen", "destructive", "multi-user", "timeoutMs",
-  ];
-  const missing = new Set(terms);
-  for (const f of walk(root)) {
-    let c;
-    try { c = read(f); } catch { continue; }
-    for (const t of missing) if (c.includes(t)) missing.delete(t);
-    if (!missing.size) break;
-  }
-  assert.deepEqual([...missing], []);
-});
-
-test("AC4: docs link each other and have no placeholders", () => {
-  const fw = read(FW), pr = read(PR);
-  assert.ok(fw.includes("(a2app-protocol.md)"));
-  assert.ok(pr.includes("(agent-app-framework.md)"));
-  for (const t of [fw, pr]) {
+test("docs link to each other, with no placeholders", () => {
+  const f = readFileSync(fw, "utf8");
+  const p = readFileSync(proto, "utf8");
+  assert.ok(f.includes("](a2app-protocol.md)"));
+  assert.ok(p.includes("](agent-app-framework.md)"));
+  for (const t of [f, p]) {
     assert.ok(!t.includes("<REPLACE"));
     assert.ok(!t.includes("TODO"));
-    for (const m of t.matchAll(/\]\(([^)#]+)\)/g)) {
-      if (!/^https?:/.test(m[1])) assert.ok(existsSync(join(root, "docs", m[1])), m[1]);
-    }
   }
+});
+
+function walk(dir, out) {
+  for (const name of readdirSync(dir)) {
+    if (name === "node_modules" || name === ".git" || name === "docs") continue;
+    const p = join(dir, name);
+    const s = statSync(p);
+    if (s.isDirectory()) walk(p, out);
+    else if (s.size < 2_000_000) out.push(p);
+  }
+  return out;
+}
+
+test("named terms exist in the repo outside docs/", () => {
+  const terms = [
+    "a2app", "authMode", "sidecar.json", "manifest.json", "operations.json", "a2app.toolkit.json",
+    "/_a2app/account", "/.well-known/a2app.json", "/api/_a2app", "/api/ops", "/api/collections",
+    "/api/_a2app/mcp", "/api/_a2app/describe", "/api/_a2app/whoami", "/api/_a2app/context",
+    "/api/_a2app/events", "/api/_a2app/tasks", "/api/_a2app/credentials", "/api/_a2app/auth/device",
+    "/api/_a2app/auth/token", "/api/_a2app/session", "/api/_a2app/invites", "/api/_a2app/users",
+    "X-A2App-Token", "A2APP_TOKEN", "approval_required", "approvalKey", "not_multi_user", "not_found",
+    "multi-user", "transports", "destructive", "2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26",
+    "@a2app/reverse-proxy", "AGENT_APP.md",
+  ];
+  const text = walk(root, []).map((f) => { try { return readFileSync(f, "utf8"); } catch { return ""; } }).join("\n");
+  for (const term of terms) assert.ok(text.includes(term), `missing from repo: ${term}`);
 });

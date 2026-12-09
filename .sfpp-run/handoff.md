@@ -10,7 +10,7 @@ sfpp/agent-app-2
 PASS (no checks configured)
 
 ## Open findings
-- F1 [blocker] The file is absent from the worktree and the diff. Glob on docs/** returns no files.
+- F1 [blocker] The file is absent from the worktree and the diff.
 - F2 [blocker] The file is absent from the worktree and the diff.
 
 ## Acceptance criteria

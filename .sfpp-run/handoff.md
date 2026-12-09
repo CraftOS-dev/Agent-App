@@ -10,7 +10,7 @@ sfpp/agent-app-2
 PASS (no checks configured)
 
 ## Open findings
-- F1 [blocker] The file is missing from the worktree and the diff. tests/test_docs_spec.mjs would fail on the existsSync assertion.
+- F1 [blocker] The file is missing from the worktree and the diff. tests/test_docs_spec.mjs fails at the 'docs exist' assertion.
 - F2 [blocker] The file is missing from the worktree and the diff.
 
 ## Acceptance criteria

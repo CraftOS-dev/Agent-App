@@ -10,8 +10,8 @@ sfpp/agent-app-2
 PASS (no checks configured)
 
 ## Open findings
-- F1 [blocker] Glob docs/** returns no files; diff contains only the test and handoff.
-- F2 [blocker] File absent from worktree and diff.
+- F1 [blocker] The file is missing from the worktree and the diff. tests/test_docs_spec.mjs would fail on the existsSync assertion.
+- F2 [blocker] The file is missing from the worktree and the diff.
 
 ## Acceptance criteria
 - AC1: docs/agent-app-framework.md exists and follows the SRS layout used in toolkits/blueprint-sidecar/template/reference/requirements.md (Introduction, Product Description, Features, Non-Functional Requirements, Data Requirements, External Interfaces, Out of Scope) with numbered, falsifiable requirements.

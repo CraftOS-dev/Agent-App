@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- docs/ now holds a requirements spec for the agent app framework and a spec of the a2app protocol. (agent-app-2)
+
 ## 0.2.5 — protocol 0.2
 
 `agent-app-framework` is released at 0.2.5 with the changes listed under

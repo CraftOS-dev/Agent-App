@@ -336,6 +336,11 @@ class PluginRegistration(unittest.TestCase):
         self.assertEqual(out["argv"], ["crm", "data", "deals", "create", "--json", '{"title":"x & \\"y\\" | z","amount":5}'])
         out = json.loads(self.call("agent_app_run_operation", dir="crm", path="sales/invoices/INV-1", operation="void", fields={"reason": "dup"}, approve="k1"))
         self.assertEqual(out["argv"], ["crm", "sales", "invoices", "INV-1", "void", "--reason", "dup", "--approve", "k1"])
+        # A module named like a command is the place, however the path writes it.
+        for path in ("tasks/jobs", "./tasks/jobs"):
+            self.assertEqual(json.loads(self.call("agent_app_describe", dir="crm", path=path))["argv"], ["crm", "./tasks", "jobs"])
+        out = json.loads(self.call("agent_app_run_operation", dir="crm", path="tasks", operation="archive"))
+        self.assertEqual(out["argv"], ["crm", "./tasks", "archive"])
         out = json.loads(self.call("agent_app_build", dir="crm", blueprint="blueprint-base", name="CRM"))
         self.assertEqual((out["bin"], out["argv"]), ("agent-app", ["crm", "scaffold", "--blueprint", "blueprint-base", "--name", "CRM"]))
         out = json.loads(self.call("agent_app_open", dir="crm", printOnly=True))
@@ -686,6 +691,8 @@ class Engine(unittest.TestCase):
         cases = [
             ["agent_app_describe", {"dir": "crm", "path": ""}],
             ["agent_app_describe", {"dir": "crm", "path": "/sales//invoices/", "all": True}],
+            ["agent_app_describe", {"dir": "crm", "path": "./tasks/jobs"}],
+            ["agent_app_run_operation", {"dir": "crm", "path": "tasks", "operation": "archive"}],
             ["agent_app_find", {"dir": "crm", "term": "invoice"}],
             ["agent_app_list", {"dir": "crm", "entity": "deals", "filter": "stage=won", "sort": "-amount", "limit": 5}],
             ["agent_app_get", {"dir": "crm", "entity": "deals", "id": "D1"}],

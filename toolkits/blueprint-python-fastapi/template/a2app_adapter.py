@@ -2415,11 +2415,13 @@ class _McpEndpoint:
 
     def _describe_path(self, raw: str) -> tuple[str, bool]:
         """A `next` move names a describe path as `describe/board/cards`; the
-        same text is taken here, unless the app has a module called `describe`.
+        same text is taken here. Where the app has a module called `describe`,
+        a path is still read as a move when its second segment is a module.
         Returns (path, whether it asks for every name)."""
         head, *rest = raw.split("?")
         segments = [s for s in head.split("/") if s != ""]
-        if segments[:1] == ["describe"] and not any(m["name"] == "describe" for m in self.app.modules):
+        modules = {m["name"] for m in self.app.modules}
+        if segments[:1] == ["describe"] and ("describe" not in modules or (len(segments) > 1 and segments[1] in modules)):
             segments = segments[1:]
         return "/".join(_place_segment(s) for s in segments), rest[:1] == ["all=true"]
 

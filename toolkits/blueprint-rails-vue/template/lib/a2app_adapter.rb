@@ -2622,11 +2622,15 @@ module A2appAdapter
     end
 
     # A `next` move names a describe path as `describe/board/cards`; the same
-    # text is taken here, unless the app has a module called `describe`.
+    # text is taken here. Where the app has a module called `describe`, a path
+    # is still read as a move when its second segment is a module.
     def describe_path(raw)
       head, query = raw.split("?", -1)
       segments = head.to_s.split("/").reject(&:empty?)
-      segments.shift if segments[0] == "describe" && !@modules.call.include?("describe")
+      modules = @modules.call
+      if segments[0] == "describe" && (!modules.include?("describe") || (segments.length > 1 && modules.include?(segments[1])))
+        segments.shift
+      end
       [segments.map { |s| self.class.place_segment(s) }.join("/"), query == "all=true"]
     end
 

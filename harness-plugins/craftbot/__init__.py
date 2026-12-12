@@ -408,6 +408,23 @@ def _entities(send) -> tuple:
     return 200, {"modules": out}
 
 
+# The first words `a2app` reads as a command. Kept in lockstep with
+# `RESERVED_PATH_SEGMENTS` in `@a2app/rules`.
+_COMMAND_WORDS = frozenset({"data", "identity", "whoami", "context", "tasks", "events", "login", "logout"})
+
+
+def _path_segments(path) -> list:
+    """A path split into its segments. A leading `./` is the CLI's way of writing a module with a command's name."""
+    text = str(path or "")
+    return [p for p in (text[2:] if text.startswith("./") else text).split("/") if p]
+
+
+def _positionals(path: list) -> list:
+    """A path as CLI positionals: a module with a command's name is written `./tasks`, so the CLI reads the
+    place, not the command."""
+    return [f"./{path[0]}", *path[1:]] if path and path[0] in _COMMAND_WORDS else list(path)
+
+
 def _run_operation(send, path: list, operation: str, fields: dict, approve) -> tuple:
     """Invoke an operation found at `path`. At a record's place the CLI fills in the parameter that takes the
     record, so this does too: the record's own screen names it (`targetParam`)."""
@@ -554,9 +571,9 @@ def agent_app_find(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_run_operation(input_data: dict) -> dict:
-    path, operation = [p for p in str(input_data.get("path") or "").split("/") if p], str(input_data["operation"])
+    path, operation = _path_segments(input_data.get("path")), str(input_data["operation"])
     fields, approve = input_data.get("fields") or {}, str(input_data.get("approve") or "")
-    a = [str(input_data["dir"]), *path, operation]
+    a = [str(input_data["dir"]), *_positionals(path), operation]
     for key, value in fields.items():
         a += [f"--{key}", str(value)]
     if approve:

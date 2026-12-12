@@ -262,6 +262,9 @@ function asArgsFor(value: unknown, input: "arg" | "stdin", where: string): Parti
     if (transport === "mcp" && !args.some((a: string) => a.includes(MCP_CONFIG_PLACEHOLDER))) {
       bad(`${where}.mcp`, `must contain "${MCP_CONFIG_PLACEHOLDER}" (how the harness is given the server)`);
     }
+    if (transport !== "mcp" && args.some((a: string) => a.includes(MCP_CONFIG_PLACEHOLDER))) {
+      bad(`${where}.${transport}`, `has "${MCP_CONFIG_PLACEHOLDER}", which only a run over MCP is given: it belongs in \`argsFor.mcp\``);
+    }
     out[transport] = args as string[];
   }
   return out;
@@ -304,6 +307,9 @@ function parseRoute(raw: unknown, where: string): Route {
         bad(`${where}.args`, "must be an array of strings");
       }
       const args = r.args as string[];
+      if (args.some((a) => a.includes(MCP_CONFIG_PLACEHOLDER))) {
+        bad(`${where}.args`, `has "${MCP_CONFIG_PLACEHOLDER}", which only a run over MCP is given: it belongs in \`argsFor.mcp\``);
+      }
       const input = r.input === "stdin" ? "stdin" : "arg";
       if (input === "arg" && !args.some((a) => a.includes(PROMPT_PLACEHOLDER))) {
         bad(
@@ -314,7 +320,7 @@ function parseRoute(raw: unknown, where: string): Route {
       }
       const route: HeadlessRoute = { mode: "headless", command: r.command, args, input, ...asTransports(r.transports, `${where}.transports`) };
       if (r.argsFor !== undefined) route.argsFor = asArgsFor(r.argsFor, input, `${where}.argsFor`);
-      if (route.transports?.includes("mcp") && !(route.argsFor?.mcp ?? args).some((a) => a.includes(MCP_CONFIG_PLACEHOLDER))) {
+      if (route.transports?.includes("mcp") && route.argsFor?.mcp === undefined) {
         bad(`${where}.transports`, `names mcp, so \`argsFor.mcp\` must contain "${MCP_CONFIG_PLACEHOLDER}" (how the harness is given the server)`);
       }
       if (typeof r.cwd === "string") route.cwd = r.cwd;

@@ -5323,8 +5323,9 @@ impl Adapter {
     }
 
     /// A `next` move names a describe path as `describe/board/cards`; the same
-    /// text is taken here, unless the app has a module called `describe`. The
-    /// route it names, and whether the move asked for every name.
+    /// text is taken here. Where the app has a module called `describe`, a path
+    /// is still read as a move when its second segment is a module. The route
+    /// it names, and whether the move asked for every name.
     fn mcp_describe_path(&self, raw: &str) -> (String, bool) {
         let mut parts = raw.split('?');
         let mut segments: Vec<&str> = parts.next().unwrap_or("").split('/').filter(|s| !s.is_empty()).collect();
@@ -5332,7 +5333,7 @@ impl Adapter {
         let is_module = |name: &str| {
             self.modules.as_array().map_or(false, |modules| modules.iter().any(|m| get_str(m, "name") == name))
         };
-        if segments.first() == Some(&"describe") && !is_module("describe") {
+        if segments.first() == Some(&"describe") && (!is_module("describe") || segments.get(1).map_or(false, |&s| is_module(s))) {
             segments.remove(0);
         }
         let path: String = segments.iter().map(|s| format!("/{}", mcp_place_segment(s))).collect();

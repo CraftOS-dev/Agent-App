@@ -7316,8 +7316,9 @@ func (c mcpCall) run(tool string) (int, M) {
 }
 
 // describePath reads a describe path. A `next` move names one as
-// `describe/board/cards`; the same text is taken here, unless the app has a
-// module called `describe`.
+// `describe/board/cards`; the same text is taken here. Where the app has a
+// module called `describe`, a path is still read as a move when its second
+// segment is a module.
 func (c mcpCall) describePath(raw string) (path string, all bool) {
 	parts := strings.Split(raw, "?")
 	segments := []string{}
@@ -7327,11 +7328,15 @@ func (c mcpCall) describePath(raw string) (path string, all bool) {
 		}
 	}
 	if len(segments) > 0 && segments[0] == "describe" {
-		isModule := false
-		for _, m := range c.adapter.modules {
-			isModule = isModule || getStr(m, "name") == "describe"
+		isModule := func(name string) bool {
+			for _, m := range c.adapter.modules {
+				if getStr(m, "name") == name {
+					return true
+				}
+			}
+			return false
 		}
-		if !isModule {
+		if !isModule("describe") || (len(segments) > 1 && isModule(segments[1])) {
 			segments = segments[1:]
 		}
 	}

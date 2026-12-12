@@ -225,7 +225,13 @@ try {
       const send = (status, json) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json));
       if (req.url === "/.well-known/a2app.json") return send(200, { a2app: true, protocol: "0.2", app: { id: who, name: "Desk" }, transports: ["cli", "mcp", "http"], mcpUrl: "/api/_a2app/mcp/desk" });
       const over = req.url === "/api/_a2app/mcp/desk" ? "mcp" : "http";
-      asked.push({ over, token: (req.headers.authorization ?? "").replace("Bearer ", "") || (req.headers["x-a2app-token"] ?? null), app: req.headers["x-a2app-app"] ?? null });
+      asked.push({
+        over,
+        token: (req.headers.authorization ?? "").replace("Bearer ", "") || (req.headers["x-a2app-token"] ?? null),
+        app: req.headers["x-a2app-app"] ?? null,
+        url: req.url,
+        args: over === "mcp" ? JSON.parse(body).params?.arguments : null,
+      });
       const said = refuse ? { ok: false, code: "insufficient_scope", message: "No." } : { a2app: true, over };
       if (over === "http") return send(refuse ? 403 : 200, said);
       return send(200, { jsonrpc: "2.0", id: JSON.parse(body).id, result: { isError: refuse, content: [{ type: "text", text: JSON.stringify(said) }] } });
@@ -252,6 +258,21 @@ try {
     assert.deepEqual((await operate(["http", "cli"], FAKE.cli)).asked, ["http"], "HTTP first is HTTP, the CLI installed or not");
     assert.equal(asked[0].app, "desk", "and the call names the app");
     assert.deepEqual((await operate(["mcp", "cli"], FAKE.cli)).asked, ["mcp"], "and MCP first is MCP");
+
+    // A path as each transport says it: a module with a command's name, an id with a query's mark.
+    const tool = (name, args) => a2appTools(FAKE.cli, FAKE.framework).find((t) => t.name === name).handler({ dir: desk, ...args });
+    await operate(["cli"], FAKE.cli);
+    assert.deepEqual((await tool("agent_app_describe", { path: "tasks" })).json.argv, [desk, "./tasks"], "a module named like a command is the place on the CLI");
+    assert.deepEqual((await tool("agent_app_describe", { path: "./tasks/jobs" })).json.argv, [desk, "./tasks", "jobs"], "…written either way");
+    assert.deepEqual((await tool("agent_app_run_operation", { path: "tasks", operation: "archive" })).json.argv, [desk, "./tasks", "archive"], "…and where an operation runs");
+    await operate(["mcp"], FAKE.cli);
+    asked.length = 0;
+    await tool("agent_app_describe", { path: "./tasks/jobs/Q3?draft" });
+    assert.deepEqual(asked.map((a) => a.args?.path), ["tasks/jobs/Q3%3Fdraft"], "over MCP the path is encoded, as over HTTP");
+    await operate(["http"], FAKE.cli);
+    asked.length = 0;
+    await tool("agent_app_describe", { path: "./tasks/jobs/Q3?draft" });
+    assert.deepEqual(asked.map((a) => a.url), ["/api/_a2app/describe/tasks/jobs/Q3%3Fdraft"], "the same path over HTTP");
 
     refuse = true;
     const no = await operate(["mcp", "http", "cli"], FAKE.cli);

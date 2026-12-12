@@ -92,6 +92,10 @@ class Actions(unittest.TestCase):
         # An app module named like a build verb is still operated with a2app.
         self.assertEqual(self.ran(self.run_action("agent_app_run_operation", dir="crm", path="validate/runs", operation="go", fields={"n": 1})),
                          ("a2app", ["crm", "validate", "runs", "go", "--n", "1"]))
+        # A module named like an a2app command is the place, however the path writes it.
+        for path in ("tasks/jobs", "./tasks/jobs"):
+            self.assertEqual(self.ran(self.run_action("agent_app_run_operation", dir="crm", path=path, operation="go")),
+                             ("a2app", ["crm", "./tasks", "jobs", "go"]))
         self.assertEqual(self.ran(self.run_action("agent_app_find", dir="crm", term="invoice")), ("a2app", ["crm", "--find", "invoice"]))
         self.assertEqual(self.ran(self.run_action("agent_app_validate", dir="crm", no_build="true")), ("agent-app", ["crm", "validate", "--no-build"]))
         self.assertEqual(self.ran(self.run_action("agent_app_build", dir="crm", blueprint="blueprint-base")), ("agent-app", ["crm", "scaffold", "--blueprint", "blueprint-base"]))

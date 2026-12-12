@@ -158,13 +158,28 @@ try {
 
   /* arriving at an app, end to end */
   const answers = { transports: ["http", "cli"] };
+  // A record whose id has a `/` in it: its path holds the id as it stands.
+  const levels = {
+    "/api/_a2app/describe/board": { level: "module", path: "board", entities: [{ name: "cards" }], operations: [], next: ["describe/board/cards"] },
+    "/api/_a2app/describe/board/cards": { level: "entity", path: "board/cards", fields: [], operations: [], next: [] },
+    "/api/_a2app/describe/board/cards/INV%2F2026%2F1": {
+      level: "record",
+      path: "board/cards/INV/2026/1",
+      id: "INV/2026/1",
+      label: null,
+      operations: [{ name: "void", available: true }],
+      next: ["board/cards/INV%2F2026%2F1 void"],
+    },
+  };
   const server = createServer((req, res) => {
     const send = (body) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.url === "/.well-known/a2app.json") {
       return send({ a2app: true, protocol: "0.2", adapterVersion: "0", app: { id: "walked", name: "Walked" }, schemaVersion: "s", serverNow: "", serverTzOffsetMinutes: 0, authMode: "none", accountUrl: "/_a2app/account", ...answers });
     }
     if (req.url.startsWith("/api/_a2app/describe")) {
-      return send({ level: "root", app: { id: "walked", name: "Walked" }, modules: [{ name: "board", entities: 1, operations: 0, access: "full" }], conventions: {}, next: ["describe/board"] });
+      return send(
+        levels[req.url] ?? { level: "root", app: { id: "walked", name: "Walked" }, modules: [{ name: "board", entities: 1, operations: 0, access: "full" }], conventions: {}, next: ["describe/board"] },
+      );
     }
     return res.writeHead(404).end("{}");
   });
@@ -176,6 +191,12 @@ try {
     ok("…on stderr: the screen itself is unchanged", !arrived.stdout.includes("HTTP first") && arrived.stdout.includes("board"));
     answers.transports = ["cli", "http"];
     ok("…and says nothing when it asks for the CLI", !(await cli("a2app", [url], home)).stderr.includes("asks agents to use"));
+    const record = (await cli("a2app", [url, "board", "cards", "INV/2026/1"], home)).stdout;
+    check(
+      "a record's lines keep its id one word, though it has a `/` in it",
+      record.split("\n").filter((l) => l.includes(" void")).map((l) => l.trim().replace(/^→ /, "")),
+      [`a2app ${url} board cards INV/2026/1 void`, `a2app ${url} board cards INV/2026/1 void`],
+    );
 
     /* the gate, on a running app */
     const running = { dir: plain, baseUrl: url, port: server.address().port, manifest: { ...read(plain), transports: ["mcp", "cli"] } };

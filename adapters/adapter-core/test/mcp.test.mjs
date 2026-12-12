@@ -439,6 +439,26 @@ const http = (base, method, path, { token, body, headers = {} } = {}) =>
   await broken.close();
 }
 
+/* ------------------------------------------- a module called `describe` */
+{
+  const binding = new MemoryBinding({
+    appId: APP,
+    appName: "Describe",
+    entities: {
+      board: { module: "describe", fields: [{ name: "title", type: "string" }], seed: [] },
+      cards: { module: "desk", fields: [{ name: "title", type: "string" }], seed: [] },
+    },
+  });
+  const named = await serve(createA2App(binding, { modules: [{ name: "describe" }, { name: "desk" }] }));
+  const at = async (path) => (await tool(named.base, "describe", { path })).answer;
+  check("a move to another module is read as a move", [(await at("describe/desk")).level, (await at("describe/desk")).path], ["module", "desk"]);
+  check("…and one to the module called `describe`", [(await at("describe/describe")).level, (await at("describe/describe")).path], ["module", "describe"]);
+  check("…and one to its entity", [(await at("describe/describe/board")).level, (await at("describe/describe/board")).path], ["entity", "describe/board"]);
+  check("a path that is not a move is the module's", [(await at("describe/board")).level, (await at("describe/board")).path], ["entity", "describe/board"]);
+  check("the module alone", (await at("describe")).path, "describe");
+  await named.close();
+}
+
 /* --------------------------------------------------------------- rate limits */
 {
   const { app } = build({ config: { rateLimits: { data: 3, ops: 2 } } });

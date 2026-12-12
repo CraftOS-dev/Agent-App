@@ -113,6 +113,10 @@ ok("…and arguments that are not a list", refusal({ ...cliOnly, argsFor: { mcp:
 ok("those for MCP must say where the configuration goes", refusal({ ...cliOnly, argsFor: { mcp: ["{prompt}"] } })?.includes("{mcpConfig}"));
 ok("…and where the prompt goes", refusal({ ...cliOnly, argsFor: { mcp: ["{mcpConfig}"] } })?.includes("{prompt}"));
 check("…unless it is on stdin", refusal({ ...cliOnly, args: [], input: "stdin", argsFor: { mcp: ["{mcpConfig}"] } }), null);
+ok("a route that names mcp gives arguments for it", refusal({ ...cliOnly, transports: ["cli", "mcp"] })?.includes("argsFor.mcp"));
+ok("…not its plain ones, which runs by the CLI use too", refusal({ ...cliOnly, transports: ["cli", "mcp"], args: ["--mcp", "{mcpConfig}", "{prompt}"] })?.includes(".args"));
+ok("…nor those for HTTP", refusal({ ...withMcp, argsFor: { ...withMcp.argsFor, http: ["--mcp", "{mcpConfig}", "{prompt}"] } })?.includes("argsFor.http"));
+check("a route that names mcp with arguments for it is accepted", refusal({ ...withMcp, transports: ["cli", "mcp"] }), null);
 if (ownHome === undefined) delete process.env.A2APP_HOME;
 else process.env.A2APP_HOME = ownHome;
 

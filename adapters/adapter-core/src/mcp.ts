@@ -325,11 +325,13 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
   }
 
   /** A `next` move names a describe path as `describe/board/cards`; the same
-   *  text is taken here, unless the app has a module called `describe`. */
+   *  text is taken here. Where the app has a module called `describe`, a path
+   *  is still read as a move when its second segment is a module. */
   function describePath(raw: string): { path: string; all: boolean } {
     const [head = "", query = ""] = raw.split("?", 2);
     let segments = head.split("/").filter((s) => s !== "");
-    if (segments[0] === "describe" && !deps.modules().includes("describe")) segments = segments.slice(1);
+    const modules = deps.modules();
+    if (segments[0] === "describe" && (!modules.includes("describe") || modules.includes(segments[1] ?? ""))) segments = segments.slice(1);
     return { path: segments.map(placeSegment).join("/"), all: query === "all=true" };
   }
 

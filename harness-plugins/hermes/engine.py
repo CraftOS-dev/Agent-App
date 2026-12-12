@@ -407,9 +407,25 @@ def _fields(args: dict, key: str) -> dict:
 
 
 def segments(path: Any) -> list[str]:
-    """A describe path split into CLI positionals. An empty path is the app
-    root, which is a real destination: the screen an agent lands on."""
-    return [s for s in _s(path if path is not None else "").split("/") if s]
+    """A describe path split into its segments. An empty path is the app
+    root, which is a real destination: the screen an agent lands on. A leading
+    `./` is the CLI's way of writing a module with a command's name."""
+    text = _s(path if path is not None else "")
+    return [s for s in (text[2:] if text.startswith("./") else text).split("/") if s]
+
+
+# The first words `a2app` reads as a command. Kept in lockstep with
+# `RESERVED_PATH_SEGMENTS` in `@a2app/rules`.
+COMMAND_WORDS = frozenset({"data", "identity", "whoami", "context", "tasks", "events", "login", "logout"})
+
+
+def positionals(path: Any) -> list[str]:
+    """A describe path as CLI positionals: a module with a command's name is
+    written `./tasks`, so the CLI reads the place, not the command."""
+    found = segments(path)
+    if found and found[0] in COMMAND_WORDS:
+        found[0] = f"./{found[0]}"
+    return found
 
 
 def _number(value: Any) -> Any:
@@ -433,7 +449,7 @@ _STR = {"type": "string"}
 
 
 def _describe(a: dict) -> list[str]:
-    argv = [_s(a["dir"]), *segments(a.get("path"))]
+    argv = [_s(a["dir"]), *positionals(a.get("path"))]
     if a.get("all") is True:
         argv.append("--all")
     return argv
@@ -441,9 +457,10 @@ def _describe(a: dict) -> list[str]:
 
 def _describe_request(a: dict, send: wire.Send) -> wire.Answer:
     every = {"all": True} if a.get("all") is True else {}
-    path = a.get("path")
-    return send("GET", "/".join(["/api/_a2app/describe", *map(wire.segment, segments(path))]),
-                "describe", {"path": _s(path if path is not None else ""), **every}, query={"all": "true"} if every else None)
+    at = "/".join(map(wire.segment, segments(a.get("path"))))
+    # Encoded over MCP too, where a path may also carry a query.
+    return send("GET", "/".join(["/api/_a2app/describe", at]) if at else "/api/_a2app/describe",
+                "describe", {"path": at, **every}, query={"all": "true"} if every else None)
 
 
 def _list(a: dict) -> list[str]:
@@ -473,7 +490,7 @@ def _update_request(a: dict, send: wire.Send) -> wire.Answer:
 
 
 def _run_operation(a: dict) -> list[str]:
-    argv = [_s(a["dir"]), *segments(a.get("path")), _s(a["operation"])]
+    argv = [_s(a["dir"]), *positionals(a.get("path")), _s(a["operation"])]
     for key, value in _fields(a, "fields").items():
         argv += [f"--{key}", _s(value)]
     if a.get("approve") is not None:

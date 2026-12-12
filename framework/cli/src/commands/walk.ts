@@ -295,6 +295,13 @@ function invocation(app: string, path: string, operation: string): string {
   return `a2app ${app} ${placeWords(path)} ${word(operation)}`;
 }
 
+/** A record's place as command words. Its `path` holds the id as it stands,
+ *  which may itself contain a `/` or a `%`, so the id is one word of its own. */
+function recordWords(level: DescribeRecord): string {
+  const [module = "", entity = ""] = level.path.split("/");
+  return [placeSegment(module), entity, String(level.id)].map(word).join(" ");
+}
+
 function renderModule(level: DescribeModule, app: string): string {
   const lines = [`${level.path}${level.summary ? ` — ${level.summary}` : ""}`, ""];
   if (level.entities.length > 0) {
@@ -351,7 +358,7 @@ function renderRecord(level: DescribeRecord, app: string): string {
     for (const o of level.operations) {
       lines.push(
         o.available
-          ? `  ${invocation(app, level.path, o.name)}${o.destructive ? "   needs approval" : ""}`
+          ? `  a2app ${app} ${recordWords(level)} ${word(o.name)}${o.destructive ? "   needs approval" : ""}`
           : `  ${o.name}   blocked: ${o.blocked}`,
       );
     }

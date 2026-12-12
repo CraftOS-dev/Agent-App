@@ -170,12 +170,26 @@ function fieldsOf(args: Record<string, unknown>, key: string): Record<string, un
   return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
 }
 
-/** A describe path split into CLI positionals. An empty path is the app root,
- *  which is a real destination — the screen an agent lands on when it arrives. */
+/** A describe path split into its segments. An empty path is the app root,
+ *  which is a real destination — the screen an agent lands on when it arrives.
+ *  A leading `./` is the CLI's way of writing a module with a command's name. */
 function segments(path: unknown): string[] {
   return String(path ?? "")
+    .replace(/^\.\//, "")
     .split("/")
     .filter((s) => s !== "");
+}
+
+/** The first words `a2app` reads as a command. Kept in lockstep with
+ *  `RESERVED_PATH_SEGMENTS` in `@a2app/rules`. */
+const COMMAND_WORDS = new Set(["data", "identity", "whoami", "context", "tasks", "events", "login", "logout"]);
+
+/** A describe path as CLI positionals: a module with a command's name is
+ *  written `./tasks`, so the CLI reads the place, not the command. */
+function positionals(path: unknown): string[] {
+  const [first, ...rest] = segments(path);
+  if (first === undefined) return [];
+  return [COMMAND_WORDS.has(first) ? `./${first}` : first, ...rest];
 }
 
 /** An entity's records, or one of them. */
@@ -219,7 +233,7 @@ export function a2appTools(cliBin = "a2app", frameworkBin = "agent-app"): Harnes
         "returns the whole model.",
       parameters: obj({ dir: DIR, path: { type: "string" }, all: { type: "boolean" } }, ["dir"]),
       handler: (a) => {
-        const argv = [String(a.dir), ...segments(a.path)];
+        const argv = [String(a.dir), ...positionals(a.path)];
         if (a.all === true) argv.push("--all");
         const at = segments(a.path).map(segment).join("/");
         return operate({
@@ -227,7 +241,8 @@ export function a2appTools(cliBin = "a2app", frameworkBin = "agent-app"): Harnes
           argv,
           wire: {
             http: { method: "GET", path: `/api/_a2app/describe${at === "" ? "" : `/${at}`}`, query: a.all === true ? { all: "true" } : {} },
-            mcp: { tool: "describe", args: { path: String(a.path ?? ""), ...(a.all === true ? { all: true } : {}) } },
+            // Encoded over MCP too, where a path may also carry a query.
+            mcp: { tool: "describe", args: { path: at, ...(a.all === true ? { all: true } : {}) } },
           },
         });
       },
@@ -345,7 +360,7 @@ export function a2appTools(cliBin = "a2app", frameworkBin = "agent-app"): Harnes
         ["dir", "path", "operation"],
       ),
       handler: (a) => {
-        const argv = [String(a.dir), ...segments(a.path), String(a.operation)];
+        const argv = [String(a.dir), ...positionals(a.path), String(a.operation)];
         for (const [k, v] of Object.entries(fieldsOf(a, "fields"))) argv.push(`--${k}`, String(v));
         if (a.approve != null) argv.push("--approve", String(a.approve));
         const approve = a.approve != null ? String(a.approve) : null;

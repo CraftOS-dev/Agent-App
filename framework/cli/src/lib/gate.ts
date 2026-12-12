@@ -215,6 +215,35 @@ export async function runBudgetGate(project: Project): Promise<BudgetGateResult>
 }
 
 /**
+ * That an app which puts MCP first serves it (spec/v0_2/transports.md §2),
+ * checked on the running app: only its adapter knows. A list with MCP further
+ * down is fine on an adapter without it, since agents pass it over.
+ */
+export async function runTransportGate(project: Project): Promise<BudgetGateResult> {
+  const declared = project.manifest.transports;
+  if (!Array.isArray(declared) || declared[0] !== "mcp") return { errors: [], unchecked: [] };
+  const step = "transports (the first one is served)";
+  let identity;
+  try {
+    identity = await (await clientFor(project)).identity();
+  } catch {
+    identity = null;
+  }
+  if (identity === null) {
+    const reason = "the app is not running, so what it serves could not be read — run `serve` first";
+    log.warn(`UNCHECKED: ${step} — ${reason}`);
+    return { errors: [], unchecked: [{ step, reason }] };
+  }
+  if (typeof identity.mcpUrl === "string") {
+    log.ok(step);
+    return { errors: [], unchecked: [] };
+  }
+  log.error(`${step} failed`);
+  const message = 'manifest.json puts "mcp" first in `transports`, but this app serves no MCP endpoint. Put "cli" or "http" first, or remove the key.';
+  return { errors: [{ step, message }], unchecked: [] };
+}
+
+/**
  * Who a multi-user app answers (spec/v0_2/auth.md §4, §9), checked on the
  * running app the way a stranger would meet it: sign-in must be on, and no
  * entity may be readable by a request with no session and no credential. That

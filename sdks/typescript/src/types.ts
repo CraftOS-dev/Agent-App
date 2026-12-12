@@ -4,7 +4,7 @@
  * These mirror the normative JSON Schemas in `spec/v0_2/schema/*.json`. Where
  * these types and a schema disagree, the schema wins.
  */
-import type { ProtocolType } from "@a2app/rules";
+import type { ProtocolType, Transport } from "@a2app/rules";
 
 export const PROTOCOL_VERSION = "0.2";
 
@@ -28,6 +28,12 @@ export interface Identity {
   authMode?: "none" | "multi-user";
   /** 0.2: the path of the app's account page (sign in, approve an agent). */
   accountUrl?: string;
+  /** the app's transports in the order it asks agents to try them, without any
+   *  it does not serve. Absent on an app that predates them (transports.md §3). */
+  transports?: Transport[];
+  /** the path of the app's MCP endpoint, when it serves one. Resolve it with
+   *  `mcpEndpoint`, which refuses anything but a path on the app's own origin. */
+  mcpUrl?: string;
   /** non-normative extension used by safe-evolve: "dev" | "live" */
   env?: string;
   /**
@@ -64,6 +70,9 @@ export interface OperationDecl {
   idempotent?: boolean;
   /** the entity this operation acts on; absent = module-level */
   entity?: string;
+  /** a destructive operation's preview: the read-only operation whose answer
+   *  comes with its 428 (spec/v0_2/approvals.md §3) */
+  preview?: string;
   /** typed parameters, in the same vocabulary as entity fields */
   params: Record<string, DescribeField>;
 }
@@ -83,8 +92,9 @@ export type DescribeLevel =
   | DescribeRelation
   | DescribeFind;
 
-/** How much of a module the calling credential can reach. */
-export type ModuleAccess = "full" | "read-only" | "none";
+/** How much of a module the calling credential can use: everything in it, some
+ *  of what changes it, nothing that changes it, or nothing. */
+export type ModuleAccess = "full" | "partial" | "read-only" | "none";
 
 /** The app's home screen: O(modules), never O(entities). */
 export interface DescribeRoot {

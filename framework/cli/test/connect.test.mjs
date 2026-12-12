@@ -309,6 +309,50 @@ await withHome(async () => {
   });
 });
 
+/* ------------------------------------------- what a call says about itself */
+
+// The identity probe decides whether this is the app the credential is for, so
+// the credential is not in it. Once it is known, every call names the app.
+await withHome(async (home) => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push({ url: req.url, token: req.headers["x-a2app-token"], app: req.headers["x-a2app-app"] });
+    const send = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    if (req.url === "/.well-known/a2app.json") return send(200, identityFor("named", "0.2"));
+    if (req.headers["x-a2app-app"] !== "named") return send(409, { a2app: true, ok: false, code: "app_mismatch" });
+    return send(200, { a2app: true, credentialId: "cred_1" });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    writeFileSync(join(home, "credentials.json"), JSON.stringify({ version: 1, credentials: [{ origin: base, token: "a2a_secret" }] }));
+    const client = await clientForTarget(resolveTarget(base));
+    check("identity is asked for without the credential", seen, [{ url: "/.well-known/a2app.json" }]);
+    const me = await client.whoami();
+    check("every later call carries it, and names the app", [seen[1].token, seen[1].app, me?.credentialId], ["a2a_secret", "named", "cred_1"]);
+
+    // A2APP_TOKEN wins over the stored one, and A2APP_APP says which app it is
+    // for. An address met for the first time is asked who it is, and no more.
+    const env = { A2APP_TOKEN: process.env.A2APP_TOKEN, A2APP_APP: process.env.A2APP_APP };
+    try {
+      Object.assign(process.env, { A2APP_TOKEN: "a2a_task", A2APP_APP: "named" });
+      seen.length = 0;
+      await (await clientForTarget(resolveTarget(base))).whoami();
+      check("a token for this app is the one sent", seen.filter((s) => s.token).map((s) => s.token), ["a2a_task"]);
+      process.env.A2APP_APP = "another";
+      rmSync(knownAppsPath(), { force: true });
+      seen.length = 0;
+      const refused = await thrown(async () => (await clientForTarget(resolveTarget(base))).whoami());
+      ok("one for another app is refused", refused !== null && /A2APP_TOKEN is for the app another/.test(refused.message));
+      check("…and nothing was sent but the question", seen.map((s) => [s.url, s.token]), [["/.well-known/a2app.json", undefined]]);
+    } finally {
+      for (const [name, value] of Object.entries(env)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 /* ---------------------------------------------------------------- report */
 
 if (failures.length > 0) {

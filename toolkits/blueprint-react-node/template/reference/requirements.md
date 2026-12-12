@@ -190,6 +190,7 @@ needing a diagram.
 ## Operations Design
 | Operation | Module | Entity | appliesWhen | Params | Flags |
 | --- | --- | --- | --- | --- | --- |
-| clear-done | planning | — | — | {} | destructive |
+| clear-done | planning | — | — | {} | destructive; preview list-done |
+| list-done | planning | — | — | {} | readOnly, idempotent |
 | count-tasks | planning | — | — | {} | readOnly, idempotent |
 | complete-task | planning | tasks | status ≠ done | task (ref, required) | — |

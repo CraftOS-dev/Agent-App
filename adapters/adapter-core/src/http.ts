@@ -115,6 +115,11 @@ export function a2appMiddleware(app: A2App): (req: IncomingMessage, res: ServerR
         next(req, res);
         return;
       }
+      if (reply.json === undefined) {
+        res.writeHead(reply.status, { ...(reply.headers ?? {}) });
+        res.end();
+        return;
+      }
       const headers = { "content-type": "application/json", ...(reply.headers ?? {}) };
       res.writeHead(reply.status, headers);
       res.end(JSON.stringify(reply.json));

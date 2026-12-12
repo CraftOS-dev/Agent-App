@@ -53,6 +53,10 @@ export interface A2AppClientOptions {
   token?: string | null;
   /** self-declared agent name recorded in the audit log (X-A2App-Agent) */
   agentName?: string;
+  /** the app this client is for. Sent with every call (X-A2App-App), so an app
+   *  that now answers at this address refuses it instead of acting on it. Set
+   *  later with {@link A2AppClient.pinTo}, once identity has said which app it is. */
+  appId?: string | null;
   /** per-request timeout in ms (default 15000). A black-hole port would otherwise
    *  hang an operate command forever; on timeout the request aborts and throws
    *  {@link A2AppUnreachableError} (CLI exit 3). Pass 0 to disable. */
@@ -110,6 +114,7 @@ export class A2AppClient {
   readonly baseUrl: string;
   private token: string | null;
   private agentName: string;
+  private appId: string | null;
   private timeoutMs: number;
   private maxResponseBytes: number;
 
@@ -117,8 +122,14 @@ export class A2AppClient {
     this.baseUrl = opts.baseUrl.replace(/\/$/, "");
     this.token = opts.token ?? null;
     this.agentName = opts.agentName ?? "a2app-sdk";
+    this.appId = opts.appId ?? null;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  }
+
+  /** Hold every later call to this app (X-A2App-App). */
+  pinTo(appId: string): void {
+    this.appId = appId;
   }
 
   /** Low-level request. Throws {@link A2AppUnreachableError} on network failure;
@@ -129,15 +140,20 @@ export class A2AppClient {
     path: string,
     body?: unknown,
     extraHeaders?: Record<string, string>,
+    opts: { anonymous?: boolean } = {},
   ): Promise<A2AppResponse> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       "X-A2App-Agent": this.agentName,
     };
-    if (this.token !== null) headers["X-A2App-Token"] = this.token;
+    if (this.token !== null && opts.anonymous !== true) headers["X-A2App-Token"] = this.token;
+    if (this.appId !== null) headers["X-A2App-App"] = this.appId;
     if (extraHeaders) Object.assign(headers, extraHeaders);
 
-    const init: RequestInit = { method, headers };
+    // A redirect would carry the credential to wherever it points: `fetch` drops
+    // only Authorization on another origin. Nothing else is worth following it for.
+    const carriesToken = headers["X-A2App-Token"] !== undefined;
+    const init: RequestInit = { method, headers, redirect: carriesToken ? "manual" : "follow" };
     if (body !== undefined) init.body = JSON.stringify(body);
 
     // Per-request timeout: without it a bare fetch to a black-hole port hangs
@@ -167,6 +183,12 @@ export class A2AppClient {
       throw new A2AppUnreachableError(describeFetchError(err), { cause: err });
     } finally {
       if (timer) clearTimeout(timer);
+    }
+
+    if (carriesToken && res.status >= 300 && res.status < 400) {
+      const message = `${this.baseUrl} redirects to ${res.headers.get("location") ?? "another address"}. The credential was not sent there: address the app where it answers.`;
+      const json = { ok: false, code: "redirected", message };
+      return { status: res.status, body: JSON.stringify(json), json, ok: false };
     }
 
     let text: string;
@@ -243,10 +265,13 @@ export class A2AppClient {
    * refusal that actually occurred. A deployed app behind a proxy hits this on
    * its first request, which is the worst possible time to be told the wrong
    * thing.
+   *
+   * Sent without the credential: the document is public, and it is what a caller
+   * reads to decide whether this is the app its credential is for.
    */
   async identity(): Promise<Identity | null> {
     for (const path of ["/.well-known/a2app.json", "/api/_a2app"]) {
-      const res = await this.request("GET", path);
+      const res = await this.request("GET", path, undefined, undefined, { anonymous: true });
       if (!res.ok) continue;
       const id = res.json as Identity | null;
       if (id && id.a2app === true) return id;
@@ -265,14 +290,15 @@ export class A2AppClient {
    * `path` is the location to describe — `""` for the root, `"sales"` for a
    * module, `"sales/invoices"` for an entity, `"sales/invoices/INV-1"` for a
    * record, and one more segment for a sub-resource. Segments are encoded here
-   * because entity names and record ids are the app's, not this client's.
+   * because entity names and record ids are the app's, not this client's. A name
+   * or id may hold a slash: pass the segments themselves, as an array, then.
    *
    * Returns null on any non-2xx: a level that cannot be read is indistinguishable
    * from one that is not there, and the caller decides what to do about it.
    */
-  async describe(path = "", opts: { all?: boolean } = {}): Promise<DescribeLevel | null> {
-    const segments = path.split("/").filter((s) => s !== "");
-    const suffix = segments.map(encodeURIComponent).join("/");
+  async describe(path: string | readonly string[] = "", opts: { all?: boolean } = {}): Promise<DescribeLevel | null> {
+    const segments = typeof path === "string" ? path.split("/").filter((s) => s !== "") : path;
+    const suffix = segments.map(segment).join("/");
     const query = opts.all === true ? "?all=true" : "";
     const res = await this.request("GET", `/api/_a2app/describe${suffix ? `/${suffix}` : ""}${query}`);
     if (!res.ok) return null;
@@ -287,13 +313,13 @@ export class A2AppClient {
 
   /** One entity's fields and the operations that act on it. */
   async describeEntity(module: string, entity: string): Promise<DescribeEntity | null> {
-    const level = await this.describe(`${module}/${entity}`);
+    const level = await this.describe([module, entity]);
     return level?.level === "entity" ? level : null;
   }
 
   /** One record, and which operations its current state allows. */
   async describeRecord(module: string, entity: string, id: string): Promise<DescribeRecord | null> {
-    const level = await this.describe(`${module}/${entity}/${id}`);
+    const level = await this.describe([module, entity, id]);
     return level?.level === "record" ? level : null;
   }
 
@@ -325,7 +351,7 @@ export class A2AppClient {
   /* ------------------------------------------------------------------ data */
 
   private recordsPath(entity: string): string {
-    return `/api/collections/${entity}/records`;
+    return `/api/collections/${segment(entity)}/records`;
   }
 
   listRecords(
@@ -341,7 +367,7 @@ export class A2AppClient {
   }
 
   getRecord(entity: string, id: string): Promise<A2AppResponse> {
-    return this.request("GET", `${this.recordsPath(entity)}/${id}`);
+    return this.request("GET", `${this.recordsPath(entity)}/${segment(id)}`);
   }
 
   createRecord(
@@ -358,11 +384,11 @@ export class A2AppClient {
     body: Record<string, unknown>,
     idempotencyKey?: string,
   ): Promise<A2AppResponse> {
-    return this.request("PATCH", `${this.recordsPath(entity)}/${id}`, body, idem(idempotencyKey));
+    return this.request("PATCH", `${this.recordsPath(entity)}/${segment(id)}`, body, idem(idempotencyKey));
   }
 
   deleteRecord(entity: string, id: string): Promise<A2AppResponse> {
-    return this.request("DELETE", `${this.recordsPath(entity)}/${id}`);
+    return this.request("DELETE", `${this.recordsPath(entity)}/${segment(id)}`);
   }
 
   /* ------------------------------------------------------------ operations */
@@ -375,7 +401,7 @@ export class A2AppClient {
     approvalKey?: string,
   ): Promise<A2AppResponse> {
     const headers = approvalKey ? { "X-A2App-Approval": approvalKey } : undefined;
-    return this.request("POST", `/api/ops/${name}`, args ?? {}, headers);
+    return this.request("POST", `/api/ops/${segment(name)}`, args ?? {}, headers);
   }
 
   /* ------------------------------------------------------------ app→agent */
@@ -390,7 +416,7 @@ export class A2AppClient {
   }
 
   getTask(id: string): Promise<A2AppResponse> {
-    return this.request("GET", `/api/_a2app/tasks/${id}`);
+    return this.request("GET", `/api/_a2app/tasks/${segment(id)}`);
   }
 
   /**
@@ -401,23 +427,34 @@ export class A2AppClient {
    */
   claimTask(id: string, credentialId?: string): Promise<A2AppResponse> {
     const body = credentialId === undefined ? {} : { agent: credentialId };
-    return this.request("POST", `/api/_a2app/tasks/${id}/claim`, body);
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/claim`, body);
   }
 
   progressTask(id: string, progress: { step?: string; percent?: number; ask?: unknown }): Promise<A2AppResponse> {
-    return this.request("POST", `/api/_a2app/tasks/${id}/progress`, progress);
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/progress`, progress);
   }
 
   completeTask(
     id: string,
     result: { status: "completed"; result?: Record<string, unknown> } | { status: "failed"; reason: string },
   ): Promise<A2AppResponse> {
-    return this.request("POST", `/api/_a2app/tasks/${id}/complete`, result);
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/complete`, result);
   }
 
   cancelTask(id: string): Promise<A2AppResponse> {
-    return this.request("POST", `/api/_a2app/tasks/${id}/cancel`, {});
+    return this.request("POST", `/api/_a2app/tasks/${segment(id)}/cancel`, {});
   }
+}
+
+/**
+ * One path segment: an entity, an id or an operation is the app's text, and
+ * `?`, `#` or `/` in it would make the URL name something else. `.` and `..`
+ * cannot be written as a segment (every URL parser folds them, encoded or not),
+ * and an empty one would address the whole collection, so those are refused.
+ */
+function segment(value: string): string {
+  if (value === "" || value === "." || value === "..") throw new Error(`"${value}" cannot be addressed over HTTP`);
+  return encodeURIComponent(value);
 }
 
 function idem(key: string | undefined): Record<string, string> | undefined {

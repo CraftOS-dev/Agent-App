@@ -4,7 +4,8 @@ CraftBot is Agent-App-native and registers agent tools as **actions** via the
 `@action` decorator (importing this module registers them in CraftBot's
 ActionRegistry). These actions build, operate, install and import Agent Apps by
 shelling the framework CLIs, so anything an agent does over the A2App protocol,
-CraftBot can do as an action. Loaded inside CraftBot, which provides `agent_core`
+CraftBot can do as an action. An operate action calls the app itself where the
+app puts MCP or HTTP first, or `a2app` is not installed. Loaded inside CraftBot, which provides `agent_core`
 (the `@action` decorator). Set `A2APP_CLI` (operate, default `a2app`) and
 `AGENT_APP_CLI` (build/evolve, default `agent-app`).
 
@@ -14,9 +15,14 @@ The marketplace and import actions keep CraftBot's own names and arguments
 working once CraftBot runs on this framework. Each runs the same `agent-app`
 install pipeline as every other harness; nothing here re-implements it.
 """
+import http.client
 import json
 import os
+import re
 import subprocess
+import time
+import urllib.request
+from urllib.parse import quote, urlencode, urlsplit
 
 from agent_core import action  # provided by CraftBot's runtime
 
@@ -27,7 +33,10 @@ CLI = os.environ.get("A2APP_CLI", "a2app")
 # inferred from the argv would misroute an app with a module called `validate`.
 FRAMEWORK_CLI = os.environ.get("AGENT_APP_CLI", "agent-app")
 
-INSTALL_HINT = "Install with `npm i -g agent-app-framework`, or set A2APP_CLI / AGENT_APP_CLI."
+INSTALL_HINT = (
+    "The person installs it with `npm i -g agent-app-framework`, or sets A2APP_CLI / AGENT_APP_CLI. "
+    "A running app can be operated without them, over its MCP server or HTTP: the operator skill says how."
+)
 
 _OUT = {
     "status": {"type": "string", "example": "success", "description": "'success' or 'error' (mirrors the CLI exit code)."},
@@ -46,23 +55,27 @@ _SOURCE = {
 }
 
 
-def _exec(exe: str, argv: list) -> tuple:
+def _start(exe: str, argv: list) -> tuple:
     """Run one framework CLI with literal argv (no shell). Returns (exit code, stdout, stderr)."""
     cmd = ["node", exe, *argv] if exe.endswith((".js", ".mjs", ".cjs")) else [exe, *argv]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return 3, "", f"framework CLI not found (looked for {exe!r}). {INSTALL_HINT}"
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _missing(exe: str) -> str:
+    return f"framework CLI not found (looked for {exe!r}). {INSTALL_HINT}"
+
+
+def _exec(exe: str, argv: list) -> tuple:
+    try:
+        return _start(exe, argv)
+    except FileNotFoundError:
+        return 3, "", _missing(exe)
 
 
 def _result(code: int, stdout: str, stderr: str) -> dict:
     output = (stdout + stderr).strip()
     return {"status": "success" if code == 0 else "error", "output": output or f"(exit {code})", "exit_code": code}
-
-
-def _operate(argv: list) -> dict:
-    return _result(*_exec(CLI, argv))
 
 
 def _build(argv: list) -> dict:
@@ -109,6 +122,328 @@ def _installed(code: int, stdout: str, stderr: str) -> dict:
     return out
 
 
+# ── Operating an app without the CLI (spec/v0_2/transports.md) ──
+#
+# The Hermes plugin's wire.py, small: CraftBot loads this one file. An app that
+# puts MCP or HTTP first is operated that way; any other one through the CLI,
+# and through the first of the rest when the CLI is not installed. A refusal is
+# the app's answer on all of them, so nothing here tries the next transport
+# because one said no. A token (`A2APP_TOKEN`, for the app `A2APP_APP` names;
+# the one `a2app <app> login` stored; the app's own `.agent-token`) is sent only
+# after the app at that address has said, without it, that it is the app expected.
+
+_ORDER = ("cli", "mcp", "http")
+# Every way a request can fail to get an answer. ValueError is an address or a
+# header that cannot be sent.
+_LOST = (OSError, http.client.HTTPException, ValueError)
+# These two handlers and no others: urllib's own opener also follows redirects,
+# taking the credential with it, and reads the environment's proxies.
+_opener = urllib.request.OpenerDirector()
+_opener.add_handler(urllib.request.HTTPHandler())
+_opener.add_handler(urllib.request.HTTPSHandler())
+
+
+class _Unaddressable(Exception):
+    """An id or a name that no path can carry."""
+
+
+def _segment(value) -> str:
+    """One path segment: ids and names are the app's text."""
+    if str(value) in ("", ".", ".."):
+        raise _Unaddressable(f'"{value}" cannot be addressed over HTTP')
+    return quote(str(value), safe="!*'()")
+
+
+def _records(entity, *record) -> str:
+    """An entity's records, or one of them."""
+    return "/".join(["/api/collections", _segment(entity), "records", *map(_segment, record)])
+
+
+def _read_json(*path) -> dict:
+    try:
+        with open(os.path.join(*path), encoding="utf-8", errors="replace") as fh:
+            value = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _home() -> str:
+    override = os.environ.get("A2APP_HOME", "")
+    return os.path.abspath(override) if override.strip() else os.path.join(os.path.expanduser("~"), ".a2app")
+
+
+def _order_of(declared) -> tuple:
+    return (tuple(t for t in declared if t in _ORDER) if isinstance(declared, list) else ()) or _ORDER
+
+
+def _is_address(app: str) -> bool:
+    return re.match(r"https?://", app, re.IGNORECASE) is not None
+
+
+def _directory_of(app: str):
+    """The app's directory, when `app` names one on this machine."""
+    if _is_address(app):
+        return None
+    if app and os.path.isfile(os.path.join(app, "manifest.json")):
+        return os.path.abspath(app)
+    known = _read_json(_home(), "registry.json").get("apps")
+    known = [row for row in known if isinstance(row, dict)] if isinstance(known, list) else []
+    # A name two apps have names neither.
+    hits = [row for row in known if row.get("id") == app] or [row for row in known if row.get("name") == app]
+    return hits[0]["path"] if len(hits) == 1 and isinstance(hits[0].get("path"), str) else None
+
+
+def _origin(url: str) -> str:
+    """Scheme, host and port, as credentials are stored under. ValueError for what is not an http(s) address."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("not an http(s) address")
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    default = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{host}" + (f":{parts.port}" if parts.port not in (None, default) else "")
+
+
+def _stored_token(origin: str, app_id: str):
+    stored = _read_json(_home(), "credentials.json").get("credentials")
+    here = [c for c in stored if isinstance(c, dict) and c.get("origin") == origin] if isinstance(stored, list) else []
+    hits = [c for c in here if c.get("appId") == app_id] or [c for c in here if "appId" not in c]
+    return hits[0]["token"] if hits and isinstance(hits[0].get("token"), str) else None
+
+
+def _pinned_app(origin: str):
+    """The app an address is held to, once the CLI has been there."""
+    apps = _read_json(_home(), "known-apps.json").get("apps")
+    known = next((a for a in apps if isinstance(a, dict) and a.get("origin") == origin), {}) if isinstance(apps, list) else {}
+    return known["appId"] if isinstance(known.get("appId"), str) else None
+
+
+def _fetch(url: str, timeout: float, method: str = "GET", headers=None, body=None) -> tuple:
+    """One request: (HTTP status, its JSON, or None when it has none)."""
+    until = time.monotonic() + timeout
+    data = None if body is None else json.dumps(body).encode("ascii")
+    request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    with _opener.open(request, timeout=timeout) as response:
+        if response.status in (301, 302, 303, 307, 308):
+            raise OSError("it answered with a redirect, which is not followed")
+        raw = bytearray()
+        try:
+            # The socket's own timeout starts again with every read.
+            while chunk := response.read1(65536):
+                raw += chunk
+                if time.monotonic() > until:
+                    return response.status, None
+            return response.status, json.loads(raw.decode("utf-8-sig", "replace"))
+        except (*_LOST, RecursionError):
+            return response.status, None
+
+
+def _find(app: str):
+    """The app as it answers now (a dict), or why it cannot be reached (a string)."""
+    local, expected, own = _directory_of(app), None, None
+    if local is not None:
+        manifest = _read_json(local, "manifest.json")
+        expected = manifest["id"] if isinstance(manifest.get("id"), str) else None
+        # A candidate takes all operate traffic while it is up, as it does for the CLI.
+        dev = _read_json(local, ".a2app", "dev.json")
+        url, port = dev.get("url"), (dev or manifest).get("port")
+        if not isinstance(url, str) and (not isinstance(port, int) or isinstance(port, bool)):
+            return f"{app} has no port: serve it first"
+        base_url = url if isinstance(url, str) else f"http://127.0.0.1:{port}"
+        try:
+            with open(os.path.join(local, ".agent-token"), encoding="utf-8", errors="replace") as fh:
+                own = fh.read().strip() or None
+        except OSError:
+            pass  # an app that was never served has none
+    elif _is_address(app):
+        base_url = app.rstrip("/")
+    else:
+        return f"{app} is not an Agent App's folder, a registered app or an address"
+    try:
+        origin = _origin(base_url)
+    except ValueError:
+        return f"{base_url} is not an address"
+    if local is None:
+        expected = _pinned_app(origin)
+    identity = {}
+    for path in ("/.well-known/a2app.json", "/api/_a2app"):
+        try:
+            status, doc = _fetch(base_url + path, 5)
+        except _LOST:
+            continue  # not answering there
+        if 200 <= status < 300 and isinstance(doc, dict) and doc.get("a2app") is True:
+            identity = doc
+            break
+    app_id = identity["app"].get("id") if isinstance(identity.get("app"), dict) else None
+    if not isinstance(app_id, str):
+        return f"nothing answers as an Agent App at {base_url}"
+    if expected is not None and app_id != expected:
+        return f"{base_url} answers as app {app_id}, not {expected}: nothing was sent to it"
+    only, handed = os.environ.get("A2APP_APP", "").strip(), os.environ.get("A2APP_TOKEN", "").strip()
+    if handed and only and only != app_id:
+        return f"A2APP_TOKEN is for the app {only} (A2APP_APP), and this is {app_id}: nothing was sent"
+    path = identity.get("mcpUrl")
+    return {
+        "url": base_url, "id": app_id, "token": handed or _stored_token(origin, app_id) or own,
+        "mcp": origin + path if isinstance(path, str) and re.match(r"/[^/\\]", path) else None,
+        "order": _order_of(identity.get("transports")),
+    }
+
+
+def _over_http(app: dict, method: str, path: str, _tool: str, _args: dict, query=None, body=None, headers=None) -> tuple:
+    return _fetch(app["url"] + path + (f"?{urlencode(query)}" if query else ""), 60, method, {
+        "Content-Type": "application/json",
+        "X-A2App-App": app["id"],
+        "X-A2App-Agent": os.environ.get("A2APP_AGENT", "plugin"),
+        **({"X-A2App-Token": app["token"]} if app["token"] else {}),
+        **(headers or {}),
+    }, body)
+
+
+def _over_mcp(app: dict, _method: str, _path: str, tool: str, args: dict, **_http) -> tuple:
+    status, reply = _fetch(app["mcp"], 60, "POST", {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-11-25",
+        **({"Authorization": f"Bearer {app['token']}"} if app["token"] else {}),
+    }, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+    doc = reply if isinstance(reply, dict) else {}
+    result = doc.get("result")
+    if not isinstance(result, dict):
+        error = doc.get("error")
+        data = error.get("data") if isinstance(error, dict) else None
+        return 400 if status < 300 else status, next((d for d in (data, error) if d is not None), reply)
+    content = result.get("content")
+    first = content[0] if isinstance(content, list) and content else None
+    text = first.get("text") if isinstance(first, dict) else None
+    text = text if isinstance(text, str) else "null"
+    try:
+        said = json.loads(text)
+    except (ValueError, RecursionError):
+        said = {"message": text}
+    return 400 if result.get("isError") is True else 200, said
+
+
+def _answer(status: int, doc) -> tuple:
+    """What the app answered, as the CLI says it: (exit code, stdout, stderr)."""
+    said = doc if isinstance(doc, dict) else {}
+    why = next((said[key] for key in ("message", "code") if said.get(key) is not None), f"HTTP {status}")
+    # An app's JSON may hold a lone surrogate, which the host could not encode.
+    out, err = (text.encode("utf-8", "replace").decode("utf-8") for text in (json.dumps(doc, ensure_ascii=False), str(why)))
+    return (0, out, "") if status < 300 else (1, f"{out}\n", err)
+
+
+def _over(transport: str, app: dict, call):
+    """The call over one transport, or None when that one cannot be reached and another may be tried."""
+    wrote = False
+
+    def send(method, path, tool, args, **http_only):
+        nonlocal wrote
+        wrote = wrote or method != "GET"
+        return (_over_mcp if transport == "mcp" else _over_http)(app, method, path, tool, args, **http_only)
+
+    try:
+        return _answer(*call(send))
+    except _Unaddressable as exc:
+        return 2, "", str(exc)
+    except _LOST as exc:
+        if not wrote:
+            return None
+        # Reached and then lost: a write may have happened, so it is not repeated by another route. Only
+        # reading moves on. Only an OSError says why: the others quote the request, and it holds the token.
+        why = getattr(exc, "reason", exc) if isinstance(exc, OSError) else type(exc).__name__
+        return 3, "", f"{app['url']} stopped answering: {why}"
+
+
+def _operate(argv: list, call) -> dict:
+    """Run one operate call by the first transport of the app's order that can be reached. An app on this
+    machine whose manifest puts the CLI first, or says nothing, goes straight to it. One that is not here is
+    asked for its order first. `call(send)` is the same call without it, where `send(method, path, tool, args, query=, body=, headers=)` is one request: HTTP
+    takes the path and the keywords, MCP takes the tool and its arguments."""
+
+    def cli():
+        try:
+            return _start(CLI, argv)
+        except FileNotFoundError:
+            return None
+
+    local = _directory_of(argv[0])
+    declared = None if local is None else _read_json(local, "manifest.json").get("transports")
+    order = _order_of(declared)
+    if local is not None and order[0] == "cli":
+        result = cli()
+        if result is not None:
+            return _result(*result)
+    app = _find(argv[0])
+    if isinstance(app, str):
+        # The CLI says it better, where there is one.
+        return _result(*(cli() or (3, "", f"{_missing(CLI)}\n{app}")))
+    if not isinstance(declared, list):
+        order = app["order"]
+    for transport in (*order, *(t for t in _ORDER if t not in order)):
+        if transport == "mcp" and app["mcp"] is None:
+            continue
+        result = cli() if transport == "cli" else _over(transport, app, call)
+        if result is not None:
+            return _result(*result)
+    return _result(3, "", _missing(CLI))
+
+
+def _entities(send) -> tuple:
+    """Every entity's name, by module: what the CLI's `data schema` prints."""
+    status, root = send("GET", "/api/_a2app/describe", "describe", {})
+    if status >= 300:
+        return status, root
+    listed = root.get("modules") if isinstance(root, dict) else None
+    out = {}
+    for module in listed if isinstance(listed, list) else []:
+        if not isinstance(module, dict) or module.get("access") == "none" or module.get("entities") == 0:
+            continue
+        name = str(module.get("name"))
+        status, screen = send("GET", f"/api/_a2app/describe/{_segment(name)}", "describe", {"path": name, "all": True}, query={"all": "true"})
+        if status >= 300:
+            return status, screen
+        found = screen.get("entities") if isinstance(screen, dict) else None
+        out[name] = [e["name"] for e in found if isinstance(e, dict) and "name" in e] if isinstance(found, list) else []
+    return 200, {"modules": out}
+
+
+# The first words `a2app` reads as a command. Kept in lockstep with
+# `RESERVED_PATH_SEGMENTS` in `@a2app/rules`.
+_COMMAND_WORDS = frozenset({"data", "identity", "whoami", "context", "tasks", "events", "login", "logout"})
+
+
+def _path_segments(path) -> list:
+    """A path split into its segments. A leading `./` is the CLI's way of writing a module with a command's name."""
+    text = str(path or "")
+    return [p for p in (text[2:] if text.startswith("./") else text).split("/") if p]
+
+
+def _positionals(path: list) -> list:
+    """A path as CLI positionals: a module with a command's name is written `./tasks`, so the CLI reads the
+    place, not the command."""
+    return [f"./{path[0]}", *path[1:]] if path and path[0] in _COMMAND_WORDS else list(path)
+
+
+def _run_operation(send, path: list, operation: str, fields: dict, approve) -> tuple:
+    """Invoke an operation found at `path`. At a record's place the CLI fills in the parameter that takes the
+    record, so this does too: the record's own screen names it (`targetParam`)."""
+    if len(path) == 3:
+        # Encoded over MCP too, where a path may also carry a query.
+        at = "/".join(map(_segment, path))
+        status, screen = send("GET", f"/api/_a2app/describe/{at}", "describe", {"path": at})
+        if status >= 300:
+            return status, screen
+        listed = screen.get("operations") if isinstance(screen, dict) else None
+        found = [o for o in listed if isinstance(o, dict) and o.get("name") == operation] if isinstance(listed, list) else []
+        target = found[0].get("targetParam") if found else None
+        if isinstance(target, str) and target not in fields:
+            fields = {**fields, target: path[2]}
+    return send("POST", f"/api/ops/{_segment(operation)}", "run_operation",
+                {"operation": operation, "args": fields, **({"approval": approve} if approve else {})},
+                body=fields, headers={"X-A2App-Approval": approve} if approve else None)
+
+
 @action(
     name="agent_app_describe",
     description="Read an Agent App's entities, fields, and declared operations.",
@@ -116,7 +451,7 @@ def _installed(code: int, stdout: str, stderr: str) -> dict:
     input_schema={"dir": _DIR}, output_schema=_OUT,
 )
 def agent_app_describe(input_data: dict) -> dict:
-    return _operate([str(input_data["dir"]), "data", "schema"])
+    return _operate([str(input_data["dir"]), "data", "schema"], _entities)
 
 
 @action(
@@ -139,7 +474,11 @@ def agent_app_list(input_data: dict) -> dict:
         a += ["--sort", str(input_data["sort"])]
     if input_data.get("limit") is not None:
         a += ["--limit", str(input_data["limit"])]
-    return _operate(a)
+    asked = {key: str(input_data[key]) for key in ("filter", "sort") if input_data.get(key)}
+    limit = {"perPage": input_data["limit"]} if input_data.get("limit") is not None else {}
+    return _operate(a, lambda send: send(
+        "GET", _records(input_data["entity"]), "list_records", {"entity": str(input_data["entity"]), **asked, **limit}, query={**asked, **limit},
+    ))
 
 
 @action(
@@ -150,7 +489,10 @@ def agent_app_list(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_get(input_data: dict) -> dict:
-    return _operate([str(input_data["dir"]), "data", str(input_data["entity"]), "get", str(input_data["id"])])
+    entity, record = str(input_data["entity"]), str(input_data["id"])
+    return _operate([str(input_data["dir"]), "data", entity, "get", record], lambda send: send(
+        "GET", _records(entity, record), "get_record", {"entity": entity, "id": record},
+    ))
 
 
 @action(
@@ -161,7 +503,10 @@ def agent_app_get(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_create(input_data: dict) -> dict:
-    return _operate([str(input_data["dir"]), "data", str(input_data["entity"]), "create", "--json", json.dumps(input_data.get("fields") or {})])
+    entity, fields = str(input_data["entity"]), input_data.get("fields") or {}
+    return _operate([str(input_data["dir"]), "data", entity, "create", "--json", json.dumps(fields)], lambda send: send(
+        "POST", _records(entity), "create_record", {"entity": entity, "fields": fields}, body=fields,
+    ))
 
 
 @action(
@@ -172,7 +517,10 @@ def agent_app_create(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_update(input_data: dict) -> dict:
-    return _operate([str(input_data["dir"]), "data", str(input_data["entity"]), "update", str(input_data["id"]), "--json", json.dumps(input_data.get("fields") or {})])
+    entity, record, fields = str(input_data["entity"]), str(input_data["id"]), input_data.get("fields") or {}
+    return _operate([str(input_data["dir"]), "data", entity, "update", record, "--json", json.dumps(fields)], lambda send: send(
+        "PATCH", _records(entity, record), "update_record", {"entity": entity, "id": record, "fields": fields}, body=fields,
+    ))
 
 
 @action(
@@ -183,7 +531,10 @@ def agent_app_update(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_delete(input_data: dict) -> dict:
-    return _operate([str(input_data["dir"]), "data", str(input_data["entity"]), "delete", str(input_data["id"])])
+    entity, record = str(input_data["entity"]), str(input_data["id"])
+    return _operate([str(input_data["dir"]), "data", entity, "delete", record], lambda send: send(
+        "DELETE", _records(entity, record), "delete_record", {"entity": entity, "id": record},
+    ))
 
 
 @action(
@@ -194,7 +545,10 @@ def agent_app_delete(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_find(input_data: dict) -> dict:
-    return _operate([str(input_data["dir"]), "--find", str(input_data["term"])])
+    term = str(input_data["term"])
+    return _operate([str(input_data["dir"]), "--find", term], lambda send: send(
+        "GET", "/api/_a2app/describe", "describe", {"find": term}, query={"find": term},
+    ))
 
 
 @action(
@@ -217,12 +571,14 @@ def agent_app_find(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_run_operation(input_data: dict) -> dict:
-    a = [str(input_data["dir"]), *[p for p in str(input_data.get("path") or "").split("/") if p], str(input_data["operation"])]
-    for key, value in (input_data.get("fields") or {}).items():
+    path, operation = _path_segments(input_data.get("path")), str(input_data["operation"])
+    fields, approve = input_data.get("fields") or {}, str(input_data.get("approve") or "")
+    a = [str(input_data["dir"]), *_positionals(path), operation]
+    for key, value in fields.items():
         a += [f"--{key}", str(value)]
-    if input_data.get("approve"):
-        a += ["--approve", str(input_data["approve"])]
-    return _operate(a)
+    if approve:
+        a += ["--approve", approve]
+    return _operate(a, lambda send: _run_operation(send, path, operation, fields, approve))
 
 
 @action(
@@ -233,9 +589,11 @@ def agent_app_run_operation(input_data: dict) -> dict:
     output_schema=_OUT,
 )
 def agent_app_poll_tasks(input_data: dict) -> dict:
-    if input_data.get("status"):
-        return _operate([str(input_data["dir"]), "tasks", "--status", str(input_data["status"])])
-    return _operate([str(input_data["dir"]), "tasks"])
+    status = {"status": str(input_data["status"])} if input_data.get("status") else {}
+    a = [str(input_data["dir"]), "tasks"] + (["--status", status["status"]] if status else [])
+    return _operate(a, lambda send: send(
+        "GET", "/api/_a2app/tasks", "tasks", {"action": "list", **status}, query=status or {"status": "submitted"},
+    ))
 
 
 @action(

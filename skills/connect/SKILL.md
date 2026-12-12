@@ -24,7 +24,8 @@ host.
 
 There is no `connect` verb, and no separate remote mode to learn. `a2app` is the
 protocol client; where the app runs is the URL's business. Everything the
-operator skill teaches applies unchanged.
+operator skill teaches applies unchanged, including which transport to use: this
+skill is written for the CLI, and an app may ask for MCP or HTTP first.
 
 The other binary refuses a URL, and that refusal is the boundary this whole skill
 is about:
@@ -131,6 +132,13 @@ any record is written, and `appVersion` — optional, so never require it — wh
 app's own code changes. A cached describe is stale on `schemaVersion`; cached
 records are stale on `dataVersion`.
 
+The document also says how the app asks to be reached: `transports`, in order,
+and `mcpUrl` when it serves MCP. Use the first you can reach — the operator skill's
+"Choosing the transport". The gates here are the same on all of them. Without the
+CLI you run this one yourself, and you hold the pin: send the `app.id` with every
+HTTP call as `X-A2App-App` (an MCP address carries it), and stop at
+`409 app_mismatch`.
+
 ### 39. Get a credential
 
 A call needing a credential answers `401` with code `agent_token_required`, and
@@ -165,7 +173,9 @@ forgets it.
 
 Or the person **mints one** on the app's *Connected agents* page (or the owner
 runs `agent-app <app> credential mint`) and hands it to you for a run as
-`A2APP_TOKEN`. That suits CI and harnesses with nobody at a browser.
+`A2APP_TOKEN`. That suits CI and harnesses with nobody at a browser, and it is
+the way in without the CLI. For MCP the person puts it in their harness's own
+connection settings, so it never passes through your context.
 
 **Never ask for a password or a session token.** A credential that acts for a
 person is approved by that person in the app. A password or cookie pasted into
@@ -255,10 +265,10 @@ A `401` here means the app requires one you do not have: always on a multi-user
 app, and for anything that changes something. That is step 39 unfinished —
 return there rather than retrying.
 
-Each level of `describe` reports the same reach as **`access`** (`full`,
-`read-only` or `none`). The two are rendered from one source and cannot
-disagree, so read whichever is in front of you: `scopes` for the whole surface,
-`access` for the level you are standing on.
+The root of `describe` reports the same reach for each module as **`access`**:
+`full` (everything in it), `read-only` (nothing that changes anything), `none`, or
+`partial`, which is some of what changes it. The two are rendered from one source
+and cannot disagree. For `partial`, `scopes` says which part.
 
 ### 41. Enter Operate
 
@@ -284,6 +294,8 @@ nothing else: the credential says who you act for.
 | `403` | `insufficient_scope` | the credential is valid, this scope is not held — `required` names it | 39: ask the person for that scope (`login --scopes …`); if they lack it themselves, only the app's owner can give it |
 | `403` | `forbidden_origin` | the request carried a browser origin the app does not accept | not yours to route around |
 | `403` | `forbidden_host` | the app does not answer to the hostname you reached it by | nothing — the owner sets `A2APP_PUBLIC_URL` |
+| `409` | `app_mismatch` | another app now answers at this address | stop; tell the person |
+| `409` | `operation_blocked` | the operation does not apply to that record as it is now; `message` says why | not yours to route around: tell the person |
 
 Telling these apart is what keeps a retry from being aimed at the wrong gate: a
 missing scope is a conversation with the person, a missing credential is step 39,

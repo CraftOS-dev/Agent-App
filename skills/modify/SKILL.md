@@ -206,6 +206,9 @@ first.
 - **Never write test data to the live app** (its DB is the user's real data). You
   should never need to try: while the dev instance is up, every `a2app` command
   targets it, and the live View is a boot-time snapshot your edits cannot reach.
+  Only `a2app` is moved over: MCP tools connected to the app, and HTTP to its usual
+  address, still write to the live database, so try the candidate with `a2app`
+  whatever order the app lists.
   Which instance you are talking to is a structural fact — the operate client
   verifies the dev route before answering — not something you infer from a port
   number.

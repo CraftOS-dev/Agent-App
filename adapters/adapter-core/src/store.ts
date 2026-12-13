@@ -283,7 +283,10 @@ export class InMemoryStateStore implements StateStore {
   /* ------------------------------------------------------------ approvals */
 
   approvalIssue(key: string): void {
-    this.approvals.set(key, this.clock() + APPROVAL_TTL_MS);
+    const now = this.clock();
+    // An expired key can never be consumed: drop those as new ones come.
+    for (const [old, expires] of this.approvals) if (expires < now) this.approvals.delete(old);
+    this.approvals.set(key, now + APPROVAL_TTL_MS);
     this.onChange();
   }
   approvalConsume(key: string): boolean {

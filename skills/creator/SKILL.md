@@ -44,8 +44,8 @@ says "per your stack", `reference/blueprint.md` is the answer.
 Edit ONLY agent-accessible paths: your app/View code, your schema migrations,
 your operation implementations, the non-system entries of `operations.json`,
 `AGENT_APP.md` (your plan/context/index — keep it current), and in
-`manifest.json` the keys `name`, `authMode`, `modules`, `appVersion` and
-`capabilities`. Exact paths are per your blueprint.
+`manifest.json` the keys `name`, `authMode`, `modules`, `appVersion`,
+`transports` and `capabilities`. Exact paths are per your blueprint.
 
 NEVER edit system-owned files — the A2App adapter, every other key in
 `manifest.json` (its `id`, `port`, `modificationLock`, `source`, version
@@ -54,6 +54,13 @@ files, build config. The validation
 gate hashes them (the ownership canon) and **fails the build** if they changed,
 naming the file. Need a variant of a kit component? Wrap it in your own app
 code; never edit the locked original.
+
+**`transports` stays as scaffolded: the CLI first.** It is the order agents try to
+reach the app by; with no such key, that is `cli`, then `mcp`, then `http`. Set it
+only when the person asks for their agents to use MCP or HTTP: scaffold with
+`--transport mcp` (or `http`), or add the key with that one at the front. MCP needs a
+blueprint that serves it (`agent-app blueprints` says which). A list without `mcp`
+turns the app's MCP endpoint off.
 
 ## Commit as you go
 
@@ -80,6 +87,12 @@ verified. Keep it the way an engineer does:
 (SRS)** — what must exist; the verifier drives every statement in it — and
 **Part B (Technical Specification)** — how it is built. The gate checks its
 structure; walk-verify checks the running app against it.
+
+The spec may be in the person's language. The gate finds a section by its English
+name, so a translated heading carries it in a comment: `## Функции <!-- a2app:
+Features -->`, and the line where Part B begins `<!-- a2app: PART B -->`. Names of
+modules and operations may use letters of any script; entities too, where the
+blueprint's database takes them.
 
 The person is in this twice — your questions, then their approval of Part A —
 and both are **checkpoints**: `agent-app <dir> checkpoint` opens one, its
@@ -204,9 +217,9 @@ Two rules that keep this honest as the app grows:
   characters and the gate walks the running app to check it. A module whose
   screen would overflow gets split — that is how an app grows. Lengthening a
   flat list is not.
-- **Never use a reserved name**: `data`, `identity`, `whoami`, `context`,
-  `tasks`, `events`. The operate CLI resolves those first, so a module with one
-  of those names is unreachable and the gate rejects it.
+- **Avoid the CLI's command names**: `data`, `identity`, `whoami`, `context`,
+  `tasks`, `events`, `login`, `logout`. A module may have one, and is then written
+  `./tasks` on the command line, which is easy to get wrong.
 
 ## Per feature: schema → operations → UI
 
@@ -248,13 +261,25 @@ Each declaration carries four things beyond its name:
 - `appliesWhen` — an optional condition over the record's own fields deciding
   whether it is available on a given record, e.g.
   `{ "field": "status", "ne": "done" }`. The adapter evaluates it and derives the
-  "blocked" reason from it. Comparisons only (`eq`, `ne`, `in`, `notIn`,
+  "blocked" reason from it, and refuses an agent's call on a record it does not
+  hold for (`operation_blocked`) on every transport, as long as one required `ref`
+  param names that record. Your own page is not refused: hide or disable the button
+  there. Comparisons only (`eq`, `ne`, `in`, `notIn`,
   `isBlank`, composed with `all`/`any`/`not`) — never a natural-language rule.
 
 **Flags:** mark data-deleting operations `"destructive": true` (they require
 human approval). Also set `"readOnly": true` when an operation has no side
 effects, and `"idempotent": true` when repeating it is safe — an agent uses both
 to plan and to retry, and neither is assumed when absent.
+
+**A destructive operation whose arguments don't say what it touches gets a
+`preview`** ("clear what is done", "reset", "prune old entries", "delete the first
+n"): `"preview": "list-done"` names a `readOnly` operation of yours that answers
+what it would do, with the same arguments. The person approves that list, and the
+approval ends if the list changes, so nothing goes that they were not shown. Return
+only what decides the call, in a stable order (ids and labels, sorted; no clock),
+and share the selection with the destructive operation so the two can't disagree.
+One that names its record (`delete-invoice { invoice }`) does not need it.
 
 **Naming: kebab-case, and every place the name appears must agree** — the
 `operations.json` name, the route, and every frontend call. Pick the names once,
@@ -351,7 +376,9 @@ someone leave the screen and come back.
    database created purely from your migrations — nothing is copied; the tree
    you just wrote IS the running candidate, and its log is at the path `dev`
    prints. While this instance is up, every `a2app` operate command and
-   `validate` target it automatically. Then **`agent-app <dir> validate`** runs
+   `validate` target it automatically. Only those do: MCP tools connected to the
+   app, and HTTP to its usual address, still reach the live app, so try the
+   candidate with `a2app`. Then **`agent-app <dir> validate`** runs
    the gate (app-part consistency → build → migrations-on-a-fresh-db →
    operations resolve → ownership canon → describe budget, measured on the dev
    instance). On errors: read ALL of them, fix ALL of them, re-run `dev` (a

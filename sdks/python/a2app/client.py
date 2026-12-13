@@ -5,17 +5,24 @@ caller branches on the machine ``code``, never on prose.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence, Union
 
-PROTOCOL_VERSION = "0.1"
-# Some adapters still report "1.0"; it is an alias of "0.1" during the
-# transition window.
-ACCEPTED_PROTOCOLS = ("0.1", "1.0")
+PROTOCOL_VERSION = "0.2"
+# 0.2 added accounts and delegated credentials (spec/v0_2/auth.md) without
+# changing what a 0.1 app serves, so a 0.1 app is still operated. Some adapters
+# still report "1.0"; it is an alias of "0.1" during the transition window.
+ACCEPTED_PROTOCOLS = ("0.1", "0.2", "1.0")
+
+# Long enough for a slow-but-alive local backend, short enough that a dead port
+# fails fast instead of hanging the agent.
+DEFAULT_TIMEOUT = 15.0
 
 
 class A2AppUnreachableError(Exception):
@@ -31,16 +38,46 @@ class A2AppResponse:
     ok: bool
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is the app's answer, never followed: urllib would send the
+    credential on to whatever host it names, and turn a write into a GET."""
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> None:
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 class A2AppClient:
+    """A client for one app.
+
+    ``app_id`` is the app this client is for. It is sent with every call
+    (``X-A2App-App``), so an app that now answers at this address refuses the
+    call instead of acting on it. Set it later with :meth:`pin_to`, once identity
+    has said which app it is.
+
+    ``timeout`` is how many seconds to wait on a silent app before
+    :class:`A2AppUnreachableError`; 0 or None waits forever.
+    """
+
     def __init__(
         self,
         base_url: str,
         token: Optional[str] = None,
         agent_name: str = "a2app-python",
+        app_id: Optional[str] = None,
+        timeout: Optional[float] = DEFAULT_TIMEOUT,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._token = token
         self._agent_name = agent_name
+        self._app_id = app_id
+        self._timeout = timeout or None
+        self._opener = urllib.request.build_opener(_NoRedirects)
+
+    def pin_to(self, app_id: str) -> None:
+        """Hold every later call to this app (``X-A2App-App``)."""
+        self._app_id = app_id
 
     # ----------------------------------------------------------- low level
 
@@ -50,34 +87,45 @@ class A2AppClient:
         path: str,
         body: Any = None,
         extra_headers: Optional[Dict[str, str]] = None,
+        anonymous: bool = False,
     ) -> A2AppResponse:
         headers: Dict[str, str] = {
             "Content-Type": "application/json",
             "X-A2App-Agent": self._agent_name,
         }
-        if self._token is not None:
+        if self._token is not None and not anonymous:
             headers["X-A2App-Token"] = self._token
+        if self._app_id is not None:
+            headers["X-A2App-App"] = self._app_id
         if extra_headers:
             headers.update(extra_headers)
 
         data = None if body is None else json.dumps(body).encode("utf-8")
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req) as resp:  # noqa: S310 (loopback by design)
-                text = resp.read().decode("utf-8")
+            try:
+                resp: Any = self._opener.open(req, timeout=self._timeout)  # noqa: S310 (loopback by design)
+            except urllib.error.HTTPError as e:  # a rejection is a normal outcome
+                resp = e
+            with resp:
+                text = resp.read().decode("utf-8", "replace")
                 status = resp.status
-        except urllib.error.HTTPError as e:  # a rejection is a normal outcome
-            text = e.read().decode("utf-8")
-            status = e.code
-        except urllib.error.URLError as e:
+        except http.client.InvalidURL:  # the caller's path, not the network
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            reason = e.reason if isinstance(e, urllib.error.URLError) else e
+            if isinstance(reason, (socket.timeout, TimeoutError)):
+                raise A2AppUnreachableError(
+                    f"{reason}: {self.base_url} did not answer in time. It may be down, or stuck."
+                ) from e
             raise A2AppUnreachableError(
-                f"{e.reason}. The app may not be running (a refused connection is a dead "
+                f"{reason}. The app may not be running (a refused connection is a dead "
                 f"local server, not a network problem). Launch it, then retry."
             ) from e
 
         try:
             parsed = json.loads(text) if text else None
-        except json.JSONDecodeError:
+        except ValueError:
             parsed = None
         return A2AppResponse(status=status, body=text, json=parsed, ok=status < 300)
 
@@ -93,9 +141,12 @@ class A2AppClient:
         identity document. What comes back then has no `protocol` and no
         `app.id`, and the caller reports whichever of those it touches first
         instead of the refusal that actually occurred.
+
+        Sent without the credential: the document is public, and it is what a
+        caller reads to decide whether this is the app its credential is for.
         """
         for path in ("/.well-known/a2app.json", "/api/_a2app"):
-            res = self.request("GET", path)
+            res = self.request("GET", path, anonymous=True)
             if not res.ok:
                 continue
             if isinstance(res.json, dict) and res.json.get("a2app") is True:
@@ -106,20 +157,21 @@ class A2AppClient:
     def protocol_supported(protocol: str) -> bool:
         return protocol in ACCEPTED_PROTOCOLS
 
-    def describe(self, path: str = "", all: bool = False) -> Optional[Dict[str, Any]]:
+    def describe(self, path: Union[str, Sequence[str]] = "", all: bool = False) -> Optional[Dict[str, Any]]:
         """Fetch ONE level of describe (A2APP-SPEC 3).
 
         ``path`` is the location to describe — ``""`` for the root (the app's
         modules), ``"sales"`` for a module, ``"sales/invoices"`` for an entity,
         ``"sales/invoices/INV-1"`` for a record and the operations its current
         state allows, plus one more segment for a sub-resource. Segments are
-        encoded here because entity names and record ids are the app's own.
+        encoded here because entity names and record ids are the app's own. A name
+        or id may hold a slash: pass the segments themselves, as a list, then.
 
         There is no call that returns the whole model: a task touching two
         entities pays for two, not for the app.
         """
-        segments = [urllib.parse.quote(s, safe="") for s in path.split("/") if s]
-        suffix = "/" + "/".join(segments) if segments else ""
+        segments = [s for s in path.split("/") if s] if isinstance(path, str) else path
+        suffix = "".join("/" + _segment(s) for s in segments)
         query = "?all=true" if all else ""
         res = self.request("GET", f"/api/_a2app/describe{suffix}{query}")
         return res.json if res.ok else None
@@ -131,12 +183,12 @@ class A2AppClient:
 
     def describe_entity(self, module: str, entity: str) -> Optional[Dict[str, Any]]:
         """One entity's fields and the operations that act on it."""
-        level = self.describe(f"{module}/{entity}")
+        level = self.describe([module, entity])
         return level if level and level.get("level") == "entity" else None
 
     def describe_record(self, module: str, entity: str, record_id: str) -> Optional[Dict[str, Any]]:
         """One record, and which operations its current state allows."""
-        level = self.describe(f"{module}/{entity}/{record_id}")
+        level = self.describe([module, entity, record_id])
         return level if level and level.get("level") == "record" else None
 
     def find(self, term: str) -> Optional[Dict[str, Any]]:
@@ -160,7 +212,7 @@ class A2AppClient:
     # ---------------------------------------------------------------- data
 
     def _records(self, entity: str) -> str:
-        return f"/api/collections/{urllib.parse.quote(entity)}/records"
+        return f"/api/collections/{_segment(entity)}/records"
 
     def list_records(
         self, entity: str, filter: Optional[str] = None, sort: Optional[str] = None, per_page: Optional[int] = None
@@ -176,7 +228,7 @@ class A2AppClient:
         return self.request("GET", self._records(entity) + suffix)
 
     def get_record(self, entity: str, record_id: str) -> A2AppResponse:
-        return self.request("GET", f"{self._records(entity)}/{record_id}")
+        return self.request("GET", f"{self._records(entity)}/{_segment(record_id)}")
 
     def create_record(self, entity: str, body: Dict[str, Any], idempotency_key: Optional[str] = None) -> A2AppResponse:
         return self.request("POST", self._records(entity), body, _idem(idempotency_key))
@@ -184,10 +236,10 @@ class A2AppClient:
     def update_record(
         self, entity: str, record_id: str, body: Dict[str, Any], idempotency_key: Optional[str] = None
     ) -> A2AppResponse:
-        return self.request("PATCH", f"{self._records(entity)}/{record_id}", body, _idem(idempotency_key))
+        return self.request("PATCH", f"{self._records(entity)}/{_segment(record_id)}", body, _idem(idempotency_key))
 
     def delete_record(self, entity: str, record_id: str) -> A2AppResponse:
-        return self.request("DELETE", f"{self._records(entity)}/{record_id}")
+        return self.request("DELETE", f"{self._records(entity)}/{_segment(record_id)}")
 
     # ---------------------------------------------------------- operations
 
@@ -195,7 +247,7 @@ class A2AppClient:
         self, name: str, args: Optional[Dict[str, Any]] = None, approval_key: Optional[str] = None
     ) -> A2AppResponse:
         headers = {"X-A2App-Approval": approval_key} if approval_key else None
-        return self.request("POST", f"/api/ops/{urllib.parse.quote(name)}", args or {}, headers)
+        return self.request("POST", f"/api/ops/{_segment(name)}", args or {}, headers)
 
     # ------------------------------------------------------------ app->agent
 
@@ -207,7 +259,7 @@ class A2AppClient:
         return self.request("GET", f"/api/_a2app/tasks?status={urllib.parse.quote(status)}")
 
     def get_task(self, task_id: str) -> A2AppResponse:
-        return self.request("GET", f"/api/_a2app/tasks/{task_id}")
+        return self.request("GET", f"/api/_a2app/tasks/{_segment(task_id)}")
 
     def claim_task(self, task_id: str, credential_id: Optional[str] = None) -> A2AppResponse:
         """Claim a task.
@@ -218,15 +270,19 @@ class A2AppClient:
         it means "claim as me", which is the only thing it could have meant.
         """
         body: Dict[str, Any] = {} if credential_id is None else {"agent": credential_id}
-        return self.request("POST", f"/api/_a2app/tasks/{task_id}/claim", body)
+        return self.request("POST", f"/api/_a2app/tasks/{_segment(task_id)}/claim", body)
 
-    def progress_task(self, task_id: str, step: Optional[str] = None, percent: Optional[int] = None) -> A2AppResponse:
+    def progress_task(
+        self, task_id: str, step: Optional[str] = None, percent: Optional[int] = None, ask: Any = None
+    ) -> A2AppResponse:
         body: Dict[str, Any] = {}
         if step is not None:
             body["step"] = step
         if percent is not None:
             body["percent"] = percent
-        return self.request("POST", f"/api/_a2app/tasks/{task_id}/progress", body)
+        if ask is not None:
+            body["ask"] = ask
+        return self.request("POST", f"/api/_a2app/tasks/{_segment(task_id)}/progress", body)
 
     def complete_task(self, task_id: str, status: str = "completed", result: Any = None, reason: Optional[str] = None) -> A2AppResponse:
         body: Dict[str, Any] = {"status": status}
@@ -234,11 +290,23 @@ class A2AppClient:
             body["result"] = result
         if reason is not None:
             body["reason"] = reason
-        return self.request("POST", f"/api/_a2app/tasks/{task_id}/complete", body)
+        return self.request("POST", f"/api/_a2app/tasks/{_segment(task_id)}/complete", body)
 
     def cancel_task(self, task_id: str) -> A2AppResponse:
-        return self.request("POST", f"/api/_a2app/tasks/{task_id}/cancel", {})
+        return self.request("POST", f"/api/_a2app/tasks/{_segment(task_id)}/cancel", {})
 
 
 def _idem(key: Optional[str]) -> Optional[Dict[str, str]]:
     return {"Idempotency-Key": key} if key else None
+
+
+def _segment(value: Any) -> str:
+    """One path segment: an entity, an id or an operation is the app's text, and
+    ``?``, ``#`` or ``/`` in it would make the URL name something else. ``.`` and
+    ``..`` cannot be written as a segment (every URL parser folds them, encoded or
+    not), and an empty one would address the whole collection, so those are refused.
+    """
+    text = str(value)
+    if text in ("", ".", ".."):
+        raise ValueError(f'"{text}" cannot be addressed over HTTP')
+    return urllib.parse.quote(text, safe="!~*'()")  # what encodeURIComponent leaves

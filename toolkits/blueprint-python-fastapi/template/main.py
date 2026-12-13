@@ -27,11 +27,12 @@ from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from a2app_adapter import ACCOUNT_URL, Adapter, SqliteStore, js_trim, network_policy, static_reply, to_json
+from a2app_adapter import ACCOUNT_URL, JSON_NULL, Adapter, SqliteStore, js_trim, network_policy, static_reply, to_json
 import schema
 
 HERE = Path(__file__).resolve().parent
-manifest = json.loads((HERE / "manifest.json").read_text())
+# As UTF-8, which is not what Python reads a file as on every system.
+manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
 PORT = int(os.environ.get("PORT", manifest.get("port", 8090)))
 
 # Where to listen, the address people and agents use, and the pages that may
@@ -88,6 +89,9 @@ adapter = Adapter(
     # What each person may do (spec/v0_2/auth.md §3), when the schema says;
     # every agent acting for them is limited to the same.
     permissions_of=getattr(schema, "permissions_of", None),
+    # How agents reach the app, in order (manifest.json). Without `mcp` in the
+    # list the app serves no MCP endpoint; with no list it serves one.
+    **({"transports": manifest["transports"]} if "transports" in manifest else {}),
 )
 
 # The framework's account page: sign in, accept an invite, people (owner), the
@@ -142,17 +146,19 @@ def _not_json(name: str):
 
 
 def _parse_body(raw: bytes):
-    """The parsed body; None when there is none. A body that is not JSON is
-    handed to the guard as ``{"__unparsed__": text}``, so the adapter's own
-    rules refuse it (400 unknown_field) rather than a 500 here. Same envelope
-    as adapter-core's parser, which also knows no NaN or Infinity."""
+    """The parsed body; None when there is none, JSON_NULL when it is the text
+    `null`. A body that is not JSON is handed to the guard as ``{"__unparsed__":
+    text}``, so the adapter's own rules refuse it (400 unknown_field) rather
+    than a 500 here. Same envelope as adapter-core's parser, which also knows no
+    NaN or Infinity."""
     text = raw.decode("utf-8", "replace")
     if js_trim(text) == "":
         return None
     try:
-        return json.loads(text, parse_constant=_not_json)
+        parsed = json.loads(text, parse_constant=_not_json)
     except (ValueError, RecursionError):
         return {"__unparsed__": text}
+    return JSON_NULL if parsed is None else parsed
 
 
 def _replay(body: bytes, receive):
@@ -209,6 +215,9 @@ class A2AppMiddleware:
             await self.app(scope, _replay(raw, receive), send)
             return
         status, payload, headers = reply
+        if payload is None:  # an answer with no body
+            await Response(status_code=status, headers=headers)(scope, receive, send)
+            return
         await _json(status, payload, headers)(scope, receive, send)
 
 

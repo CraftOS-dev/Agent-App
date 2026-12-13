@@ -26,10 +26,12 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { flag, flagAll, hasFlag, positionals } from "../lib/args.js";
+import { A2AppClient } from "@a2app/sdk";
 import {
   bridgeLockPath,
   bridgeLogPath,
   bridgeRecordPath,
+  chooseTransport,
   clearBridgeRecord,
   DEFAULT_INTERVAL_MS,
   DEFAULT_TASK_TIMEOUT_MS,
@@ -149,10 +151,20 @@ async function status(args: string[], app: string, project: Project): Promise<nu
 
   let ladder: RungReport[] = [];
   let mode: string | null = null;
+  let transport: string | null = null;
   if (selection.profile !== null) {
     const chosen = await chooseRoute(selection.profile);
     ladder = chosen.ladder;
     mode = chosen.route?.mode ?? null;
+    // What a run would operate the app by, from what the app publishes now: an
+    // app that is down says nothing, and a guess would be wrong half the time.
+    if (chosen.route !== null && chosen.route.mode !== "subscribe") {
+      const identity = await new A2AppClient({ baseUrl: project.baseUrl }).identity().catch(() => null);
+      if (identity !== null) {
+        const credential = identity.protocol !== "0.1";
+        transport = chooseTransport(chosen.route, identity, project.manifest.transports, project.baseUrl, { credential }).transport;
+      }
+    }
   }
 
   const report = {
@@ -161,6 +173,7 @@ async function status(args: string[], app: string, project: Project): Promise<nu
     harness: selection.profile === null ? null : { id: selection.profile.id, name: selection.profile.name ?? null },
     why: selection.why,
     mode,
+    transport,
     supported: mode !== null,
     ladder,
     running,
@@ -177,7 +190,7 @@ async function status(args: string[], app: string, project: Project): Promise<nu
   if (selection.profile === null) log.warn(selection.why);
   else if (mode === null) explainNoRoute(app, ladder);
   else if (mode === "subscribe") log.info(`${selection.profile.id} subscribes — start it to be shown the listen command`);
-  else if (running === null) log.info(`bridge start would run ${selection.profile.id} via ${mode} (${selection.why})`);
+  else if (running === null) log.info(`bridge start would run ${selection.profile.id} via ${mode}${transport === null ? "" : `, operating the app by ${transport}`} (${selection.why})`);
   const waiting = agentWork.tasksWaiting;
   if (waiting === null) {
     const down = agentWork.queueError === "the app is not answering";

@@ -43,7 +43,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 | `reference/blueprint.md` | reference | this file — the stack map. |
 | `.gitignore` | **YOURS** | ignores `data/`, `dist/`, credentials, and framework state. Extend for your own artifacts. |
 | `package.json` | build | dependencies (react, hono, better-sqlite3, adapter-core) + scripts (`build` = vite build, `dev:ui` = vite dev server). Referenced by the pipeline. |
-| `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `capabilities`; every other key hash-locked | app identity, `modules[]`, `authMode`, `pipeline` (install/build/start/health). |
+| `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `transports`, `capabilities`; every other key hash-locked | app identity, `modules[]`, `authMode`, `pipeline` (install/build/start/health). |
 | `server.mjs` | SYSTEM (hash-locked) | the Hono server + `@a2app/adapter-core` middleware + the SQLite binding: serves the records API, identity, describe, the built View (`dist/`), and `/_a2app/update.js`. Never edit. |
 | `a2app-update.js` | SYSTEM (hash-locked) | the update watcher served at `/_a2app/update.js` — detects code vs. data staleness in an open tab, and applies the theme of a host that frames the app. Never edit. |
 | `a2app-account.html` | SYSTEM (hash-locked) | the framework's account page at `/_a2app/account`: sign in, accept an invite, people (owner), the agents acting for you. The same file in every blueprint. Never edit. |
@@ -119,7 +119,9 @@ A declared operation is required only for behavior beyond that. Declare it in
 ```js
 operations: [
   { name: "clear-done", description: "Delete every done task.",
-    destructive: true, module: "planning", params: {} },
+    destructive: true, preview: "list-done", module: "planning", params: {} },
+  { name: "list-done", description: "The done tasks.",
+    readOnly: true, destructive: false, module: "planning", params: {} },
   { name: "complete-task", description: "Mark one task done.",
     module: "planning", entity: "tasks",
     appliesWhen: { field: "status", ne: "done" },
@@ -133,6 +135,13 @@ operationRunners: {
     }
     return { removed };
   },
+  // clear-done's preview: shown to whoever approves, and the approval ends if
+  // it changes. Only what decides the call, in a stable order.
+  "list-done": (_args, _ctx, { store }) => ({
+    tasks: store.list("tasks").filter((rec) => rec.status === "done")
+      .map(({ id, title }) => ({ id, title }))
+      .sort((a, b) => (a.id < b.id ? -1 : 1)),
+  }),
   "complete-task": (args, _ctx, { store }) => {
     const task = store.get("tasks", args?.task);
     /* … */

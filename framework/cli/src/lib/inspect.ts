@@ -6,6 +6,7 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { transportsOf, type Transport } from "@a2app/rules";
 import { readJsonFile } from "./json.js";
 import { AGENT_APP_VERSION } from "./manifest.js";
 import {
@@ -33,7 +34,7 @@ export interface InspectReport {
   /** for a tree that is not a package: what can be done with it instead (§7) */
   routes: Route[];
   source: Provenance & { name?: string };
-  app: { name: string | null; authMode: string | null; modules: string[] };
+  app: { name: string | null; authMode: string | null; modules: string[]; transports: Transport[] };
   toolkit: { id: string | null; installed: boolean; adapterVersion: { package: string | null; current: string | null } } | null;
   integrity: Integrity;
   pipeline: Record<string, unknown> | null;
@@ -176,7 +177,7 @@ export function inspectStaged(acquired: Acquired, opts: InspectOptions): Inspect
     reason: installable ? null : reason,
     routes: classified.routes,
     source: { ...acquired.provenance, ...(acquired.entry !== null ? { name: acquired.entry.name } : {}) },
-    app: { name: str(m["name"]), authMode: str(m["authMode"]), modules },
+    app: { name: str(m["name"]), authMode: str(m["authMode"]), modules, transports: transportsOf(m["transports"]) },
     toolkit:
       classified.kind === "agent-app"
         ? {

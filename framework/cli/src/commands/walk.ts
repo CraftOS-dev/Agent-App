@@ -26,6 +26,8 @@ import { collectFields, flag, positionals } from "../lib/args.js";
 import { UsageError } from "../lib/project.js";
 import { cacheDirFor, clientForTarget, connect } from "../lib/target.js";
 import { DescribeCache } from "../lib/describeCache.js";
+import { transportNotice } from "../lib/transportNotice.js";
+import { placeSegment } from "@a2app/rules";
 import { log } from "../lib/log.js";
 
 /** Flags the walk itself consumes; everything else is an operation parameter. */
@@ -50,7 +52,9 @@ export async function run(args: string[], app: string): Promise<number> {
   // `-h` leaks past positionals() (single dash), and a bare `help` word is a
   // help gesture rather than a location — but only if no real module owns the
   // name, decided once the root is in hand below.
-  const segments = positionals(args).filter((s) => s !== "-h");
+  const typed = positionals(args).filter((s) => s !== "-h");
+  // `./tasks` is the place, where a module has a command's name.
+  const segments = typed[0]?.startsWith("./") === true ? [typed[0].slice(2), ...typed.slice(1)] : typed;
   const wantAll = args.includes("--all");
 
   // Discovery is cached against the app's own version markers, so a repeated walk
@@ -71,8 +75,13 @@ export async function run(args: string[], app: string): Promise<number> {
   // what its own children are called — that is what makes the surface
   // self-describing rather than guessable.
   let path = "";
-  let level = await fetchLevel(client, cache, "", false);
+  const walked: string[] = [];
+  let level = await fetchLevel(client, cache, [], false);
   if (level === null) return unreachable(app);
+
+  // On every screen, not only the first: an agent that knows a path starts there.
+  const notice = transportNotice(identity, target, client.baseUrl);
+  if (notice !== null) log.info(notice);
 
   // A bare `help` first segment is the reflexive gesture, not a location — but a
   // real module named `help` still wins, so nothing an app declares is shadowed.
@@ -107,8 +116,9 @@ export async function run(args: string[], app: string): Promise<number> {
     }
 
     const isLast = i === walkSegments.length - 1;
-    const next = await fetchLevel(client, cache, `${path}${path ? "/" : ""}${segment}`, isLast && wantAll);
+    const next = await fetchLevel(client, cache, [...walked, segment], isLast && wantAll);
     if (next === null) return notHere(segment, level, app, path);
+    walked.push(segment);
     path = `${path}${path ? "/" : ""}${segment}`;
     level = next;
   }
@@ -142,15 +152,17 @@ const CACHEABLE_LEVELS = new Set(["root", "module", "entity"]);
 async function fetchLevel(
   client: Client,
   cache: DescribeCache | null,
-  path: string,
+  path: readonly string[],
   all: boolean,
 ): Promise<DescribeLevel | null> {
+  // Encoded, so a name with a slash is not two levels of the cache.
+  const key = path.map(encodeURIComponent).join("/");
   if (!all) {
-    const hit = cache?.get(path);
+    const hit = cache?.get(key);
     if (hit) return hit;
   }
   const level = await client.describe(path, all ? { all: true } : {});
-  if (level !== null && !all && CACHEABLE_LEVELS.has(level.level)) cache?.put(path, level);
+  if (level !== null && !all && CACHEABLE_LEVELS.has(level.level)) cache?.put(key, level);
   return level;
 }
 
@@ -196,6 +208,14 @@ async function invokeOperation(
     const parsed = res.json as Record<string, unknown> | null;
     log.error(String(parsed?.["message"] ?? `HTTP ${res.status}`));
     if (parsed?.["code"] === "approval_required" && typeof parsed["approvalKey"] === "string") {
+      // What the app says the call would do is what the person approves; a key
+      // is held to it, so it is shown before the line that would run it.
+      if (parsed["preview"] !== undefined) {
+        log.warn("What it would do now, for the person to see:");
+        log.raw(`  ${JSON.stringify(parsed["preview"])}`);
+        const omitted = parsed["previewOmitted"];
+        if (omitted !== undefined) log.raw(`  … and ${String(omitted)} more: a2app ${app} … ${String(parsed["previewOperation"])}`);
+      }
       log.warn("This is a destructive operation. A human must approve it, then re-run:");
       // The retry line repeats every argument. An approval key is bound to the
       // exact call it was issued for, so a hint that dropped the parameters
@@ -219,13 +239,13 @@ function renderLevel(level: DescribeLevel | null, app: string): number {
       log.raw(renderRoot(level));
       break;
     case "module":
-      log.raw(renderModule(level));
+      log.raw(renderModule(level, app));
       break;
     case "entity":
-      log.raw(renderEntityLevel(level));
+      log.raw(renderEntityLevel(level, app));
       break;
     case "record":
-      log.raw(renderRecord(level));
+      log.raw(renderRecord(level, app));
       break;
     case "relation":
       log.raw(
@@ -248,17 +268,41 @@ function renderLevel(level: DescribeLevel | null, app: string): number {
   return 0;
 }
 
+/** What the root screen says about a module the caller does not have in full.
+ *  Anything else the app says is some access, never none: a later app may know a
+ *  word this CLI does not. */
+const ACCESS_NOTES: Record<string, string> = { full: "", "read-only": "   read-only for you", none: "   no access" };
+const PARTIAL_NOTE = "   partial access: whoami lists it";
+
 function renderRoot(level: DescribeRoot): string {
   const width = Math.max(0, ...level.modules.map((m) => m.name.length));
   const rows = level.modules.map((m) => {
-    const note = m.access === "full" ? "" : m.access === "read-only" ? "   read-only for you" : "   no access";
+    const note = ACCESS_NOTES[m.access] ?? PARTIAL_NOTE;
     const counts = `${m.entities} entit${m.entities === 1 ? "y" : "ies"}, ${m.operations} op${m.operations === 1 ? "" : "s"}`;
     return `  ${m.name.padEnd(width)}  ${(m.summary ?? "").padEnd(40)} ${counts}${note}`.trimEnd();
   });
   return [`${level.app.name ?? level.app.id} — ${level.modules.length} modules`, "", ...rows].join("\n");
 }
 
-function renderModule(level: DescribeModule): string {
+/**
+ * An operation as the line that runs it, at the path that identifies it.
+ *
+ * A bare name next to a path invites a guess at how the two combine (`boards
+ * list`, `boards.list` at the root), and each wrong guess costs an agent a turn.
+ * The line it would have built is printed instead, so the caller copies it.
+ */
+function invocation(app: string, path: string, operation: string): string {
+  return `a2app ${app} ${placeWords(path)} ${word(operation)}`;
+}
+
+/** A record's place as command words. Its `path` holds the id as it stands,
+ *  which may itself contain a `/` or a `%`, so the id is one word of its own. */
+function recordWords(level: DescribeRecord): string {
+  const [module = "", entity = ""] = level.path.split("/");
+  return [placeSegment(module), entity, String(level.id)].map(word).join(" ");
+}
+
+function renderModule(level: DescribeModule, app: string): string {
   const lines = [`${level.path}${level.summary ? ` — ${level.summary}` : ""}`, ""];
   if (level.entities.length > 0) {
     const width = Math.max(...level.entities.map((e) => e.name.length));
@@ -266,15 +310,15 @@ function renderModule(level: DescribeModule): string {
   }
   if (level.operations.length > 0) {
     lines.push("", "  HERE");
-    const width = Math.max(...level.operations.map((o) => o.name.length));
     for (const o of level.operations) {
-      lines.push(`  ${o.name.padEnd(width)}  ${o.summary ?? ""}${o.destructive ? "   needs approval" : ""}`.trimEnd());
+      lines.push(`  ${invocation(app, level.path, o.name)}${o.destructive ? "   needs approval" : ""}`);
+      if (o.summary) lines.push(`      ${o.summary}`);
     }
   }
   return lines.join("\n") + truncationNote(level.truncated);
 }
 
-function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>): string {
+function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>, app: string): string {
   const entries = Object.entries(level.fields);
   const width = Math.max(0, ...entries.map(([n]) => n.length));
   const fields = entries.map(([name, f]) => {
@@ -286,26 +330,35 @@ function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>): 
   });
   const lines = [`${level.path} — ${entries.length} fields`, "", "  FIELDS", ...fields];
   if (level.operations.length > 0) {
+    // An entity's operations run at one record's path: the walk reads a word
+    // after the entity as an id. So each is shown there, and the parameter that
+    // path fills (the one required ref to this entity) is left out of it.
+    const entity = level.path.split("/").pop();
     lines.push("", "  HERE");
     for (const o of level.operations) {
-      const signature = Object.entries(o.params)
+      const params = Object.entries(o.params);
+      const targets = params.filter(([, p]) => p.type === "ref" && p.entity === entity && p.required === true);
+      const target = targets.length === 1 ? targets[0]![0] : null;
+      const signature = params
+        .filter(([n]) => n !== target)
         .map(([n, p]) => (p.required ? `--${n} <${p.type}>` : `[--${n} <${p.type}>]`))
         .join(" ");
-      lines.push(`  ${o.name} ${signature}`.trimEnd() + (o.destructive ? "   needs approval" : ""));
+      const line = `  ${invocation(app, `${level.path}/{id}`, o.name)} ${signature}`.trimEnd();
+      lines.push(line + (o.destructive ? "   needs approval" : ""));
       if (o.description) lines.push(`      ${o.description}`);
     }
   }
   return lines.join("\n");
 }
 
-function renderRecord(level: DescribeRecord): string {
+function renderRecord(level: DescribeRecord, app: string): string {
   const lines = [`${level.path}${level.label ? ` — ${level.label}` : ""}`, ""];
   if (level.operations.length > 0) {
     lines.push("  HERE");
     for (const o of level.operations) {
       lines.push(
         o.available
-          ? `  ${o.name}${o.destructive ? "   needs approval" : ""}`
+          ? `  a2app ${app} ${recordWords(level)} ${word(o.name)}${o.destructive ? "   needs approval" : ""}`
           : `  ${o.name}   blocked: ${o.blocked}`,
       );
     }
@@ -335,10 +388,39 @@ function truncationNote(truncated: number | undefined): string {
  * the wire form unchanged would hand an agent a line that does not run, which is
  * worse than printing nothing: the footer is the one thing it is meant to trust.
  */
+/** One word of a command line, quoted when it is more than that: a name or an id
+ *  is the app's data, and this is a line to run. A `{placeholder}` is neither.
+ *  In single quotes, the one form in which both a POSIX shell and PowerShell read
+ *  `$(…)` as text. On Windows no quoting of these holds in cmd too (and PowerShell
+ *  loses a `"` on the way to a program), so the caller fills in the id itself. */
+function word(text: string): string {
+  if (/^(?:[\p{L}\p{N}._:@/=-]+|\{\w+\})$/u.test(text)) return text;
+  if (process.platform !== "win32") return `'${text.replaceAll("'", `'\\''`)}'`;
+  // PowerShell ends a single-quoted string at a typographic quote too.
+  return /["&|<>%\r\n]/.test(text) ? "{id}" : `'${text.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+}
+
+/** A move's word as it is: an id in one is percent-encoded (transports.md §6.3),
+ *  or written by an older app as it stands. */
+function plain(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** A describe path as command words. Its first segment is a place even where it
+ *  has a command's name. */
+function placeWords(path: string): string {
+  const [first, ...rest] = path.split("/").map(plain);
+  return [placeSegment(first!), ...rest].map(word).join(" ");
+}
+
 function nextLine(level: DescribeLevel, app: string): string {
   const moves = level.next.map((move) => {
     const search = /^describe\?find=(.*)$/.exec(move);
-    if (search) return `a2app ${app} --find ${search[1]}`;
+    if (search) return `a2app ${app} --find ${word(plain(search[1]!))}`;
     const described = /^describe\/(.*)$/.exec(move);
     if (described) {
       // `?all=true` is the wire form of the un-truncate escape hatch; on the CLI
@@ -346,12 +428,12 @@ function nextLine(level: DescribeLevel, app: string): string {
       // run, on the exact screen where the caller most needs one that does.
       const [target, query] = described[1]!.split("?");
       const flag = query === "all=true" ? " --all" : "";
-      return `a2app ${app} ${target!.split("/").join(" ")}${flag}`;
+      return `a2app ${app} ${placeWords(target!)}${flag}`;
     }
     // An action move is `<path> <operation> [args]`; only the path is
-    // slash-separated, and the rest is already command text.
+    // slash-separated. A move that is a command of the CLI (`data …`) is one.
     const [head, ...rest] = move.split(" ");
-    const rendered = [head!.split("/").join(" "), ...rest].join(" ");
+    const rendered = [head === "data" ? head : placeWords(head!), ...rest.map((w) => word(plain(w)))].join(" ");
     return `a2app ${app} ${rendered}`.trimEnd();
   });
   return ["", "  → " + moves.join("\n  → ")].join("\n");

@@ -1,4 +1,4 @@
-"""a2app — the Python client SDK for the A2App protocol (v0.1).
+"""a2app — the Python client SDK for the A2App protocol (v0.2).
 
 The agent-facing surface any Python harness needs to operate an Agent App:
 identity + describe (context by pull), guarded reads/writes, declared
@@ -15,9 +15,11 @@ from .client import (
     A2AppResponse,
     A2AppUnreachableError,
     ACCEPTED_PROTOCOLS,
+    DEFAULT_TIMEOUT,
     PROTOCOL_VERSION,
 )
 from .coerce import parse_date, entity_to_schema, fetch_entity_index, fetch_entity_schema, locate_entity
+from .transports import mcp_endpoint, transport_order
 
 SDK_VERSION = "0.1.0"
 
@@ -26,11 +28,14 @@ __all__ = [
     "A2AppResponse",
     "A2AppUnreachableError",
     "ACCEPTED_PROTOCOLS",
+    "DEFAULT_TIMEOUT",
     "PROTOCOL_VERSION",
     "parse_date",
     "entity_to_schema",
     "fetch_entity_schema",
     "fetch_entity_index",
     "locate_entity",
+    "mcp_endpoint",
+    "transport_order",
     "SDK_VERSION",
 ]

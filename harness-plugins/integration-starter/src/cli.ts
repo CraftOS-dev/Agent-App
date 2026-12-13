@@ -15,7 +15,16 @@ export interface CliResult {
   stdout: string;
   stderr: string;
   json: unknown;
+  /** the CLI is not installed: nothing ran */
+  missing?: boolean;
 }
+
+/** What to do about a missing framework CLI. Building needs one; operating a
+ *  running app does not (spec/v0_2/transports.md). */
+export const MISSING_CLI_HINT =
+  "The person installs the framework CLIs with `npm i -g agent-app-framework`, or sets A2APP_CLI / AGENT_APP_CLI to the binaries " +
+  "(a path ending in .js runs with Node). A running app can be operated without them, over its MCP server or HTTP: " +
+  "the operator skill says how.";
 
 export interface RunOptions {
   /** called with each complete stdout line as the CLI writes it (for `install --events`) */
@@ -55,8 +64,16 @@ export function runA2App(cliBin: string, argv: string[], opts: RunOptions = {}):
       if (onLine !== undefined && pending !== "") onLine(pending);
       resolve(finish(code ?? -1, stdout, stderr));
     });
-    child.on("error", (e) => resolve(finish(-1, "", String((e as Error).message))));
+    child.on("error", (e) => {
+      const missing = (e as NodeJS.ErrnoException).code === "ENOENT";
+      resolve({ ...finish(-1, "", spawnError(cliBin, e)), ...(missing ? { missing } : {}) });
+    });
   });
+}
+
+function spawnError(cliBin: string, e: Error): string {
+  if ((e as NodeJS.ErrnoException).code !== "ENOENT") return e.message;
+  return `framework CLI not found (looked for "${cliBin}"). ${MISSING_CLI_HINT}`;
 }
 
 function finish(code: number, stdout: string, stderr: string): CliResult {

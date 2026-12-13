@@ -24,7 +24,7 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { InMemoryStateStore, type ModuleDecl, type ParamDef } from "@a2app/adapter-core";
+import { InMemoryStateStore, previewProblems, transportsProblem, type ModuleDecl, type ParamDef } from "@a2app/adapter-core";
 import { createReverseProxy, PATH_PARAM, PROXY_METHODS, type ProxyMethod, type ProxyOperation } from "./proxy.js";
 
 export const MANIFEST_FILE = "manifest.json";
@@ -74,6 +74,8 @@ export interface AdoptedManifest {
   name: string;
   authMode: "none" | "multi-user";
   modules: ModuleDecl[];
+  /** how agents reach the app, in order; absent: cli, mcp, http */
+  transports?: string[];
   port?: number;
 }
 
@@ -146,7 +148,7 @@ function readManifest(raw: unknown, problems: string[]): AdoptedManifest | null 
     if (raw !== undefined) problems.push(`${MANIFEST_FILE}: must be a JSON object`);
     return null;
   }
-  const { id, name, authMode, modules, port } = raw;
+  const { id, name, authMode, modules, transports, port } = raw;
   const before = problems.length;
   if (typeof id !== "string" || id === "") problems.push(`${MANIFEST_FILE}: "id" must be a non-empty string`);
   if (typeof name !== "string" || name === "") problems.push(`${MANIFEST_FILE}: "name" must be a non-empty string`);
@@ -156,6 +158,8 @@ function readManifest(raw: unknown, problems: string[]): AdoptedManifest | null 
   if (!Array.isArray(modules) || !modules.every((m) => isObject(m) && typeof m.name === "string")) {
     problems.push(`${MANIFEST_FILE}: "modules" must be a list of { name, summary? }`);
   }
+  const unusable = transports === undefined ? null : transportsProblem(transports);
+  if (unusable) problems.push(`${MANIFEST_FILE}: ${unusable}`);
   if (port !== undefined && !(Number.isInteger(port) && (port as number) > 0 && (port as number) < 65536)) {
     problems.push(`${MANIFEST_FILE}: "port" must be an integer between 1 and 65535`);
   }
@@ -168,6 +172,7 @@ function readManifest(raw: unknown, problems: string[]): AdoptedManifest | null 
       name: m.name as string,
       ...(typeof m.summary === "string" ? { summary: m.summary } : {}),
     })),
+    ...(transports !== undefined ? { transports: transports as string[] } : {}),
     ...(typeof port === "number" ? { port } : {}),
   };
 }
@@ -187,7 +192,7 @@ function readDeclarations(raw: unknown, problems: string[]): Declaration[] | nul
       problems.push(`${OPERATIONS_FILE}: every operation needs a "name"`);
       continue;
     }
-    const { name, destructive, module, params, description, readOnly, idempotent } = entry;
+    const { name, destructive, module, params, description, readOnly, idempotent, preview } = entry;
     const where = `${OPERATIONS_FILE}: ${name}`;
     const before = problems.length;
     if (typeof destructive !== "boolean") problems.push(`${where}: "destructive" (boolean) is required`);
@@ -207,8 +212,10 @@ function readDeclarations(raw: unknown, problems: string[]): Declaration[] | nul
       ...(typeof description === "string" ? { description } : {}),
       ...(readOnly === true ? { readOnly: true } : {}),
       ...(idempotent === true ? { idempotent: true } : {}),
+      ...(preview !== undefined ? { preview: preview as string } : {}),
     });
   }
+  for (const problem of previewProblems(out)) problems.push(`${OPERATIONS_FILE}: ${problem}`);
   return out;
 }
 

@@ -227,6 +227,24 @@ try {
   check("…and no further", (await op(mcall, "list-notes", {}, agent)).json.code, "insufficient_scope");
   await mcall("PATCH", `/api/_a2app/users/${signup.json.id}`, { headers: admin, body: { active: false } });
   check("once she is deactivated, her agent can do nothing (the ceiling)", (await op(mcall, "add-note", { text: "x" }, agent)).json.code, "principal_inactive");
+
+  /* ------------------------------------------------------------------ MCP */
+  // An adopted app is reached over MCP like any other: the endpoint is the
+  // adapter's, and each tool call is the request it always was.
+  const rpc = async (c, appId, name, args, token) => {
+    const r = await c("POST", `/api/_a2app/mcp/${appId}`, {
+      headers: { "mcp-protocol-version": "2025-11-25", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+    });
+    const result = r.json?.result;
+    return { status: r.status, isError: result?.isError, answer: result ? JSON.parse(result.content[0].text) : r.json };
+  };
+  seen.length = 0;
+  const overMcp = await rpc(call, "proxy_none", "run_operation", { operation: "add-note", args: { text: "over mcp" } }, ADMIN);
+  check("an operation runs over MCP", [overMcp.isError, overMcp.answer.result?.text ?? overMcp.answer.ok], [false, "over mcp"]);
+  ok("…and nothing of the caller's travels upstream", seen.length === 1 && !("authorization" in seen[0].headers) && !("x-a2app-token" in seen[0].headers));
+  check("a destructive one asks first", (await rpc(call, "proxy_none", "run_operation", { operation: "delete-note", args: { id: "n1" } }, ADMIN)).answer.code, "approval_required");
+  check("without a credential an adopted app with accounts refuses MCP", (await rpc(mcall, "proxy_multi_user", "describe", {})).status, 401);
 } finally {
   for (const res of stalled) res.destroy();
   upstream.closeAllConnections();

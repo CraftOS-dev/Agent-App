@@ -127,11 +127,27 @@ export function readCredentials(warn?: (message: string) => void): StoredCredent
  * for.
  */
 export function credentialFor(origin: string, appId: string | null, warn?: (message: string) => void): string | null {
-  const envToken = process.env["A2APP_TOKEN"]?.trim();
-  if (envToken) return envToken;
+  const envToken = environmentToken(appId);
+  if (envToken !== null) return envToken;
   const entries = readCredentials(warn).filter((c) => c.origin === origin);
   const match = (appId !== null ? entries.find((c) => c.appId === appId) : undefined) ?? entries.find((c) => !c.appId);
   return match?.token ?? null;
+}
+
+/**
+ * `A2APP_TOKEN`, for the app it is for. `A2APP_APP` says which app that is (its
+ * id), and then no other app is ever sent it. Refused rather than passed over:
+ * what would come next for an app on this machine is its owner's credential, and
+ * an agent handed one app's access was not handed that.
+ */
+export function environmentToken(appId: string | null): string | null {
+  const token = process.env["A2APP_TOKEN"]?.trim();
+  if (!token) return null;
+  const only = process.env["A2APP_APP"]?.trim();
+  if (only && appId !== null && only !== appId) {
+    throw new EnvError(`A2APP_TOKEN is for the app ${only} (A2APP_APP), and this is ${appId}: nothing was sent. Unset both to use this app's own credential.`);
+  }
+  return token;
 }
 
 /**

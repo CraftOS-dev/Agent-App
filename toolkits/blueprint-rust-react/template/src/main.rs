@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use a2app_adapter::{parse_qs, random_hex, Adapter, AdapterConfig, App, NetworkPolicy, OperationRunner, Store};
+use a2app_adapter::{parse_qs, random_hex, Adapter, AdapterConfig, Answer, App, NetworkPolicy, OperationRunner, Store};
 // The defaults for the app's optional hooks (see `App`): unused when schema.rs
 // defines them all.
 #[allow(unused_imports)]
@@ -427,16 +427,32 @@ fn respond_json(request: tiny_http::Request, status: u16, payload: &Value) -> u1
 
 /// A JSON reply plus the headers the adapter set (a session's Set-Cookie).
 fn respond_json_with(request: tiny_http::Request, status: u16, payload: &Value, extra: &[(String, String)]) -> u16 {
-    let mut response = tiny_http::Response::from_string(payload.to_string())
+    let response = tiny_http::Response::from_string(payload.to_string())
         .with_status_code(status)
         .with_header(header("Content-Type", "application/json"));
+    let _ = request.respond(with_headers(response, extra));
+    status
+}
+
+/// What the adapter answered. A reply with no body is sent with none: a JSON
+/// `null` would be one.
+fn respond_answer(request: tiny_http::Request, answer: &Answer) -> u16 {
+    match &answer.json {
+        Some(payload) => respond_json_with(request, answer.status, payload, &answer.headers),
+        None => {
+            let _ = request.respond(with_headers(tiny_http::Response::empty(answer.status), &answer.headers));
+            answer.status
+        }
+    }
+}
+
+fn with_headers<R: Read>(mut response: tiny_http::Response<R>, extra: &[(String, String)]) -> tiny_http::Response<R> {
     for (field, value) in extra {
         if let Ok(h) = tiny_http::Header::from_bytes(field.as_bytes(), value.as_bytes()) {
             response = response.with_header(h);
         }
     }
-    let _ = request.respond(response);
-    status
+    response
 }
 
 fn header(field: &str, value: &str) -> tiny_http::Header {
@@ -574,6 +590,9 @@ fn serve() -> Result<(), String> {
         // level lists; every entity and operation names one.
         modules: manifest.get("modules").cloned().unwrap_or_else(|| json!([])),
         allowed_origins,
+        // How agents reach the app, in order (manifest.json). Without `mcp` in
+        // the list the app serves no MCP endpoint; with no list it serves one.
+        transports: manifest.get("transports").cloned(),
         public_url: public_url.clone(),
         // Runners may fail with a String or refuse with an OperationError;
         // either kind of schema.rs is served.
@@ -655,9 +674,9 @@ struct StaticView<'a> {
 /// Route ownership, in order: (1) the A2App adapter sees every request first —
 /// it refuses a foreign Host on any path, the View's included, and answers
 /// every path it owns (identity, describe, records, operations, tasks/events,
-/// accounts and credentials); (2) anything else falls through to the static
-/// View, with `/_a2app/update.js` and `/_a2app/account` aliased to the
-/// project-root watcher and account page. Returns the status responded with,
+/// accounts and credentials, the MCP endpoint); (2) anything else falls through
+/// to the static View, with `/_a2app/update.js` and `/_a2app/account` aliased to
+/// the project-root watcher and account page. Returns the status responded with,
 /// for the log.
 fn handle_request(
     adapter: &mut Adapter,
@@ -711,7 +730,7 @@ fn handle_request(
     let dispatched = catch_unwind(AssertUnwindSafe(|| adapter.dispatch(method, path, &headers, body.as_ref(), &query)));
     ANSWERING.with(|a| a.set(false));
     match dispatched {
-        Ok(Some(answer)) => return respond_json_with(request, answer.status, &answer.json, &answer.headers),
+        Ok(Some(answer)) => return respond_answer(request, &answer),
         Ok(None) => {}
         // An adapter bug never takes the app down: it is answered as one.
         Err(panic) => {

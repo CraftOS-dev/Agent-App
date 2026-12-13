@@ -15,7 +15,7 @@ needs code changes, that's the modify skill.
   status (`running` / `stopped` / `missing`), probed live rather than remembered.
   Commands accept a registered app id or name wherever they accept a directory.
 - Per project (the adapter’s app part): `manifest.json` (id, name, `authMode`,
-  port, pipeline, and the app’s **modules**), `AGENT_APP.md` (what it does),
+  port, pipeline, `transports`, and the app’s **modules**), `AGENT_APP.md` (what it does),
   `operations.json` (its declared operations, each with a module and typed params).
 - Identity: `a2app <dir> identity` — confirm `app.id` is the app you intend before
   writing, and cache the app's self-description (`describe`) against its
@@ -44,9 +44,134 @@ needs code changes, that's the modify skill.
   (`GET /api/_a2app/describe[/{path}]`, one level per request). Never start
   servers by hand.
 
+## Choosing the transport
+
+An app is reached by CLI, by MCP or by HTTP. All three end at the same checks.
+**Choose before your first call to the app**, and don't let what is at hand choose for
+you: having this app's MCP tools in your tool list, or its address in front of you,
+doesn't put that one first.
+
+1. The person or the task names one → use it.
+2. Otherwise take the app's own order: `transports` in its `manifest.json` (a list
+   over several lines: read the file, don't grep a line of it). For an app whose
+   files you don't have, its identity document
+   (`GET /.well-known/a2app.json`) or its MCP `whoami`. No list means `cli`, then
+   `mcp`, then `http`.
+3. Go down that order and use the **first you can reach** (below). With `cli` first
+   that is: run `a2app version`, and if it answers, use the CLI, MCP tools at hand or
+   not. With `http` or `mcp` first, the CLI being installed changes nothing.
+4. Stay on it for the task. Move down the list only when it can no longer be
+   reached — the binary is missing, the MCP server disconnected, the app stopped
+   answering there.
+
+| Transport | You can reach it when |
+|---|---|
+| `cli` | `a2app version` runs, and it acts with **the access you were given** (next paragraph). It is not installed? Don't install it on your own; go to the next one, and tell the person |
+| `mcp` | your tool list already has this app's MCP tools. Check with its `whoami` tool that `app.id` is the app you mean. Don't edit your harness's configuration to add it: give the person the `mcpUrl` and let them |
+| `http` | you can send requests to the app's address and, where the work changes anything, you hold a credential for this app: **look whether `A2APP_TOKEN` is set** in your environment, or the person gave you one. Holding none, `http` is not one you can reach: take the next |
+
+**The order never raises your access.** Without `A2APP_TOKEN`, the CLI in the app's
+folder acts as the app's **owner**. Where a person connected you with less, that is not
+yours. So before the CLI is the one you use, and only if you also have this app's MCP
+tools and no `A2APP_TOKEN`: call their `whoami`.
+
+- `limited: false` → the connection is as good as the owner's. Use the CLI: `cli` first
+  means the CLI, not the MCP tools you just called.
+- `limited: true` → the CLI is not one you can reach. Use MCP, with the access it has. A
+  refusal there is the answer.
+
+`A2APP_TOKEN` is **one app's**, and the CLI and HTTP act with it. `A2APP_APP` names the
+app: never send the token to one with another id. Where `A2APP_APP` isn't set, it is
+for the app you were given it for; if you can't tell, ask.
+
+Nothing left in the list? Say which you tried and what each was missing, and ask:
+for HTTP that is a credential, which the person creates on the app's account page
+(`/_a2app/account`).
+
+**Trying out a candidate (`agent-app dev`) is the CLI's, whatever the order.** While
+a dev instance is up, `a2app` goes to it. MCP tools connected to the app, and HTTP
+to its usual address, still go to the live app, so test data sent there lands in the
+person's data. Use `a2app`, or the address `dev` printed.
+
+**A refusal is an answer, not a missing transport.** A `403`, a `428`, a `401` for a
+credential you sent, a blocked operation or a guard error is what the app says on
+every transport. Never try another one, or another credential you happen to find, to
+get a different answer. What to do instead:
+
+- `insufficient_scope` names the scope you lack in `required`. Tell the person: they
+  give it on the app's account page (`/_a2app/account`), or approve a new sign-in.
+- `approval_required`: tell the person exactly what the call would do, and stop until
+  they say yes in so many words. Where the answer has `preview`, that is the app's own
+  list of what would go: show it to them (`previewOmitted` means it was cut, and
+  `previewOperation` lists the rest). Where it has none, look first and say what you
+  found. `reason: "changed"` means it would now do something else than they approved:
+  show them the new `preview` and ask again — the new key is not approved. There is no page for it: their answer to you is the
+  approval, and the key only ties it to that call. If they can't be reached, leave it
+  undone and say so. Asking again later is cheap, and an approval you gave yourself
+  isn't one.
+
+## Operating over MCP
+
+Ten tools, the same in every app, walking it as the CLI does: `describe` (no path:
+the modules; then `module`, `module/entity`, `module/entity/id` — each answer's
+`next` names the moves), `list_records`, `get_record`, `create_record`,
+`update_record`, `delete_record`, `query_operation` (read-only operations),
+`run_operation`, `tasks`, and `whoami`, which also says what the user is looking at.
+Entities and operations go by their own names (`tasks`, not `planning/tasks`), and an
+operation is preferred over a raw write wherever one does the job. In `next`, and in
+`describe`'s `path`, an id is percent-encoded; every other tool takes the record's `id`
+as it is.
+
+- An answer is the app's JSON. `isError` with `code` is a refusal: fix what it names.
+- `approval_required` → the person approves → the same call again with `approval`
+  set to its `approvalKey`. You never approve it yourself.
+- `idempotencyKey` on any write you might retry. Dates are ISO 8601, refs are ids.
+- `409 app_mismatch`: this server was set up for another app than the one now there,
+  so it isn't this app's MCP server. If you were given the app itself (its directory,
+  or its id), go to the next transport in its order and tell the person the address
+  is stale. If that address was all you were given, stop and tell them.
+- A `401` is the harness's credential: the person renews it in their connection
+  settings (they create one on the app's account page, `/_a2app/account`).
+
+## Operating over HTTP
+
+The same protocol the CLI speaks, one request at a time:
+
+1. `GET {base}/.well-known/a2app.json` (or `{base}/api/_a2app`). Go on only with
+   `a2app: true`, a `protocol` you know, and the `app.id` you expect. Send it on
+   every later call as `X-A2App-App`: an app that is not that one answers
+   `409 app_mismatch`, and you stop.
+2. Send `X-A2App-Token: <credential>` from the first call on, and
+   `X-A2App-Agent: <your name>`. The credential is `A2APP_TOKEN` from your
+   environment (`X-A2App-Token: $A2APP_TOKEN` in a shell; look, it is often set;
+   `A2APP_APP`, where set, must be this app's id), or
+   one the person created for you on the app's account page
+   (`{base}/_a2app/account`). Never read it from the app's files, never ask for a
+   password, and never print it. `401 agent_token_required` means you sent none: send
+   the one you hold. Holding none, see "Choosing the transport".
+3. `GET {base}/api/_a2app/whoami` — who you act for, and your scopes.
+4. `GET {base}/api/_a2app/describe`, then `/describe/{module}`,
+   `/describe/{module}/{entity}`, `/describe/{module}/{entity}/{id}`; or
+   `?find=<term>`. Each answer's `next` names the legal moves. In a path, percent-encode
+   each name and id as one segment, in UTF-8 (`/describe/Приём` is
+   `/describe/%D0%9F%D1%80%D0%B8%D1%91%D0%BC`): answers give names as they are, and only
+   an id in `next` is encoded already. A shell may mangle other scripts on the way, so
+   send bodies from a file or standard input.
+5. Records: `GET {base}/api/collections/{entity}/records?filter=&sort=&perPage=`,
+   `GET …/{id}`, `POST …`, `PATCH …/{id}`, `DELETE …/{id}`.
+6. Operations, preferred over a raw write wherever one does the job:
+   `POST {base}/api/ops/{operation}` with its declared parameters as a JSON object.
+   `428 approval_required` carries an `approvalKey`
+   for that exact call: the person approves, then you repeat the call unchanged
+   with `X-A2App-Approval: <approvalKey>`.
+7. `Idempotency-Key: <unique>` on any write you might retry.
+
+You coerce what the CLI would have: ISO 8601 dates, record ids instead of labels.
+Every error is `{ok: false, code, message, …}`: branch on `code`.
+
 ## Operating an app (using it on the user's behalf)
 
-Use the **`a2app` CLI** (anything it does, any agent can do over the A2App
+This is the **`a2app` CLI** (anything it does, any agent can do over the A2App
 protocol). **The CLI is a walk, not a verb table**: its arguments name a place in
 the app, and you move inward one screen at a time — exactly as a person moves
 from a home screen into a section, a record, and an action.
@@ -61,6 +186,8 @@ design.
    can reach. Read the conventions it prints and follow them. Cost here is set by
    how many modules the app has, not how large it is, so this is cheap on an app
    of any size.
+   A module with a command's name (`tasks`, `data`, `events`, …) is written with `./`:
+   `a2app <dir> ./tasks` is the place, `a2app <dir> tasks` the command.
 2. **Walk to what you need.** `a2app <dir> <module>` → its entities and
    module-level operations. `a2app <dir> <module> <entity>` → that entity's
    fields (with enum values) and the operations that act on it. `a2app <dir>
@@ -72,11 +199,12 @@ design.
 3. **Act in place.** `a2app <dir> <module> <entity> <id> <operation> --param value`.
    The path is what identifies the operation, so you invoke it where you found
    it. A `destructive` operation returns `approval_required` with a
-   content-addressed key for that exact call; the human approves, then you
-   re-invoke with the key — you never self-approve.
+   content-addressed key for that exact call, and what it would do where the app
+   says; the human approves, then you re-invoke with the key — you never self-approve.
    A record screen marks an unavailable operation `blocked`, with the reason
-   drawn from that record's own values. **Believe it.** Retrying a blocked
-   operation, or routing around it, is working against the app's own state.
+   drawn from that record's own values. **Believe it**: the app refuses the call on
+   every transport (`operation_blocked`). Retrying a blocked operation, or routing
+   around it, is working against the app's own state.
 4. **Raw data access when a screen is the wrong shape** — filtered queries and
    direct writes:
    `a2app <dir> data <entity> list --filter '...' --sort '-created' --limit 20`

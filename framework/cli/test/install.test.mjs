@@ -425,7 +425,7 @@ test("inspect: an agent-app package, read from the branch archive", async () => 
   assert.equal(report.kind, "agent-app");
   assert.equal(report.installable, true);
   assert.equal(report.reason, null);
-  assert.deepEqual(report.app, { name: "Round Trip", authMode: "none", modules: ["planning"] });
+  assert.deepEqual(report.app, { name: "Round Trip", authMode: "none", modules: ["planning"], transports: ["cli", "mcp", "http"] });
   assert.deepEqual(report.toolkit, { id: "blueprint-react-node", installed: true, adapterVersion: { package: "0.1.0", current: "0.1.0" } });
   assert.deepEqual(report.integrity, { canon: "intact" });
   assert.deepEqual(report.pipeline, JSON.parse(read(reactNode, "template", "manifest.json")).pipeline, "the toolkit's commands, not the package's");

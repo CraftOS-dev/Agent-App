@@ -84,7 +84,7 @@ check("an absent key is not written as undefined", "port" in sparse, false);
 check(
   "app-owned keys are exactly the documented set",
   [...APP_OWNED_MANIFEST_KEYS],
-  ["id", "name", "port", "authMode", "appVersion", "modules", "modificationLock", "capabilities", "source"],
+  ["id", "name", "port", "authMode", "appVersion", "modules", "transports", "modificationLock", "capabilities", "source"],
 );
 
 /* ------------------------------------------------- the manifest in the canon */
@@ -95,7 +95,7 @@ check(
 check(
   "the builder's keys are exactly the documented set",
   [...APP_EDITABLE_MANIFEST_KEYS],
-  ["name", "authMode", "appVersion", "modules", "capabilities"],
+  ["name", "authMode", "appVersion", "modules", "transports", "capabilities"],
 );
 check("…every one of them survives a re-vendor", APP_EDITABLE_MANIFEST_KEYS.filter((k) => !APP_OWNED_MANIFEST_KEYS.includes(k)), []);
 

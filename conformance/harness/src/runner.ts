@@ -1,7 +1,7 @@
 /**
  * The conformance runner: loads a language-neutral YAML suite and executes each
- * check against a live app — over real HTTP (classes A/C) or by shelling the
- * `a2app` CLI (class B). Assertions branch on structure (status, machine codes,
+ * check against a live app — over real HTTP (classes A/C), by shelling the
+ * `a2app` CLI (class B), or over the app's MCP endpoint (class D). Assertions branch on structure (status, machine codes,
  * JSON paths), never on prose, mirroring how a conforming client must behave.
  */
 import { spawn } from "node:child_process";
@@ -58,10 +58,30 @@ export interface CliCheckSpec {
   args: string[];
 }
 
+/**
+ * One MCP request. `method` defaults to `tools/call`, with `tool` and `args`.
+ * Sent in the stateless revision's form, or a handshake revision's with
+ * `version`; `app` addresses another app's id than the one identity publishes.
+ *
+ * Assertions see the JSON-RPC message, plus `answer` (a tool's answer, parsed)
+ * and `isError`, so a check reads like its HTTP counterpart.
+ */
+export interface McpCheckSpec {
+  method?: string;
+  tool?: string;
+  args?: Record<string, unknown>;
+  params?: Record<string, unknown>;
+  version?: string;
+  app?: string;
+  token?: "full" | "readonly" | "none" | string;
+  headers?: Record<string, string>;
+}
+
 export interface Check {
   name: string;
   request?: HttpCheckSpec;
   cli?: CliCheckSpec;
+  mcp?: McpCheckSpec;
   expect: Expect;
 }
 
@@ -221,6 +241,53 @@ async function runHttp(spec: HttpCheckSpec, ctx: RunContext): Promise<Actual> {
   return { status: res.status, json, body };
 }
 
+const MCP_VERSION = "2026-07-28";
+let nextRpcId = 0;
+
+async function runMcp(spec: McpCheckSpec, ctx: RunContext): Promise<Actual> {
+  const s = interpolate(spec, ctx.vars) as McpCheckSpec;
+  // The endpoint is where identity says it is, as any client finds it.
+  const identity = (await (await fetch(`${ctx.baseUrl}/api/_a2app`)).json()) as { mcpUrl?: string };
+  if (typeof identity.mcpUrl !== "string") return { json: null, body: "identity publishes no mcpUrl" };
+  const path = s.app !== undefined ? identity.mcpUrl.replace(/[^/]+$/, encodeURIComponent(s.app)) : identity.mcpUrl;
+
+  const method = s.method ?? "tools/call";
+  const stateless = s.version === undefined;
+  const params: Record<string, unknown> = {
+    ...(method === "tools/call" ? { name: s.tool, arguments: s.args ?? {} } : {}),
+    ...(s.params ?? {}),
+    ...(stateless ? { _meta: { "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {} } } : {}),
+  };
+  const token = s.token === "full" ? ctx.tokens.full : s.token === "readonly" ? ctx.tokens.readonly : s.token;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": s.version ?? MCP_VERSION,
+    ...(stateless ? { "mcp-method": method } : {}),
+    ...(stateless && method === "tools/call" ? { "mcp-name": String(s.tool) } : {}),
+    // As a harness sends it: a bearer token in its own connection settings.
+    ...(token !== undefined && token !== "none" ? { authorization: `Bearer ${token}` } : {}),
+    ...(s.headers ?? {}),
+  };
+  const res = await fetch(`${ctx.baseUrl}${path}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++nextRpcId, method, params }),
+  });
+  const body = await res.text();
+  let json: unknown = null;
+  try {
+    json = body === "" ? null : JSON.parse(body);
+  } catch {
+    json = null;
+  }
+  const result = getPath(json, "result") as { content?: { text?: string }[]; isError?: boolean } | undefined;
+  if (result?.content?.[0]?.text !== undefined) {
+    json = { ...(json as object), answer: JSON.parse(result.content[0].text), isError: result.isError };
+  }
+  return { status: res.status, json, body };
+}
+
 /**
  * Run the CLI as a child process. MUST be async (not spawnSync): the reference
  * app server runs in this same process, so a synchronous spawn would freeze the
@@ -263,10 +330,12 @@ export async function runSuite(suite: Suite, ctx: RunContext): Promise<SuiteResu
           continue;
         }
         failures = evaluate(check.expect, await runCli(check.cli, ctx), ctx.vars);
+      } else if (check.mcp) {
+        failures = evaluate(check.expect, await runMcp(check.mcp, ctx), ctx.vars);
       } else if (check.request) {
         failures = evaluate(check.expect, await runHttp(check.request, ctx), ctx.vars);
       } else {
-        failures = ["check has neither `request` nor `cli`"];
+        failures = ["check has none of `request`, `cli` and `mcp`"];
       }
     } catch (e) {
       failures = [`threw: ${(e as Error).message}`];

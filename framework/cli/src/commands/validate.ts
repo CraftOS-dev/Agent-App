@@ -3,7 +3,7 @@
  * Machine-readable failures on stdout: one block per failed step.
  */
 import { hasFlag } from "../lib/args.js";
-import { runAccessGate, runBudgetGate, runGate, type GateError, type GateUnchecked } from "../lib/gate.js";
+import { runAccessGate, runBudgetGate, runGate, runTransportGate, type GateError, type GateUnchecked } from "../lib/gate.js";
 import { readDevRecord } from "../lib/instance.js";
 import { clearGatePass, writeGatePass } from "../lib/lifecycle.js";
 import { loadProject, type Project } from "../lib/project.js";
@@ -52,8 +52,9 @@ export async function validateApp(project: Project, opts: ValidateOptions = {}):
   const running = errors.length === 0 && opts.skipRunningChecks !== true;
   const budget = running ? await runBudgetGate(project) : none;
   const access = running ? await runAccessGate(project) : none;
-  errors.push(...budget.errors, ...access.errors);
-  const unchecked = [...budget.unchecked, ...access.unchecked];
+  const transport = running ? await runTransportGate(project) : none;
+  errors.push(...budget.errors, ...access.errors, ...transport.errors);
+  const unchecked = [...budget.unchecked, ...access.unchecked, ...transport.unchecked];
 
   if (errors.length > 0) {
     // A failed gate revokes any earlier pass: the tree in front of us is not

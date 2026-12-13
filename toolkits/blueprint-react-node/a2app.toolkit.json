@@ -2,6 +2,7 @@
   "id": "blueprint-react-node",
   "description": "Runnable Agent App blueprint: React (Vite) View + Hono server + SQLite store, with the A2App adapter mounted as embedded middleware (@a2app/adapter-core). NOT part of the framework.",
   "template": "template",
+  "mcp": true,
   "adapterVersionFrom": "server.mjs",
   "systemPaths": [
     "manifest.json",

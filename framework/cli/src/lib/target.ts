@@ -17,7 +17,7 @@
  */
 import { A2AppClient } from "@a2app/sdk";
 import { isRemoteAddress, loadProject, operateTarget, readAgentToken, UsageError, type Project } from "./project.js";
-import { credentialFor, originOf, pinAppId, pinnedAppId } from "./remote.js";
+import { credentialFor, environmentToken, originOf, pinAppId, pinnedAppId } from "./remote.js";
 import { credentialKey } from "./describeCache.js";
 import { homePath } from "./home.js";
 import { log } from "./log.js";
@@ -151,8 +151,11 @@ async function noIdentity(target: RemoteTarget): Promise<UsageError> {
  *     expected to keep. A changed id is reported, never followed: the failure
  *     that matters here is operating a different app than the one intended,
  *     which looks exactly like success until it does not.
+ *
+ * `accept` may refuse the app too, by throwing: before the pin, so an app that was
+ * refused is not the one this address is then held to.
  */
-export async function verifyRemote(client: A2AppClient, target: RemoteTarget): Promise<void> {
+export async function verifyRemote(client: A2AppClient, target: RemoteTarget, accept: (appId: string) => void = () => {}): Promise<void> {
   const id = await client.identity();
   if (id === null) throw await noIdentity(target);
   if (!A2AppClient.protocolSupported(id.protocol)) {
@@ -172,8 +175,12 @@ export async function verifyRemote(client: A2AppClient, target: RemoteTarget): P
         `If the change is expected, remove its entry from the known-apps file and run this again.`,
     );
   }
+  accept(appId);
   target.appId = appId;
   target.appName = id.app?.name ?? null;
+  // Verified once, and held to on every call: the app itself refuses a call for
+  // another app, so one that takes over this address in between is not operated.
+  client.pinTo(appId);
   if (target.expectedAppId === null) {
     // First contact. Nothing is being trusted here that was not already trusted
     // by being pointed at this URL — the pin only makes a LATER change visible.
@@ -198,7 +205,9 @@ async function openClient(target: Target): Promise<{ client: A2AppClient; token:
 
   const token = credentialFor(target.origin, target.expectedAppId, (m) => log.warn(m));
   const client = new A2AppClient({ baseUrl: target.baseUrl, token, agentName: process.env["A2APP_AGENT"] ?? "a2app-cli" });
-  await verifyRemote(client, target);
+  // Whose the token is can be checked only now for an address met for the first
+  // time, and nothing but the anonymous identity request has been sent yet.
+  await verifyRemote(client, target, environmentToken);
   return { client, token };
 }
 
@@ -214,7 +223,7 @@ async function localClient(project: Project): Promise<{ client: A2AppClient; tok
   const delegated =
     route.env === "live"
       ? credentialFor(originOf(project.baseUrl), project.manifest.id, (m) => log.warn(m))
-      : process.env["A2APP_TOKEN"]?.trim() || null;
+      : environmentToken(project.manifest.id);
   const token = delegated ?? readAgentToken(project.dir);
   return {
     client: new A2AppClient({ baseUrl: route.baseUrl, token, agentName: process.env["A2APP_AGENT"] ?? "a2app-cli" }),

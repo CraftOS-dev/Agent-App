@@ -617,6 +617,11 @@ func serveApp() {
 		fatal("could not open the database: " + err.Error())
 	}
 
+	var transports *any
+	if declared, ok := manifest["transports"]; ok {
+		transports = &declared
+	}
+
 	adapter, err := NewAdapter(AdapterConfig{
 		AppID:   getStr(manifest, "id"),
 		AppName: manifest["name"],
@@ -636,7 +641,10 @@ func serveApp() {
 		// every agent acting for them is limited to the same.
 		PermissionsOf: PERMISSIONS_OF,
 		// What each capability's agent may do (spec/v0_2/auth.md §6.2).
-		Capabilities:   CAPABILITIES,
+		Capabilities: CAPABILITIES,
+		// How agents reach the app, in order. Without `mcp` in the list the app
+		// serves no MCP endpoint; with no list it serves one.
+		Transports:     transports,
 		AllowedOrigins: []string{fmt.Sprintf("http://localhost:%d", port), fmt.Sprintf("http://127.0.0.1:%d", port)},
 		PublicURL:      network.PublicURL,
 		Runners:        OPERATION_RUNNERS,
@@ -655,7 +663,7 @@ func serveApp() {
 	}
 
 	// Route ownership, in order: (1) the A2App adapter answers every path it
-	// owns (identity, describe, records, operations, tasks/events, accounts);
+	// owns (identity, describe, records, operations, tasks/events, accounts, MCP);
 	// (2) anything else falls through to the static View. Every request meets
 	// the adapter first, so its Host check covers the View too. The adapter is
 	// the only agent surface; the View is the human one.
@@ -687,6 +695,7 @@ func serveApp() {
 		method := strings.ToUpper(r.Method)
 		var body any
 		var bodyKeys []string
+		var rawBody []byte
 		if method == "POST" || method == "PATCH" || method == "PUT" {
 			// Count bytes as they arrive rather than trusting Content-Length,
 			// so a client that lies about the length gains nothing.
@@ -707,6 +716,7 @@ func serveApp() {
 			// JSON.parse's reading: a body that is not JSON reaches the guard as
 			// `__unparsed__`, so the adapter's own rules refuse it.
 			body, bodyKeys = ParseBody(raw)
+			rawBody = raw
 		}
 		headers := map[string]string{}
 		for k, vs := range r.Header {
@@ -723,15 +733,20 @@ func serveApp() {
 		}
 		status, payload, replyHeaders, handled := adapter.Handle(Request{
 			Method: method, Path: r.URL.EscapedPath(), Query: parseQuery(r.URL.RawQuery),
-			Headers: headers, Body: body, BodyKeys: bodyKeys,
+			Headers: headers, Body: body, BodyKeys: bodyKeys, Raw: rawBody,
 		})
 		if !handled {
 			view.serveHTTP(rec, r)
 			return
 		}
-		// The session cookie, when a reply signs someone in or out.
+		// The session cookie, when a reply signs someone in or out, and what an
+		// MCP refusal says of itself (`WWW-Authenticate`, `Allow`).
 		for name, value := range replyHeaders {
 			rec.Header().Set(name, value)
+		}
+		if payload == nil {
+			rec.WriteHeader(status) // an answer with no body
+			return
 		}
 		writeJSON(rec, status, payload)
 	})

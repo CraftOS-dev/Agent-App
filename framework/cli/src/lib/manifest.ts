@@ -29,6 +29,10 @@ export const AGENT_APP_VERSION = "0.1.0";
  * `modules` is app-owned because an app's modules ARE the app: the creator
  * flow declares them here, and they name nothing executable.
  *
+ * `transports` is app-owned because it is how the app asks to be reached. It
+ * names kinds only, so carrying it from an untrusted package decides an order
+ * and nothing else (spec/v0_2/transports.md §2).
+ *
  * `source` is the app's provenance (framework packaging §4): where it was
  * installed from. A `toolkit-sync` must not forget it; install overwrites it
  * with the real provenance, whatever a package claims.
@@ -40,6 +44,7 @@ export const APP_OWNED_MANIFEST_KEYS = [
   "authMode",
   "appVersion",
   "modules",
+  "transports",
   "modificationLock",
   "capabilities",
   "source",
@@ -57,7 +62,8 @@ export function appOwnedManifestKeys(toolkit?: ToolkitManifest | null): string[]
 
 /**
  * The app-owned keys its builder edits: what the app is called, who signs in,
- * its modules, its version and the capabilities it asks for. The ownership
+ * its modules, its version, the transports agents reach it by and the
+ * capabilities it asks for. The ownership
  * canon leaves these out of `manifest.json`'s hash.
  *
  * The rest of {@link APP_OWNED_MANIFEST_KEYS} is the app's but not its
@@ -66,7 +72,7 @@ export function appOwnedManifestKeys(toolkit?: ToolkitManifest | null): string[]
  * provenance install records. They survive a re-vendor and stay hash-locked,
  * so an agent that clears the lock or rewrites the identity fails the gate.
  */
-export const APP_EDITABLE_MANIFEST_KEYS = ["name", "authMode", "appVersion", "modules", "capabilities"] as const;
+export const APP_EDITABLE_MANIFEST_KEYS = ["name", "authMode", "appVersion", "modules", "transports", "capabilities"] as const;
 
 /**
  * The keys the canon leaves out of `manifest.json`'s hash on `toolkit`:

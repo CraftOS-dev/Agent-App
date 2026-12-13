@@ -28,7 +28,7 @@ import { writeSystemHashes } from "./canon.js";
 import { mintAgentToken } from "./credential.js";
 import { appCommand } from "./delivery.js";
 import { assertRealInside, copyTree } from "./fsx.js";
-import { runAccessGate, runBudgetGate, type GateError, type GateUnchecked } from "./gate.js";
+import { runAccessGate, runBudgetGate, runTransportGate, type GateError, type GateUnchecked } from "./gate.js";
 import { homePath, writeFileAtomic } from "./home.js";
 import { inspectStaged, type InspectReport } from "./inspect.js";
 import { readJsonFile } from "./json.js";
@@ -544,7 +544,7 @@ export async function install(opts: InstallOptions): Promise<number> {
       // installed.
       {
         const running = loadProject(dir);
-        const checks = [await runBudgetGate(running), await runAccessGate(running)];
+        const checks = [await runBudgetGate(running), await runAccessGate(running), await runTransportGate(running)];
         const failures = checks.flatMap((c) => c.errors);
         const unchecked = checks.flatMap((c) => c.unchecked);
         gateResult = { ok: failures.length === 0, ...(failures.length > 0 ? { failures } : {}), ...(unchecked.length > 0 ? { unchecked } : {}) };

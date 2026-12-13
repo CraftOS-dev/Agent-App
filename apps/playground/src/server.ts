@@ -187,7 +187,6 @@ export function buildPlayground(): A2App {
       },
     ],
     events: [{ type: "contact.follow_up_due" }],
-    credentialHint: "Read the app's .agent-token file (mode 0600).",
   });
 }
 

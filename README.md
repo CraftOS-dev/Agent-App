@@ -129,6 +129,14 @@ agent-app list                      # every app with its port and live status
 
 A2App is how your agent communicates with an Agent App. Agent Apps are built to include a CLI, which is the primary way an agent uses them. The agent then performs a CLI-walk to navigate and use the Agent App.
 
+An app can ask for another transport. `transports` in its `manifest.json` is the order agents try, and the first one they can reach is used:
+
+```json
+"transports": ["cli", "mcp", "http"]
+```
+
+Without the key the order is the one above, so an agent with no CLI falls back to MCP, then HTTP. Every transport goes through the same checks ([spec](spec/v0_2/transports.md)).
+
 <p align="center"><img src="assets/a2app-protocol.gif" alt="A2App checks every command; risky changes wait for your OK"></p>
 
 What is the difference between MCP, A2A, A2UI, and A2App? Each protocol has its own job, we listed the difference here:

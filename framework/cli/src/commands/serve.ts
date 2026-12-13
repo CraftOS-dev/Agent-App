@@ -20,6 +20,7 @@
  * killed and its record cleared); serialized per app (a serve.lock prevents two
  * concurrent serves racing to spawn two processes).
  */
+import { transportsProblem } from "@a2app/rules";
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { manifestDriftNote, verifySystemHashes } from "../lib/canon.js";
@@ -91,6 +92,11 @@ export async function serveApp(app: string, opts: ServeOptions = {}): Promise<Se
   };
 
   if (!pipeline?.start) return fail("manifest.pipeline.start is empty — nothing to launch");
+  // An adapter refuses to start on it, which from here would only look like an
+  // app that never became healthy.
+  const transports = project.manifest.transports;
+  const malformed = transports === undefined ? null : transportsProblem(transports);
+  if (malformed !== null) return fail(`manifest.json: ${malformed}`);
 
   // Index the app before anything else, so an app that was never created here
   // (imported, cloned, or already running) still shows up in `agent-app list`.

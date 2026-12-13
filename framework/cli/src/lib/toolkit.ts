@@ -17,6 +17,7 @@
  *     "adapterPaths": ["pb/pb_hooks/_a2app.pb.js", ...],  // subset re-vendored by adapter-sync
  *     "gate": [ { "name": "migrations (fresh db)", "run": "node scripts/migrate-check.mjs" } ],
  *     "lifecycle": { "dataDir": "pb/pb_data", "dev": "...", "promote": "..." },
+ *     "mcp": true,                              // its adapter serves MCP, so `scaffold --transport mcp` may use it
  *     "appWritesPipeline": false               // true: the toolkit ships no pipeline; the app writes its own
  *   }
  *
@@ -49,6 +50,8 @@ export interface ToolkitManifest {
     backup?: string;
     restore?: string;
   };
+  /** the adapter the toolkit ships serves MCP (spec/v0_2/transports.md §6) */
+  mcp?: boolean;
   /** the toolkit ships no runtime, so the app writes its own manifest `pipeline` */
   appWritesPipeline?: boolean;
 }

@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased — protocol 0.2
+
+Agents reach an app by CLI, MCP or HTTP, and what they may do is the same on
+each. The CLI stays first unless the app asks otherwise. New fields are
+optional (`spec/v0_2/transports.md`, `approvals.md`, `mcp-tools.json`).
+
+`@a2app/rules`, `@a2app/sdk`, `@a2app/adapter-core` and `@a2app/reverse-proxy`
+change, and are published before `agent-app-framework`: its CLI uses their new
+exports. The Python SDK speaks 0.2. `@craftos/agent-app-host` and
+`@craftos/agent-app-kit` are unchanged.
+
+### Added
+
+- **Transports.** An app may declare `"transports": ["cli", "mcp", "http"]`,
+  in order, and agents use the first they can reach. A refusal is the app's
+  answer, never a reason to try another. `scaffold --transport`, the gate,
+  the CLI's notice, the skills and AGENTS.md follow it.
+- **MCP** at `POST /api/_a2app/mcp/<app id>`: the same ten tools in every app,
+  on all six stacks. Each call is one request through the app's own router,
+  so scopes, approval, guard and limits are the ones HTTP has.
+- **The bridge and the plugins follow the app's order.** A bridge task runs
+  over the first transport the run can reach; over MCP it gets the task's own
+  credential in a file removed after the run. A headless route gives its
+  arguments per transport in `argsFor`, with `{mcpConfig}` in those for MCP.
+- **A call names the app it means**, and another app refuses it
+  (`app_mismatch`). `A2APP_APP` ties `A2APP_TOKEN` to one app, and no
+  redirect carries it.
+- **Approvals cover what the person saw.** A destructive operation may name a
+  read-only `preview`, and the approval ends when its answer changes. Every
+  `428` says why (`reason`).
+- **Module access may be `partial`**, so an agent that can write some of a
+  module is no longer told it is read-only.
+- **Any app, any agent.** Names in any script, specs in any language, and
+  conformance for apps that are not a starter.
+- **Screens print each operation as the line that runs it.** A module's
+  operations at the module, an entity's at `{id}`, a record's at the record.
+- **PocketBase honors `Idempotency-Key`** on record writes.
+
+### Changed
+
+- **Approvals waiting when an app updates are asked for again.** An approval
+  key now belongs to the caller that asked.
+- **Blocked operations are refused by the app itself on every transport**
+  (`409 operation_blocked`). Before, only the CLI checked. The app's own page
+  is not held to it.
+- **An `adapter-core` app that declares nothing serves MCP once it updates.**
+  It grants nothing HTTP does not.
+- **A module may have a name the CLI uses as a command** (`tasks`, `data`, …).
+  On the command line it is written `./tasks`.
+- **Ids are encoded** in the SDK and are exactly what they say over MCP; in
+  `describe`'s `path` and in `next` they are percent-encoded.
+
+### Fixed
+
+- **A printed line no longer runs what an id holds.** `walk` quoted names and
+  ids without escaping them, so an id like `x $(…)` ran when the line was
+  pasted. On Windows an id no shell quotes safely is printed as `{id}`.
+- **The Python stack reads its manifest as UTF-8**, so an app with names that
+  are not English starts on Windows.
+- **A path reaches the same place on every transport.** The plugins give the
+  CLI a module named like a command as `./tasks`, and send `describe`'s path
+  over MCP encoded, as over HTTP. A record screen keeps an id with a `/` in it
+  as one word. MCP `describe` reads `describe/<module>` as a move in an app
+  with a module called `describe`.
+- **`{mcpConfig}` is accepted in `argsFor.mcp` alone**, and a route that names
+  `mcp` must give `argsFor.mcp`. Before, a route with it in plain `args` was
+  handed the literal placeholder on every CLI and HTTP run.
+
 ## 0.2.5 — protocol 0.2
 
 `agent-app-framework` is released at 0.2.5 with the changes listed under

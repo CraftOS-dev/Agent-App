@@ -44,7 +44,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 | `.gitignore` | **YOURS** | ignores `data/`, `dist/`, `target/`, credentials, and framework state. Extend for your own artifacts. |
 | `package.json` | build | the View's dependencies (react, vite) + scripts (`build` = vite build, `dev:ui` = vite dev server). Referenced by the pipeline. |
 | `Cargo.toml` | build | the server's dependencies (tiny_http, serde_json, rusqlite, sha2, and getrandom/pbkdf2/subtle/base64 for accounts and credentials). Referenced by the pipeline. |
-| `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `capabilities`; every other key hash-locked | app identity, `modules[]`, `authMode`, `pipeline` (install/build/start/health). |
+| `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `transports`, `capabilities`; every other key hash-locked | app identity, `modules[]`, `authMode`, `pipeline` (install/build/start/health). |
 | `src/main.rs` | SYSTEM (hash-locked) | the tiny_http server: arg dispatch (`--selftest`/`--check-ops`/`--promote-check`), HTTP ↔ the adapter's `dispatch()`, the built View (`dist/`) with cache validators, `/_a2app/update.js`, structured logs. Never edit. |
 | `src/a2app_adapter.rs` | SYSTEM (hash-locked) | the served surface + pure rules (parity with `@a2app/rules`) + the SQLite store. Never edit. |
 | `a2app-update.js` | SYSTEM (hash-locked) | the update watcher served at `/_a2app/update.js` — detects code vs. data staleness in an open tab, and applies the theme of a host that frames the app. Never edit. |
@@ -124,9 +124,20 @@ A declared operation is required only for behavior beyond that. Declare it in
 pub fn operation_runner(name: &str) -> Option<Runner> {
     match name {
         "clear-done" => Some(run_clear_done),
+        "list-done" => Some(run_list_done),
         "complete-task" => Some(run_complete_task),
         _ => None,
     }
+}
+
+// clear-done's preview ("preview": "list-done" in its declaration): shown to
+// whoever approves, and the approval ends if it changes. Only what decides the
+// call, in a stable order.
+fn run_list_done(_args: &Value, _ctx: &Value, store: &mut Store) -> Result<Value, String> {
+    let listed = store.list_records("tasks", &json!({ "sort": "id" })).map_err(|e| e.to_string())?;
+    let items = listed["items"].as_array().cloned().unwrap_or_default();
+    let done = items.iter().filter(|rec| rec["status"] == "done");
+    Ok(json!({ "tasks": done.map(|rec| json!({ "id": rec["id"], "title": rec["title"] })).collect::<Vec<_>>() }))
 }
 
 fn run_complete_task(args: &Value, _ctx: &Value, store: &mut Store) -> Result<Value, String> {
@@ -171,6 +182,8 @@ fn run_complete_task(args: &Value, _ctx: &Value, store: &mut Store) -> Result<Va
   `all`/`any`/`not`. Never a natural-language rule.
 - **Flags:** `destructive: true` (requires human approval), `readOnly: true`
   (no side effects), `idempotent: true` (safe to repeat).
+- **`preview`** on a destructive operation names the read-only operation that
+  says what it would do; its parameters are a subset of the destructive one's.
 - The gate step **"operations resolve"** fails the build if any declared
   operation has no runner behind `operation_runner`.
 

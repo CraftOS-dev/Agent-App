@@ -95,7 +95,8 @@ def guidance(skills: list[tuple[str, object, dict]], namespace: str, skills_home
         "## Agent App Framework",
         "",
         "An Agent App is a self-contained full-stack web app operated through its A2App adapter "
-        "(the `a2app` CLI), never by driving its UI. Build and evolve go through the `agent-app` CLI. "
+        "(the `a2app` CLI, or the app's MCP server or HTTP where the operator skill says so), never by driving "
+        "its UI. Build and evolve go through the `agent-app` CLI. "
         "When a message asks to build, change, run, install, import, verify, or connect to an app (a message "
         f'beginning "{ROUTED_PREFIX}" came from the /agent-app command), load the matching framework '
         "skill with skill_view and follow it end to end:",

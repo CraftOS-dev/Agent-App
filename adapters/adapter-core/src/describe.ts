@@ -25,6 +25,7 @@ import {
   indexFields,
   labelFieldOf,
   predicateFields,
+  previewProblems,
   type NormalizedField,
 } from "@a2app/rules";
 import type { Binding, EntityDef, ModuleDecl, OperationDecl, StoredRecord } from "./types.js";
@@ -139,6 +140,7 @@ function operationDoc(o: OperationDecl): Record<string, unknown> {
   if (o.readOnly) decl.readOnly = true;
   if (o.idempotent) decl.idempotent = true;
   if (o.entity) decl.entity = o.entity;
+  if (o.preview) decl.preview = o.preview;
   return decl;
 }
 
@@ -157,6 +159,22 @@ function moduleOperations(deps: DescribeDeps, module: string, access: Access): O
 /** Entities of one module, in declaration order. */
 function entitiesOfModule(entities: Record<string, EntityDef>, module: string): [string, EntityDef][] {
   return Object.entries(entities).filter(([, def]) => def.module === module);
+}
+
+/**
+ * How much of a module the caller can use. An agent plans on this word, so two
+ * of them are kept to the letter: `full` is everything in the module, and
+ * `read-only` is nothing that changes anything. What lies between is `partial`,
+ * and whoami's scopes say which part. An ops-only module (an adopted foreign app
+ * has no entities at all) is judged by its operations alone.
+ */
+function moduleAccess(entities: string[], ops: OperationDecl[], access: Access): "full" | "partial" | "read-only" | "none" {
+  const readable = entities.filter((name) => access.canRead(name)).length;
+  const writable = entities.filter((name) => access.canWrite(name)).length;
+  const runnable = ops.filter((o) => access.canRun(o.name));
+  if (readable === 0 && runnable.length === 0) return "none";
+  if (readable === entities.length && writable === entities.length && runnable.length === ops.length) return "full";
+  return writable === 0 && runnable.every((o) => o.readOnly === true) ? "read-only" : "partial";
 }
 
 /* -------------------------------------------------------------------- root */
@@ -180,28 +198,11 @@ export function buildRoot(
   const modules = deps.modules.map((m) => {
     const owned = entitiesOfModule(entities, m.name);
     const ops = deps.operations.filter((o) => o.module === m.name);
-    const readable = owned.filter(([name]) => access.canRead(name)).length;
-    const writable = owned.filter(([name]) => access.canWrite(name)).length;
-    const runnable = ops.filter((o) => access.canRun(o.name)).length;
-
-    // An ops-only module (an adopted foreign app has no entities at all) is
-    // reachable when any of its operations is.
-    const reach =
-      owned.length === 0
-        ? runnable === 0
-          ? "none"
-          : "full"
-        : readable === 0 && runnable === 0
-          ? "none"
-          : writable === owned.length && runnable === ops.length
-            ? "full"
-            : "read-only";
-
     const row: Record<string, unknown> = {
       name: m.name,
       entities: owned.length,
       operations: ops.length,
-      access: reach,
+      access: moduleAccess(owned.map(([name]) => name), ops, access),
     };
     if (m.summary) row.summary = m.summary;
     return row;
@@ -348,11 +349,26 @@ export function buildEntity(
  * named and the caller passes it explicitly — the framework never guesses which
  * record an operation meant.
  */
-function targetParamOf(op: OperationDecl, entity: string): string | null {
+export function targetParamOf(op: OperationDecl, entity: string): string | null {
   const candidates = Object.entries(op.params ?? {})
     .filter(([, p]) => p.type === "ref" && p.entity === entity && p.required === true)
     .map(([name]) => name);
   return candidates.length === 1 ? candidates[0]! : null;
+}
+
+/**
+ * Why an operation does not apply to this record now, or null when it does. The
+ * record screen says it, and the operation's own route holds a call to it: one
+ * answer, whichever transport asked.
+ */
+function blockedReason(op: OperationDecl, index: ReturnType<typeof indexFields>, record: StoredRecord): string | null {
+  if (!op.appliesWhen || evaluatePredicate(op.appliesWhen, record, index)) return null;
+  return explainPredicate(op.appliesWhen, record, index);
+}
+
+/** The same, for a caller that has the entity and not its index. */
+export function operationBlocked(op: OperationDecl, def: EntityDef, record: StoredRecord): string | null {
+  return op.appliesWhen ? blockedReason(op, indexFields(readableFields(def)), record) : null;
 }
 
 /**
@@ -387,9 +403,10 @@ export function buildRecord(
     if (o.destructive) row.destructive = true;
     const target = targetParamOf(o, entity);
     if (target !== null) row.targetParam = target;
-    if (o.appliesWhen && !evaluatePredicate(o.appliesWhen, record, index)) {
+    const blocked = blockedReason(o, index, record);
+    if (blocked !== null) {
       row.available = false;
-      row.blocked = explainPredicate(o.appliesWhen, record, index);
+      row.blocked = blocked;
     }
     return row;
   });
@@ -409,6 +426,9 @@ export function buildRecord(
     });
 
   const path = `${module}/${entity}/${record.id}`;
+  // An id in a move is one segment and one word, whatever it holds.
+  const id = encodeURIComponent(record.id);
+  const at = `${module}/${entity}/${id}`;
   const invocable = operations.filter((o) => o.available === true);
   return {
     level: "record",
@@ -429,9 +449,9 @@ export function buildRecord(
     operations,
     ...(relations.length > 0 ? { relations } : {}),
     next: [
-      ...relations.map((r) => `describe/${path}/${String(r.name)}`),
-      ...invocable.map((o) => `${path} ${String(o.name)}`),
-      `data ${entity} get ${record.id}`,
+      ...relations.map((r) => `describe/${at}/${String(r.name)}`),
+      ...invocable.map((o) => `${at} ${String(o.name)}`),
+      `data ${entity} get ${id}`,
     ],
   };
 }
@@ -455,7 +475,7 @@ export function buildRelation(
       path,
       entity: target,
       items,
-      next: [`data ${target} get {id}`, `describe/${module}/${entity}/${recordId}`],
+      next: [`data ${target} get {id}`, `describe/${module}/${entity}/${encodeURIComponent(recordId)}`],
     };
     if (truncated > 0) level.truncated = truncated;
     return level;
@@ -579,5 +599,6 @@ export function modelProblems(deps: DescribeDeps): string[] {
       problems.push(`operation "${o.name}" declares appliesWhen but no entity: there is no record to evaluate it against`);
     }
   }
+  problems.push(...previewProblems(deps.operations).map((p) => `operation ${p}`));
   return problems;
 }

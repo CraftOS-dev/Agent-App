@@ -276,7 +276,8 @@ From here, follow the **operator** skill unchanged:
 
 - `describe` / `data … schema` — the model, one level at a time
 - read and write permitted data — through the guard, never around it
-- run permitted operations — approval still required for destructive ones
+- run permitted operations; a destructive one waits for the person's approval:
+  send them the link it answers with, then make the same call again
 - `context`, `tasks`, `events` — the app→agent plane
 
 Every call carries your credential in the **`X-A2App-Token`** header, and

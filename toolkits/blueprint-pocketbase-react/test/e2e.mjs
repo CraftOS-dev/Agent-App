@@ -8,8 +8,10 @@
  * drives it over HTTP and through the `a2app` CLI: access from foreign
  * origins and programs, who is calling (protocol 0.2: the admin credential,
  * delegated credentials held to their scopes, device sign-in approved by the
- * View and confirmed by the agent, whose records), operations, approval and
- * previews, the MCP endpoint (in both auth modes) and the app a call names,
+ * View and confirmed by the agent, whose records), operations, a person's
+ * approval of an agent's destructive call and its preview, many calls in one,
+ * what an agent reads before it acts (signatures, one operation, the manual,
+ * what is outside its grant), the MCP endpoint (in both auth modes) and the app a call names,
  * idempotency (operations and record writes), the task queue (claim contention, progress, completion, who
  * asked, the task's own credential and the one task it reaches, asking again
  * once a task is done), one open run per record, a runner that
@@ -236,7 +238,7 @@ try {
     check(
       "the agent token is the admin credential, acting as the owner",
       [asAgent?.credentialId, asAgent?.principal, asAgent?.principalName, asAgent?.role, asAgent?.expiresAt, asAgent?.scopes],
-      ["cred_local", "owner", "Owner", "owner", null, ["data:tasks:read", "data:tasks:write", "op:clear-done", "op:complete-task", "op:count-tasks", "op:explode", "op:ghost", "op:list-done", "op:purge", "op:purge-list", "op:request-triage", "op:wipe"]],
+      ["cred_local", "owner", "Owner", "owner", null, ["*"]],
     );
     const asView = (await http("GET", `${base}/api/_a2app/whoami`, { headers: { "Sec-Fetch-Site": "same-origin" } })).json;
     check("the View is the owner", [asView?.credentialId, asView?.principal, asView?.role], ["ui", "owner", "owner"]);
@@ -322,81 +324,189 @@ try {
     check("…including the task it queued", (await tasks()).length, 0);
   }
 
-  console.log("approval");
-  {
-    const first = await http("POST", `${base}/api/ops/clear-done`, { headers: agent, json: {} });
-    check("a destructive operation asks for approval", [first.status, first.json?.code], [428, "approval_required"]);
-    const key = first.json?.approvalKey;
-    const approved = await http("POST", `${base}/api/ops/clear-done`, { headers: { ...agent, "X-A2App-Approval": key }, json: {} });
-    check("…and runs with the key", approved.status, 200);
-    const reused = await http("POST", `${base}/api/ops/clear-done`, { headers: { ...agent, "X-A2App-Approval": key }, json: {} });
-    check("…which is good once", [reused.status, reused.json?.reason], [428, "spent"]);
-  }
-
-  const op = async (name, args = {}, key, headers = agent) => {
-    const r = await http("POST", `${base}/api/ops/${name}`, { headers: { ...headers, ...(key ? { "X-A2App-Approval": key } : {}) }, json: args });
+  // An agent asks and a person decides (spec/v0_2/approvals.md). The admin
+  // credential is the person's own tools, so the agent here holds a credential
+  // the View issued, and the View (or the admin credential) decides.
+  const issuedAsker = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "asking agent", scopes: ["*"] } });
+  const asker = { "X-A2App-Token": issuedAsker.json?.token };
+  const op = async (name, args = {}, headers = asker) => {
+    const r = await http("POST", `${base}/api/ops/${name}`, { headers, json: args });
     return { status: r.status, ...r.json };
   };
+  const decide = async (id, approve, headers = own) => {
+    const r = await http("POST", `${base}/api/_a2app/approvals/${encodeURIComponent(id ?? "none")}`, { headers, json: { approve } });
+    return { status: r.status, ...r.json };
+  };
+  const approvalOf = async (id, headers = own) => {
+    const r = await http("GET", `${base}/api/_a2app/approvals/${encodeURIComponent(id ?? "none")}`, { headers });
+    return { status: r.status, ...r.json };
+  };
+  const task = async (title, status) => (await http("POST", records, { headers: agent, json: { title, status } })).json?.id;
   let survivor;
   let keyedBefore;
-  console.log("what an approval covers");
+
+  console.log("approval");
   {
     const asked = await op("wipe", { why: "spring" });
-    check("asking says why, and previews nothing it has no preview for", [asked.status, asked.reason, "preview" in asked, "previewOperation" in asked], [428, "asked", false, false]);
-    check("…and its key is the hash of the call", asked.approvalKey, createHash("sha256").update('{"args":{"why":"spring"},"operation":"wipe"}').digest("hex"));
-    check("other arguments are another call", (await op("wipe", { why: "else" }, asked.approvalKey)).reason, "mismatch");
-    check("a key that is not one", (await op("wipe", { why: "spring" }, "nope")).reason, "mismatch");
-    const minted = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "another", scopes: ["*"] } });
-    const another = { "X-A2App-Token": minted.json?.token };
-    const borrowed = await op("wipe", { why: "spring" }, asked.approvalKey, another);
-    check("another credential's key does not run it", [borrowed.status, borrowed.reason], [428, "spent"]);
-    check("…and the refusal carries one that does", (await op("wipe", { why: "spring" }, borrowed.approvalKey, another)).result?.wiped, true);
-    check("…and the one that asked still can", (await op("wipe", { why: "spring" }, asked.approvalKey)).result, { wiped: true, args: { why: "spring" } });
-    check("…once", (await op("wipe", { why: "spring" }, asked.approvalKey)).reason, "spent");
-    const views = await op("wipe", {}, undefined, own);
-    check("the View's key is the View's", [(await op("wipe", {}, views.approvalKey)).reason, (await op("wipe", {}, views.approvalKey, own)).status], ["spent", 200]);
-    const raced = await op("wipe", { why: "race" });
-    const both = await Promise.all([0, 1].map(() => op("wipe", { why: "race" }, raced.approvalKey)));
-    check("of two calls presenting one key at once, one runs", both.map((r) => r.status).sort(), [200, 428]);
+    const id = asked.approval?.id;
+    check("an agent's destructive call waits for a person", [asked.status, asked.code, asked.operation, asked.approval?.status, "approvalKey" in asked], [428, "approval_required", "wipe", "pending", false]);
+    ok("…with the link where the person decides it", typeof id === "string" && id.startsWith("apr_") && asked.approval?.url === `${base}/_a2app/account#approval=${id}`);
+    check("…saying what to do", asked.message, `"wipe" needs a person's approval before it runs. Send the person this link to approve it: ${asked.approval?.url} Once they approve, it runs: make the same call again to get its result.`);
+    ok("…for a day", Math.abs(Date.parse(asked.approval?.expiresAt) - Date.now() - 86_400_000) < 120_000);
+    check("…and previews nothing it has no preview for", ["preview" in asked, "previewOperation" in asked], [false, false]);
+    check("asking again finds the same request", (await op("wipe", { why: "spring" })).approval?.id, id);
+    const keyed = await http("POST", `${base}/api/ops/wipe`, { headers: { ...asker, "X-A2App-Approval": "anything" }, json: { why: "spring" } });
+    check("an approval key sent with the call is nothing", [keyed.status, keyed.json?.approval?.id], [428, id]);
+    const other = await op("wipe", { why: "else" });
+    ok("other arguments are another request", typeof other.approval?.id === "string" && other.approval.id !== id);
+    check("an agent cannot decide it", [(await decide(id, true, asker)).status, (await decide(id, true, asker)).code], [403, "not_a_person"]);
+    check("…and sees its own requests", ((await http("GET", `${base}/api/_a2app/approvals`, { headers: asker })).json?.approvals ?? []).map((a) => a.id).sort(), [id, other.approval?.id].sort());
+    const second = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "another agent", scopes: ["*"] } });
+    const another = { "X-A2App-Token": second.json?.token };
+    check("another agent does not see it", [(await approvalOf(id, another)).code, (await http("GET", `${base}/api/_a2app/approvals`, { headers: another })).json?.approvals], ["approval_not_found", []]);
+    check("…nor does a program with no credential", (await http("GET", `${base}/api/_a2app/approvals`)).json?.code, "agent_token_required");
+    const shown = await approvalOf(id);
+    check("the View reads it: what was asked, by whom", [shown.approval?.operation, shown.approval?.args, shown.approval?.agentName, shown.approval?.principal, shown.approval?.status], ["wipe", { why: "spring" }, "asking agent", "owner", "pending"]);
+    ok("…and lists what waits for the person", ((await http("GET", `${base}/api/_a2app/approvals?status=pending`, { headers: own })).json?.approvals ?? []).some((a) => a.id === id));
+    check("a decision is approve: true or false", (await decide(id, "yes")).code, "usage");
+    const approved = await decide(id, true);
+    check("the person approves, and it runs as the agent, with what it sent", [approved.status, approved.approval?.status, approved.approval?.result, approved.approval?.decidedBy, typeof approved.approval?.decidedAt], [200, "done", { wiped: true, args: { why: "spring" } }, "Owner", "string"]);
+    check("a decided request is not decided again", [(await decide(id, false)).status, (await decide(id, false)).code], [409, "approval_decided"]);
+    const collect = await op("wipe", { why: "spring" });
+    check("the agent's same call collects the result", [collect.status, collect.ok, collect.result, collect.approval?.status, collect.approval?.id], [200, true, { wiped: true, args: { why: "spring" } }, "done", id]);
+    const anew = await op("wipe", { why: "spring" });
+    check("…once: the next one asks anew", [anew.status, anew.approval?.status, anew.approval?.id !== id], [428, "pending", true]);
+    check("a person declines", (await decide(other.approval?.id, false, agent)).approval?.status, "declined");
+    const declined = await op("wipe", { why: "else" });
+    check("…and the agent is told so, and it did not run", [declined.status, declined.code, declined.message, declined.approval?.status], [403, "approval_declined", 'Owner declined "wipe". It did not run.', "declined"]);
+    check("…once", (await op("wipe", { why: "else" })).status, 428);
+    check("the View's own call runs without asking", (await op("wipe", { why: "own" }, own)).result, { wiped: true, args: { why: "own" } });
+    check("…and so does the admin credential's", (await op("wipe", { why: "own" }, agent)).result, { wiped: true, args: { why: "own" } });
     check("bad arguments are refused before anyone is asked", (await op("wipe", { nope: 1 })).code, "unknown_field");
     const ghost = await op("ghost");
     check("an operation with no runner is 501 before anyone is asked", [ghost.status, ghost.code], [501, "not_implemented"]);
+    const late = await op("wipe", { why: "late" }, another);
+    await http("DELETE", `${base}/api/_a2app/credentials/${second.json?.credential?.credentialId}`, { headers: own });
+    const ended = await decide(late.approval?.id, true);
+    check("a credential that ended before the approval runs nothing", [ended.approval?.status, ended.approval?.error?.code], ["failed", "credential_revoked"]);
 
-    const task = async (title, status) => (await http("POST", records, { headers: agent, json: { title, status } })).json?.id;
     const one = await task("one", "done");
     const first = await op("clear-done");
-    check("a preview shows what the call would do", [first.reason, first.preview, first.previewOperation, "previewOmitted" in first], ["asked", { tasks: [{ id: one, title: "one" }] }, "list-done", false]);
-    ok("…and the message points at it", first.message?.includes("`preview`"));
+    check("a preview shows what the call would do", [first.status, first.preview, first.previewOperation, "previewOmitted" in first], [428, { tasks: [{ id: one, title: "one" }] }, "list-done", false]);
     const two = await task("two", "done");
-    const changed = await op("clear-done", {}, first.approvalKey);
-    check("one more done: nothing runs", [changed.status, changed.reason, (await http("GET", `${records}/${one}`)).status], [428, "changed", 200]);
-    check("…and the new list is shown, by id", changed.preview?.tasks?.map((t) => t.id), [one, two].sort());
-    await http("PATCH", `${records}/${two}`, { headers: agent, json: { status: "todo" } });
-    check("the refused key is spent, not waiting for the list to change back", (await op("clear-done", {}, first.approvalKey)).reason, "spent");
-    const standing = await op("clear-done");
-    await task("unrelated", "todo");
-    await http("PATCH", `${records}/${two}`, { headers: agent, json: { title: "two, still to do" } });
-    check("unrelated writes do not end an approval", (await op("clear-done", {}, standing.approvalKey)).result?.removed, 1);
-    check("…which ran", [(await http("GET", `${records}/${one}`)).status, (await http("GET", `${records}/${two}`)).status], [404, 200]);
+    const stale = await decide(first.approval?.id, true);
+    check("one more done: approving runs nothing", [stale.approval?.status, (await http("GET", `${records}/${one}`)).status], ["changed", 200]);
+    check("…and the request shows what it would do now, by id", stale.approval?.preview?.tasks?.map((t) => t.id), [one, two].sort());
+    const fresh = await op("clear-done");
+    check("asked again, it is a new request showing both", [fresh.status, fresh.approval?.id !== first.approval?.id, fresh.preview?.tasks?.length], [428, true, 2]);
+    await http("PATCH", `${records}/${await task("unrelated", "todo")}`, { headers: agent, json: { title: "unrelated, renamed" } });
+    const ran = await decide(fresh.approval?.id, true);
+    check("unrelated writes do not end a request: approved, it runs", [ran.approval?.status, ran.approval?.result], ["done", { removed: 2 }]);
+    check("…which ran", [(await http("GET", `${records}/${one}`)).status, (await http("GET", `${records}/${two}`)).status], [404, 404]);
+    check("…and the agent collects it", (await op("clear-done")).result, { removed: 2 });
     survivor = await op("clear-done");
 
     const withArgs = await op("purge", { mode: "x", why: "y" });
-    check("the preview takes the call's own arguments", withArgs.preview, { mode: "x", as: "owner" });
-    check("…the call all of them, as the caller", (await op("purge", { mode: "x", why: "y" }, withArgs.approvalKey)).result, { purged: true, args: { mode: "x", why: "y" }, as: "owner" });
+    check("the preview takes the call's own arguments, run as the agent", withArgs.preview, { mode: "x", as: "owner" });
+    check("…and approved, the call takes all of them, as the agent", (await decide(withArgs.approval?.id, true)).approval?.result, { purged: true, args: { mode: "x", why: "y" }, as: "owner" });
     const narrow = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "narrow", scopes: ["op:purge"] } });
     const purger = { "X-A2App-Token": narrow.json?.token };
-    check("the destructive operation's scope is enough to be shown", (await op("purge", {}, undefined, purger)).preview, { mode: null, as: "owner" });
-    check("…though not to run the preview by itself", (await op("purge-list", {}, undefined, purger)).code, "insufficient_scope");
+    check("the destructive operation's scope is enough to be shown", (await op("purge", {}, purger)).preview, { mode: null, as: "owner" });
+    check("…though not to run the preview by itself", (await op("purge-list", {}, purger)).code, "insufficient_scope");
     const refused = await op("purge", { mode: "refuse" });
-    check("a preview that refuses is the answer, and no key is issued", [refused.status, refused.code, refused.retry, "approvalKey" in refused], [503, "upstream_down", true, false]);
-    const crashed = await op("purge", { mode: "boom" }, "any");
+    check("a preview that refuses is the answer, and nobody is asked", [refused.status, refused.code, refused.retry, "approval" in refused], [503, "upstream_down", true, false]);
+    const crashed = await op("purge", { mode: "boom" });
     check("…and one that throws", [crashed.status, crashed.code, /preview of "purge"/.test(crashed.message)], [500, "operation_failed", true]);
     const moving = await op("purge", { mode: "moving" });
-    check("a preview that moves by itself never matches", (await op("purge", { mode: "moving" }, moving.approvalKey)).reason, "changed");
+    check("a preview that moves by itself never matches", (await decide(moving.approval?.id, true)).approval?.status, "changed");
     const long = await op("purge", { mode: "long" });
-    ok("a long preview is cut to the describe budget", JSON.stringify(long.preview).length <= 2000 && long.preview?.total === 400 && long.preview.rows.length + long.previewOmitted === 400);
+    ok("a long preview is cut to the describe budget", JSON.stringify(long.preview).length <= 5000 && long.preview?.total === 400 && long.preview.rows.length + long.previewOmitted === 400);
     check("a preview that writes is shown", (await op("purge", { mode: "write" })).preview?.mode, "write");
     check("…and what it wrote is rolled back", (await http("GET", `${records}?filter=${encodeURIComponent('title = "written by a preview"')}`)).json?.items?.length, 0);
+  }
+
+  console.log("many in one call");
+  {
+    const counted = await http("POST", `${base}/api/ops/count-tasks`, { json: { items: [{}, {}] } });
+    check("items run an operation once each, in one call", [counted.status, counted.json?.ok, counted.json?.operation, counted.json?.results?.length, "result" in (counted.json ?? {})], [200, true, "count-tasks", 2, false]);
+    const a = await task("batch a", "todo");
+    const b = await task("batch b", "todo");
+    const c = await task("batch c", "todo");
+    const both = await http("POST", `${base}/api/ops/complete-task`, { headers: agent, json: { items: [{ task: a }, { task: b }] } });
+    check("…each item its own call", [both.status, both.json?.results?.map((r) => r.task)], [200, [a, b]]);
+    const unchecked = await http("POST", `${base}/api/ops/complete-task`, { headers: agent, json: { items: [{ task: c }, {}] } });
+    check("every item is checked before any runs", [unchecked.status, unchecked.json?.code, unchecked.json?.item, /^Item 1: /.test(unchecked.json?.message ?? ""), unchecked.json?.violations?.[0]?.item], [400, "missing_required", 1, true, 1]);
+    check("…so none ran", (await http("GET", `${records}/${c}`)).json?.status, "todo");
+    const blocked = await http("POST", `${base}/api/ops/complete-task`, { headers: agent, json: { items: [{ task: c }, { task: a }] } });
+    check("an item its record refuses stops them all, naming it", [blocked.status, blocked.json?.code, blocked.json?.item, blocked.json?.record, /^Item 1: /.test(blocked.json?.message ?? ""), (await http("GET", `${records}/${c}`)).json?.status], [409, "operation_blocked", 1, a, true, "todo"]);
+    const bad = [await http("POST", `${base}/api/ops/count-tasks`, { json: { items: "two" } }), await http("POST", `${base}/api/ops/count-tasks`, { json: { items: [] } }), await http("POST", `${base}/api/ops/count-tasks`, { json: { items: [1] } })];
+    check("items that are not a list of objects are refused", bad.map((r) => [r.status, r.json?.field]), [[400, "items"], [400, "items"], [400, "items"]]);
+    const partial = await http("POST", `${base}/api/ops/purge-list`, { json: { items: [{ mode: "x" }, { mode: "refuse" }, { mode: "y" }] } });
+    check("the first item that fails stops the rest, saying what ran", [partial.status, partial.json?.code, partial.json?.item, partial.json?.operation, partial.json?.results, /^Item 1: /.test(partial.json?.message ?? ""), partial.json?.retry], [503, "upstream_down", 1, "purge-list", [{ mode: "x", as: "owner" }], true, true]);
+    const twice = [0, 1].map(() => ({ ...agent, "Idempotency-Key": "batch-key-1" }));
+    const keyedRuns = [];
+    for (const headers of twice) keyedRuns.push((await http("POST", `${base}/api/ops/count-tasks`, { headers, json: { items: [{}, {}] } })).json?.code ?? "ran");
+    check("an idempotency key covers the whole batch", keyedRuns, ["ran", "duplicate_request"]);
+    const asked = await op("wipe", { items: [{ why: "a" }, { why: "b" }] });
+    check("a destructive batch is one request", [asked.status, asked.approval?.status], [428, "pending"]);
+    check("…whose arguments are the batch", (await approvalOf(asked.approval?.id)).approval?.args, { items: [{ why: "a" }, { why: "b" }] });
+    check("approving runs every item", (await decide(asked.approval?.id, true)).approval?.result, [{ wiped: true, args: { why: "a" } }, { wiped: true, args: { why: "b" } }]);
+    const got = await op("wipe", { items: [{ why: "a" }, { why: "b" }] });
+    check("…and the agent collects the results", [got.status, got.results?.length, "result" in got], [200, 2, false]);
+    check("a batch's preview is one answer per item", (await op("purge", { items: [{ mode: "x" }, { mode: "y" }] })).preview, [{ mode: "x", as: "owner" }, { mode: "y", as: "owner" }]);
+    // Done tasks would change what the request opened before this section
+    // (`survivor`) would do.
+    for (const id of [a, b, c]) await http("DELETE", `${records}/${id}`, { headers: agent });
+  }
+
+  console.log("what an agent reads before it acts");
+  {
+    const describe = async (path, headers = agent) => (await http("GET", `${base}/api/_a2app/describe${path}`, { headers })).json;
+    const planning = await describe("/planning");
+    const row = (level, name) => (level?.operations ?? []).find((o) => o.name === name);
+    check("a module shows each of its own operations as the line that calls it", [row(planning, "purge")?.signature, row(planning, "clear-done")?.signature, row(planning, "clear-done")?.destructive, row(planning, "list-done")?.readOnly], ["[--mode <string>] [--why <string>]", "", true, true]);
+    check("…in the reference's shape", Object.keys(row(planning, "clear-done") ?? {}).sort(), ["destructive", "name", "signature", "summary"]);
+    check("…and the moves to an entity and to one operation in full", planning?.next, ["describe/planning/{entity}", "describe/planning/{operation}"]);
+    ok("…within the describe budget", JSON.stringify(planning).length <= 5000 && planning?.truncated === undefined);
+    const narrowed = await http("POST", `${base}/api/_a2app/credentials`, { headers: own, json: { agentName: "narrow reader", scopes: ["data:tasks:read", "op:count-tasks"] } });
+    const narrow = { "X-A2App-Token": narrowed.json?.token };
+    const seen = await describe("/planning", narrow);
+    check("an operation outside the grant stays, with the reason", [row(seen, "clear-done")?.blocked, row(seen, "count-tasks")?.blocked], ["not in your grant (op:clear-done): ask the person for it", undefined]);
+    check("?all=true is names only", (await describe("/planning?all=true")).operations?.map((o) => Object.keys(o).sort()), Array(8).fill(["destructive", "name"]));
+    const clear = await describe("/planning/clear-done");
+    check("an operation opens as its own level", [clear?.level, clear?.path, clear?.name, clear?.description, clear?.destructive, clear?.preview, clear?.signature, clear?.next], ["operation", "planning/clear-done", "clear-done", "Delete every task whose status is done.", true, "list-done", "", ["planning clear-done", "describe/planning"]]);
+    const complete = await describe("/planning/complete-task");
+    check("an entity's operation opens too, and points at its record", [complete?.entity, complete?.params?.task, complete?.signature, complete?.appliesWhen, complete?.next?.[0]], ["tasks", { type: "ref", entity: "tasks", required: true }, "--task <ref:tasks>", { field: "status", ne: "done" }, "describe/planning/tasks/{id}"]);
+    check("…with the reason when it is outside the grant", (await describe("/planning/complete-task", narrow))?.blocked, "not in your grant (op:complete-task): ask the person for it");
+    check("an entity is still an entity", (await describe("/planning/tasks"))?.level, "entity");
+    const nope = await http("GET", `${base}/api/_a2app/describe/planning/nope`, { headers: agent });
+    check("a name that is neither says so", [nope.status, nope.json?.code, nope.json?.message], [404, "unknown_entity", 'No entity or operation "nope" in module "planning".']);
+    check("an entity's screen shows an operation outside the grant", ((await describe("/planning/tasks", narrow))?.operations ?? []).find((o) => o.name === "complete-task")?.blocked, "not in your grant (op:complete-task): ask the person for it");
+    const recordRow = ((await describe(`/planning/tasks/${welcome.id}`, narrow))?.operations ?? []).find((o) => o.name === "request-triage");
+    check("…and a record's, as not available", [recordRow?.available, recordRow?.blocked], [false, "not in your grant (op:request-triage): ask the person for it"]);
+
+    const manualFile = join(dir, "AGENT_APP.md");
+    const manualText = readFileSync(manualFile, "utf8");
+    const root = await describe("");
+    check("the root names the manual first", root?.next, ["describe/manual", "describe/{module}", "describe?find={term}"]);
+    check("…and says how to run many in one call", typeof root?.conventions?.many, "string");
+    const manual = await describe("/manual");
+    check("the manual is the app's AGENT_APP.md, whole", [manual?.level, manual?.app, manual?.text, manual?.chars, manual?.next, "truncated" in (manual ?? {})], ["manual", root?.app, manualText, manualText.length, ["describe"], false]);
+    check("…the same over MCP", (await tool("describe", { path: "manual" })).answer, manual);
+    const before = "# Long\n\n" + "a".repeat(11_000) + "\n";
+    const whole = before + "\n## Later\n\n" + "b".repeat(3000) + "\n";
+    writeFileSync(manualFile, whole);
+    const cut = await describe("/manual");
+    check("a long manual is cut at the last section heading that fits", [cut?.text, cut?.chars, cut?.truncated, cut?.next], [before.trimEnd(), whole.length, whole.length - before.trimEnd().length, ["describe/manual?all=true", "describe"]]);
+    const all = await describe("/manual?all=true");
+    check("…and ?all=true returns it whole", [all?.text, "truncated" in (all ?? {}), all?.next], [whole, false, ["describe"]]);
+    writeFileSync(manualFile, "  \n");
+    check("an app with no manual names none", [(await describe(""))?.next?.[0], (await describe("/manual"))?.text, (await describe("/manual"))?.chars], ["describe/{module}", null, 0]);
+    writeFileSync(manualFile, manualText);
+
+    check("whoami writes everything as *", (await http("GET", `${base}/api/_a2app/whoami`, { headers: agent })).json?.scopes, ["*"]);
+    check("…and lists a narrower grant", (await http("GET", `${base}/api/_a2app/whoami`, { headers: narrow })).json?.scopes, ["data:tasks:read", "op:count-tasks"]);
+    await http("DELETE", `${base}/api/_a2app/credentials/${narrowed.json?.credential?.credentialId}`, { headers: own });
   }
 
   console.log("the app a call names");
@@ -532,11 +642,16 @@ try {
     const twice = await tool("query_operation", { operation: "clear%252Ddone" });
     check("…nor encoded twice", [twice.answer?.code, (await http("GET", `${records}/${kept}`)).status], ["unknown_operation", 200]);
     await http("DELETE", `${records}/${kept}`, { headers: agent });
-    const asked = await tool("run_operation", { operation: "wipe", args: { why: "mcp" } });
-    check("a destructive operation asks, with HTTP's key", [asked.isError, asked.answer?.reason, asked.answer?.approvalKey], [true, "asked", (await op("wipe", { why: "mcp" })).approvalKey]);
-    check("an approval sent as a header is not one", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" } }, { headers: { "X-A2App-Approval": asked.answer?.approvalKey } })).answer?.reason, "asked");
-    check("the approved call runs", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" }, approval: asked.answer?.approvalKey })).answer?.result, { wiped: true, args: { why: "mcp" } });
-    check("a preview is shown", (await tool("run_operation", { operation: "purge" })).answer?.preview, { mode: null, as: "owner" });
+    const asAsker = { token: asker["X-A2App-Token"] };
+    const asked = await tool("run_operation", { operation: "wipe", args: { why: "mcp" } }, asAsker);
+    check("a destructive operation waits for a person, with the link", [asked.isError, asked.answer?.code, asked.answer?.approval?.url], [true, "approval_required", `${base}/_a2app/account#approval=${asked.answer?.approval?.id}`]);
+    check("…the request HTTP finds", (await op("wipe", { why: "mcp" })).approval?.id, asked.answer?.approval?.id);
+    check("run_operation takes no approval", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" }, approval: "k" }, asAsker)).answer?.code, "usage");
+    await decide(asked.answer?.approval?.id, true);
+    check("approved by the person, the same call collects the result", (await tool("run_operation", { operation: "wipe", args: { why: "mcp" } }, asAsker)).answer?.result, { wiped: true, args: { why: "mcp" } });
+    check("the admin credential's own call runs without asking", (await tool("run_operation", { operation: "wipe", args: { why: "own" } })).answer?.result, { wiped: true, args: { why: "own" } });
+    check("a preview is shown", (await tool("run_operation", { operation: "purge" }, asAsker)).answer?.preview, { mode: null, as: "owner" });
+    check("many in one call", (await tool("run_operation", { operation: "count-tasks", args: { items: [{}, {}] } })).answer?.results?.length, 2);
     const subject = await tool("create_record", { entity: "tasks", fields: { title: "to triage", status: "todo" } });
     const triage = { operation: "request-triage", args: { task: subject.answer?.id }, idempotencyKey: "mcp-1" };
     const once = await tool("run_operation", triage);
@@ -727,7 +842,9 @@ try {
     const repeat = await http("POST", `${base}/api/ops/request-triage`, { headers: agent, json: { task: welcome.id } });
     check("an open run is still recognised after a restart", repeat.json?.result?.queued, open?.id);
     check("…and so does a record's key", (await http("POST", records, { headers: { ...agent, "Idempotency-Key": "rec-1" }, json: { title: "keyed" } })).json?.id, keyedBefore);
-    check("an approval key outlives a restart, for the same data", (await op("clear-done", {}, survivor.approvalKey)).status, 200);
+    check("an approval request outlives a restart", (await approvalOf(survivor.approval?.id)).approval?.status, "pending");
+    check("…and approved after it, it runs", (await decide(survivor.approval?.id, true)).approval?.status, "done");
+    check("…and the agent collects it", (await op("clear-done")).status, 200);
 
     // The admin credential is the .agent-token file: a rotated file replaces it
     // at the next boot. (The next section restarts on the original again.)
@@ -773,6 +890,9 @@ try {
       const refused = await launchOnce({});
       ok(`an app that declares ${JSON.stringify(bad)} does not start`, refused.code !== 0 && /transports is an ordered list of "cli", "mcp", "http"/.test(refused.output));
     }
+    writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(manifestText), modules: [...JSON.parse(manifestText).modules, { name: "manual", entities: [] }] }, null, 2));
+    const hidden = await launchOnce({});
+    ok("…nor one with a module named manual", hidden.code !== 0 && /a module may not be named "manual": describe\/manual is the app's manual/.test(hidden.output));
     writeFileSync(manifestFile, manifestText);
     operating({ "list-done": { readOnly: false } });
     const unsafe = await launchOnce({});
@@ -793,7 +913,9 @@ try {
 
     // What the launcher could not see: an edit while the app runs.
     operating({ purge: { preview: "nope" } });
-    const broken = await op("purge");
+    // A call nobody has asked about yet: one already waiting for a person
+    // answers with its request.
+    const broken = await op("purge", { why: "a preview that is gone" });
     check("a preview that stops being one while the app runs is not run without", [broken.status, broken.code], [500, "inconsistent_app_part"]);
     ok("…and describe says so", (await http("GET", `${base}/api/_a2app/describe`)).json?.problems?.includes('operation purge: preview names "nope", which is not declared'));
     writeFileSync(join(dir, "operations.json"), opsJson);
@@ -837,8 +959,9 @@ try {
     const hersAsked = (await tool("run_operation", { operation: "clear-done" }, adas)).answer;
     const hisAsked = (await tool("run_operation", { operation: "clear-done" }, bobs)).answer;
     check("a preview is what this caller's call would do", [hersAsked?.preview?.tasks?.length, hisAsked?.preview?.tasks?.length], [1, 0]);
-    check("a key is for the caller that asked", (await tool("run_operation", { operation: "clear-done", approval: hersAsked?.approvalKey }, bobs)).answer?.reason, "mismatch");
-    check("…and runs as theirs", (await tool("run_operation", { operation: "clear-done", approval: hersAsked?.approvalKey }, adas)).answer?.result?.removed, 1);
+    check("a request is for the person whose agent asked", (await http("GET", `${base}/api/_a2app/approvals/${hersAsked?.approval?.id}`, { headers: bob })).json?.code, "approval_not_found");
+    check("…who decides it, and it runs as theirs", (await http("POST", `${base}/api/_a2app/approvals/${hersAsked?.approval?.id}`, { headers: ada, json: { approve: true } })).json?.approval?.result?.removed, 1);
+    check("…and their agent collects it", (await tool("run_operation", { operation: "clear-done" }, adas)).answer?.result?.removed, 1);
     await stop();
     await start();
   }

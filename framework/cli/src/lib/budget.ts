@@ -15,7 +15,7 @@
  * contractual since the first version and was never measured, which is why the
  * reference adapter came to exceed it unnoticed.
  */
-import { DESCRIBE_BUDGET_CHARS } from "@a2app/rules";
+import { DESCRIBE_BUDGET_CHARS, MANUAL_BUDGET_CHARS, MANUAL_PATH } from "@a2app/rules";
 import type { A2AppClient, DescribeLevel } from "@a2app/sdk";
 
 /**
@@ -36,6 +36,14 @@ export interface BudgetOverrun {
   path: string;
   level: string;
   chars: number;
+  /**
+   * `size`: the level is longer than the budget. `cut`: the level fits only by
+   * leaving entries off, so an agent reading it does not see everything there.
+   * `manual`: the manual is longer than an agent reads in one call.
+   */
+  kind: "size" | "cut" | "manual";
+  /** entries left off, for a `cut` */
+  truncated?: number;
 }
 
 export interface BudgetReport {
@@ -46,12 +54,13 @@ export interface BudgetReport {
 }
 
 /**
- * Walk every level the app can serve and measure each one.
+ * Walk every level the app serves and measure each one, as an agent reads it.
  *
- * Modules are enumerated with `?all=true` so that a module which truncated its
- * own listing is still measured against its full entity set — otherwise an app
- * could pass by hiding the very entities that would overflow, and truncation
- * would become a way to launder an over-budget model.
+ * A level that fits only by leaving entries off fails too: the agent reading it
+ * does not see what was cut, and every cut costs it a call to find. So the root
+ * must list every module, a module every entity and operation it holds, and an
+ * entity every operation that acts on it. Modules and entities are enumerated
+ * with `?all=true`, so none is skipped because a level above cut it.
  */
 export async function walkDescribeBudget(
   client: A2AppClient,
@@ -63,36 +72,72 @@ export async function walkDescribeBudget(
   const record = (path: string, level: DescribeLevel): void => {
     checked++;
     const chars = levelSize(level);
-    if (chars > budget) overruns.push({ path: path === "" ? "(root)" : path, level: level.level, chars });
+    const where = path === "" ? "(root)" : path;
+    if (chars > budget) overruns.push({ path: where, level: level.level, chars, kind: "size" });
+    const truncated = (level as { truncated?: number }).truncated;
+    if (typeof truncated === "number" && truncated > 0) overruns.push({ path: where, level: level.level, chars, kind: "cut", truncated });
   };
 
   const root = await client.describeRoot();
   if (root === null) return { checked: 0, overruns: [], reachable: false };
   record("", root);
+  const everyModule = root.truncated ? await client.describe("", { all: true }) : root;
+  const modules = everyModule?.level === "root" ? everyModule.modules : root.modules;
 
-  for (const module of root.modules) {
+  for (const module of modules) {
     // A module the credential cannot reach cannot be measured through it. Skip
     // rather than report a false pass on an empty response.
     if (module.access === "none") continue;
 
-    const listing = await client.describe(module.name, { all: true });
+    const level = await client.describe(module.name);
+    if (level === null || level.level !== "module") continue;
+    record(module.name, level);
+    const listing = level.truncated ? await client.describe(module.name, { all: true }) : level;
     if (listing === null || listing.level !== "module") continue;
-    record(module.name, listing);
 
     for (const entity of listing.entities) {
-      const level = await client.describe(`${module.name}/${entity.name}`);
-      if (level === null) continue;
-      record(`${module.name}/${entity.name}`, level);
+      const entityLevel = await client.describe(`${module.name}/${entity.name}`);
+      if (entityLevel === null) continue;
+      record(`${module.name}/${entity.name}`, entityLevel);
     }
+  }
+
+  // An agent reads the manual once, at the start, up to its budget: the part it
+  // reads must hold the whole of `## Modules` and `## Conventions`. What only
+  // some agents need (the work the app queues, long lists) may follow, in its
+  // own sections, for `--all`.
+  const manual = await client.describe(MANUAL_PATH);
+  if (manual !== null && manual.level === "manual" && manual.text !== null && manual.truncated) {
+    checked++;
+    const whole = await client.describe(MANUAL_PATH, { all: true });
+    const full = whole !== null && whole.level === "manual" ? (whole.text ?? "") : "";
+    const conventions = full.search(/^## Conventions\s*$/m);
+    const after = conventions < 0 ? -1 : full.slice(conventions + 1).search(/^## /m);
+    const end = conventions < 0 ? full.length : after < 0 ? full.length : conventions + 1 + after;
+    if (end > manual.text.length) overruns.push({ path: MANUAL_PATH, level: "manual", chars: end, kind: "manual" });
+  } else if (manual !== null && manual.level === "manual") {
+    checked++;
   }
 
   return { checked, overruns, reachable: true };
 }
 
-/** One actionable line per overrun, naming what to split. */
+/** One actionable line per overrun, naming what to do. */
 export function describeOverruns(report: BudgetReport, budget = DESCRIBE_BUDGET_CHARS): string {
   return report.overruns
     .map((o) => {
+      if (o.kind === "manual") {
+        return `  AGENT_APP.md: its intro, ## Modules and ## Conventions run to ${o.chars} chars, and an agent reads the first ${MANUAL_BUDGET_CHARS}. Keep there what every agent needs to work the app (what it is for, its modules, recipes, rules), drop what its screens already show (entity and operation lists), and move what only some agents need (the work the app queues, long lists) into later sections`;
+      }
+      if (o.kind === "cut") {
+        const advice =
+          o.level === "root"
+            ? "group the modules into fewer areas a person would recognise, so the root lists them all"
+            : o.level === "module"
+              ? "split this module, or move operations into a sibling module, so every one is listed with its parameters"
+              : "move some operations to the module, so the entity lists every one";
+        return `  ${o.path} (${o.level}): ${o.truncated} left off to fit ${budget} chars — ${advice}`;
+      }
       const advice =
         o.level === "module"
           ? "split this module"

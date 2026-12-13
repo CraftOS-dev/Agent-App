@@ -160,6 +160,60 @@ check("modules the caller cannot access, and empty ones, are never described",
 
 check("no root means an empty index", fetch_entity_index(StubClient()), {})
 
+# --- operations and approvals -----------------------------------------------
+
+
+class RecordingClient(a2app.A2AppClient):
+    """The real client, with the network replaced: every request it would send
+    is recorded, headers included, and answered with nothing."""
+
+    def __init__(self):
+        super().__init__("http://127.0.0.1:9", token="a2a_t")
+        self.sent = []
+
+    def request(self, method, path, body=None, extra_headers=None, anonymous=False):
+        self.sent.append((method, path, body, extra_headers))
+        return a2app.A2AppResponse(status=200, body="", json=None, ok=True)
+
+
+rec = RecordingClient()
+rec.call_operation("clear-done")
+rec.call_operation("void", {"invoice": "INV 1"})
+rec.call_operation("stamp", {"items": [{"n": 1}, {"n": 2}]})
+check("an operation call sends its arguments and nothing else: no approval key",
+      rec.sent, [
+          ("POST", "/api/ops/clear-done", {}, None),
+          ("POST", "/api/ops/void", {"invoice": "INV 1"}, None),
+          ("POST", "/api/ops/stamp", {"items": [{"n": 1}, {"n": 2}]}, None),
+      ])
+try:
+    rec.call_operation("void", {}, "k1")
+    FAILURES.append("call_operation still takes an approval key")
+except TypeError:
+    pass
+
+rec = RecordingClient()
+rec.list_approvals()
+rec.list_approvals("pending")
+rec.get_approval("apr_1")
+rec.get_approval("a/b?c")
+rec.decide_approval("apr_1", True)
+rec.decide_approval("apr_1", False)
+check("approvals are listed, read and decided where the app serves them",
+      rec.sent, [
+          ("GET", "/api/_a2app/approvals", None, None),
+          ("GET", "/api/_a2app/approvals?status=pending", None, None),
+          ("GET", "/api/_a2app/approvals/apr_1", None, None),
+          ("GET", "/api/_a2app/approvals/a%2Fb%3Fc", None, None),
+          ("POST", "/api/_a2app/approvals/apr_1", {"approve": True}, None),
+          ("POST", "/api/_a2app/approvals/apr_1", {"approve": False}, None),
+      ])
+try:
+    rec.get_approval("..")
+    FAILURES.append("an id no path can carry was sent")
+except ValueError:
+    pass
+
 # --- report -----------------------------------------------------------------
 
 if FAILURES:

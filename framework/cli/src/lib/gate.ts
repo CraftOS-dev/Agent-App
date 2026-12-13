@@ -13,7 +13,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { manifestDriftNote, verifySystemHashes } from "./canon.js";
 import { validateFrameworkFiles } from "./frameworkFiles.js";
-import { DESCRIBE_BUDGET_CHARS } from "@a2app/rules";
+import { DESCRIBE_BUDGET_CHARS, MANUAL_BUDGET_CHARS } from "@a2app/rules";
 import { A2AppClient, fetchEntityIndex } from "@a2app/sdk";
 import { describeOverruns, walkDescribeBudget } from "./budget.js";
 import { clientFor, type Manifest, type Project } from "./project.js";
@@ -170,7 +170,7 @@ const RESOLUTION_STEP = /operation|ops/i;
  * unchecked rather than passed.
  */
 export async function runBudgetGate(project: Project): Promise<BudgetGateResult> {
-  const step = `describe budget (every level ≤ ${DESCRIBE_BUDGET_CHARS.toLocaleString("en-US")} chars)`;
+  const step = `describe budget (every level ≤ ${DESCRIBE_BUDGET_CHARS.toLocaleString("en-US")} chars and complete, the manual's Modules and Conventions in its first ${MANUAL_BUDGET_CHARS.toLocaleString("en-US")})`;
   const unchecked = (reason: string): BudgetGateResult => {
     log.warn(`UNCHECKED: ${step} — ${reason}`);
     return { errors: [], unchecked: [{ step, reason }] };
@@ -203,7 +203,7 @@ export async function runBudgetGate(project: Project): Promise<BudgetGateResult>
         {
           step,
           message:
-            `${report.overruns.length} of ${report.checked} describe level(s) exceed the budget:\n` +
+            `${report.overruns.length} problem(s) across ${report.checked} describe level(s): a level too long, a level cut short, or a manual too long:\n` +
             describeOverruns(report),
         },
       ],

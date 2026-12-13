@@ -14,15 +14,6 @@ exactly one, and describe's root screen lists them. They are declared in
 `manifest.json`; each entity names its module in `schema.py`.
 - **planning** — tasks and the work in front of you.
 
-## Entities
-- **tasks** — title (string, required), status (todo/doing/done), due (day key),
- notes (string), created (datetime, read-only).
-
-## Operations
-- **clear-done** — deletes every task whose status is done. `destructive`; its `preview` is list-done.
-- **list-done** — the tasks whose status is done. `readOnly`, `idempotent`.
-- **count-tasks** — count tasks. `readOnly`, `idempotent`.
-
 ## Conventions
 - The adapter is the only agent surface; the guard validates the raw body before
  any coercion.
@@ -33,7 +24,3 @@ exactly one, and describe's root screen lists them. They are declared in
  `list_records` / `put_record` / `delete_record`); writes are durable when the
  call returns, and a record read out is a copy — `put_record()` it back after
  mutating.
-
-## Checklist
-Build and evolve tasks live in `reference/tasks.md` - one home. This section
-points there.

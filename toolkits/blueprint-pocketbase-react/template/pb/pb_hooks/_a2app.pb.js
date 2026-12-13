@@ -22,7 +22,7 @@
 
 /* -------------------------------------------------------------- bootstrap */
 
-// The adapter's own tables (tasks, events, approval keys, credentials,
+// The adapter's own tables (tasks, events, approval requests, credentials,
 // sessions, invites, device requests) in data.db, and the app's .agent-token
 // seeded as its admin credential. Idempotent, and after `e.next()` so the
 // database is open.
@@ -63,11 +63,24 @@ routerAdd("GET", "/api/_a2app/describe/{p1}/{p2}/{p3}/{p4}", (e) =>
 /* ------------------------------------------------------------ operations */
 
 // A declared operation (operations.json), run by the app's own runner in
-// pb/pb_hooks/operations.js. Destructive ones answer 428 + an approval key first.
+// pb/pb_hooks/operations.js. A destructive one called by an agent's issued
+// credential answers 428 with a request a person decides, and runs once they
+// approve it.
 routerAdd("POST", "/api/ops/{name}", (e) =>
   require(`${__hooks}/_a2app_impl.js`).runOperation(e, e.request.pathValue("name")),
 );
 routerAdd("GET", "/api/ops/{name}", (e) => require(`${__hooks}/_a2app_impl.js`).operationMethod(e));
+
+// Approval requests (spec/v0_2/approvals.md): a person lists and decides them on
+// the account page; an agent reads its own.
+routerAdd("GET", "/api/_a2app/approvals", (e) => require(`${__hooks}/_a2app_impl.js`).approvals(e, null));
+routerAdd("POST", "/api/_a2app/approvals", (e) => require(`${__hooks}/_a2app_impl.js`).approvals(e, null));
+routerAdd("GET", "/api/_a2app/approvals/{id}", (e) =>
+  require(`${__hooks}/_a2app_impl.js`).approvals(e, e.request.pathValue("id")),
+);
+routerAdd("POST", "/api/_a2app/approvals/{id}", (e) =>
+  require(`${__hooks}/_a2app_impl.js`).approvals(e, e.request.pathValue("id")),
+);
 
 /* --------------------------------------------------- app→agent: tasks, events */
 
@@ -129,7 +142,8 @@ routerAdd("POST", "/api/_a2app/auth/device/{code}", (e) =>
 routerAdd("POST", "/api/_a2app/auth/token", (e) => require(`${__hooks}/_a2app_impl.js`).pollDevice(e));
 
 // The framework's account page: sign in, accept an invite, people, the agents
-// acting for you, and approving an agent's sign-in.
+// acting for you, approving an agent's sign-in, and the calls waiting for your
+// approval.
 routerAdd("GET", "/_a2app/account", (e) => require(`${__hooks}/_a2app_impl.js`).accountPage(e));
 
 // The framework's script in every View (ui/src/updater.js loads it): it keeps

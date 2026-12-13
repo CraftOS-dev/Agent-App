@@ -38,7 +38,7 @@ that work until it is done. Replace all three with your own.
 | `operations.json` | **YOURS** | the operation declarations `describe` and approval read (name, module, typed params, entity, appliesWhen, flags, preview). |
 | `pb/pb_hooks/operations.js` | **YOURS** | the operation RUNNERS (one per declared operation, same name), the `events` this app may emit, the `readOnly` fields only runners write, whose records are whose (`ownedBy`), what each capability's agent may do (`capabilities`), and optionally what each person may do (`permissionsOf`). Loaded with `require()`, never as a hook file. |
 | `pb/pb_migrations/1759622400_created_tasks.js` | **YOURS** | the starter's `tasks` collection (with its `owner` field and access rules chosen by the app's mode) and welcome row — the first link in your migration chain. Never edit it once applied; change `tasks` with a new migration. |
-| `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
+| `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
 | `reference/tasks.md` | **YOURS** | the build ledger — one task per feature/quality item, ticked as you complete it. |
 | `reference/blueprint.md` | reference | this file — the stack map. |
@@ -76,9 +76,9 @@ model it as your own collection field, migration, or operation hook instead.
   add the protocol surface and validate raw writes via
   `onRecordCreateRequest`/`onRecordUpdateRequest`.
 - **Queue and access state is the adapter's, not yours.** Tasks, events,
-  approval keys, agent credentials, sessions, invites and device sign-in
+  approval requests, agent credentials, sessions, invites and device sign-in
   requests live in tables of their own in `data.db` (`_a2app_tasks`,
-  `_a2app_events`, `_a2app_approvals`, `_a2app_grants`, `_a2app_sessions`, …),
+  `_a2app_events`, `_a2app_approval_requests`, `_a2app_grants`, `_a2app_sessions`, …),
   created at boot, every secret stored only as its SHA-256. They are not
   collections, so they never appear in describe or the records API, and you
   never migrate them. They survive a restart; a dev boot starts empty. The one
@@ -162,13 +162,21 @@ guards the arguments against the declared `params` (an undeclared or missing
 required argument is a 400 with every violation), checks the caller (the View on
 a single-user app or a signed-in person on a multi-user one, or an agent's
 credential holding `op:<name>`; a `readOnly` operation also answers an
-uncredentialled caller on a single-user app), and for a `destructive`
-operation answers **428 + an `approvalKey`** until the call is repeated with
-that key in `X-A2App-Approval`. The key is for this operation with these exact
-arguments and for the caller that asked, and good once, within 10 minutes; the
-428's `reason` says why a call did not run. A call carrying an
-`Idempotency-Key` that already ran is refused with 409 `duplicate_request`
-instead of running twice.
+uncredentialled caller on a single-user app). A `destructive` operation called
+by an agent's issued credential does not run at once: it answers **428
+`approval_required`** with `approval.url`, the link where a person approves or
+declines it on the account page (`/_a2app/account#approval=<id>`). Once they
+approve, it runs as that agent, with the arguments they were shown, and the
+agent's same call again returns its result. The same call from the same
+credential finds the same request; a person has 24 hours to decide. A person's
+own call (the View, a signed-in person) and the app's admin credential
+(`.agent-token`) run it at once. A call carrying an `Idempotency-Key` that
+already ran is refused with 409 `duplicate_request` instead of running twice.
+
+Any operation that does not declare its own `items` parameter also runs for
+many in one call: `items` is a list of its arguments, other arguments apply to
+every item, every item is checked before any runs, and the answer is `results`
+in order. A destructive batch is one approval.
 
 A runner receives `(args, ctx, a2app)`:
 
@@ -196,15 +204,16 @@ Declaration fields (same contract as every stack):
 - **`entity`** attaches the op to a record screen; **`appliesWhen`** decides
   availability and the adapter derives the blocked reason from it. Comparisons
   only — `eq`, `ne`, `in`, `notIn`, `isBlank`, composed with `all`/`any`/`not`.
-- **Flags:** `destructive: true` (requires human approval), `readOnly: true`,
-  `idempotent: true`.
+- **Flags:** `destructive: true` (a person approves an agent's call to it, as
+  above), `readOnly: true`, `idempotent: true`.
 - **`preview`** — for a `destructive` operation whose arguments don't say what it
   touches ("clear what is done"): the name of a `readOnly` operation that does.
-  It takes the same arguments (or fewer) and is run as the caller when approval
-  is asked for and again before the call runs; whoever approves is shown its
-  answer, and the approval ends if the answer changes. So it holds only what
-  decides the call, in a stable order, and never a clock. Its transaction is
-  always rolled back. The starter's `clear-done` names `list-done`:
+  It takes the same arguments (or fewer) and is run as the agent when it asks
+  and again when a person approves; the person is shown its answer, and if the
+  answer has changed by then, nothing runs (the request ends `changed` and the
+  agent asks again). So it holds only what decides the call, in a stable order,
+  and never a clock. Its transaction is always rolled back. The starter's
+  `clear-done` names `list-done`:
 
   ```js
   "list-done": (_args, ctx, a2app) => {
@@ -522,7 +531,8 @@ agent-app <dir> promote    # requires the gate pass; backup, `pb-serve.mjs --mig
 Toolkit gate steps (from `a2app.toolkit.json`): **"hooks syntax + rules and MCP
 self-tests"** (`node --check` the four adapter files, then
 `node pb/pb_hooks/_a2app_rules.js --selftest`, which covers the guard, the
-predicates, the fingerprint, operation arguments, approvals, previews,
+predicates, the fingerprint, operation arguments, approval requests, many in one
+call, the module, operation and manual screens, previews,
 transports, the dedup keys, the task lifecycle and the sweep, and the access
 rules: scopes and the ceiling, credentials, cookies, user codes, sign-in limits,
 device polling and confirmation; and `node pb/pb_hooks/_a2app_mcp.js --selftest`,

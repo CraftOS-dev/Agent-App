@@ -13,18 +13,6 @@ exactly one, and describe's root screen lists them. They are declared in
 `manifest.json`; each entity names its module in `a2app.schema.mjs`.
 - **planning** — tasks and the work in front of you.
 
-## Entities
-- **tasks** — a to-do item. Fields: `title` (string, required), `status`
-  (enum: todo/doing/done), `due` (day key YYYY-MM-DD), `notes` (string),
-  `created` (datetime, read-only).
-
-## Operations
-- **clear-done** — deletes every task whose status is done. `destructive`; its `preview` is list-done.
-- **list-done** — the tasks whose status is done. `readOnly`, `idempotent`.
-- **count-tasks** — counts the tasks. `readOnly`, `idempotent`.
-- **complete-task** — marks one task done. Acts on `tasks`; available while the
-  task is not already done.
-
 ## Conventions
 - The adapter is the only agent surface; the View writes same-origin through the
   records API (trusted by the origin rule), the agent writes through A2App.
@@ -62,7 +50,3 @@ exactly one, and describe's root screen lists them. They are declared in
   proxied to the running app) for tight iteration.
 - The server logs one JSON line per event (`evt: boot | http | crash`) to the
   log `agent-app serve` captures; keep record contents and secrets out of it.
-
-## Checklist
-Build and evolve tasks live in `reference/tasks.md` — one home. This section
-points there.

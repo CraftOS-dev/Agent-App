@@ -311,6 +311,12 @@ export interface A2AppConfig {
   modules: ModuleDecl[];
   /** app-authored conventions merged into the protocol defaults. */
   conventions?: Record<string, unknown>;
+  /**
+   * The app's manual, `AGENT_APP.md` in the app's folder (A2APP-SPEC 3.7). Read
+   * on each request, as every level is built from the live app, so an edit to
+   * the manual is what the next agent reads. Absent or unreadable: no manual.
+   */
+  manualPath?: string;
   /** the app's own origins; a write from any other Origin is refused 403. */
   allowedOrigins?: string[];
   /** Host names to answer on, beyond loopback and the hosts of allowedOrigins.

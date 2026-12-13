@@ -21,8 +21,16 @@
  * is the only navigation aid the surface has, and it is what lets an agent
  * operate an app it has never seen without a help system.
  */
-import type { DescribeLevel, DescribeModule, DescribeRecord, DescribeRoot } from "@a2app/sdk";
-import { collectFields, flag, positionals } from "../lib/args.js";
+import type {
+  DescribeField,
+  DescribeLevel,
+  DescribeManual,
+  DescribeModule,
+  DescribeOperation,
+  DescribeRecord,
+  DescribeRoot,
+} from "@a2app/sdk";
+import { coerceScalar, flag, positionals, ValuelessFlagError } from "../lib/args.js";
 import { UsageError } from "../lib/project.js";
 import { cacheDirFor, clientForTarget, connect } from "../lib/target.js";
 import { DescribeCache } from "../lib/describeCache.js";
@@ -31,7 +39,7 @@ import { placeSegment } from "@a2app/rules";
 import { log } from "../lib/log.js";
 
 /** Flags the walk itself consumes; everything else is an operation parameter. */
-const WALK_FLAGS = new Set(["find", "all", "approve", "idempotency-key"]);
+const WALK_FLAGS = new Set(["find", "all", "idempotency-key"]);
 
 export async function run(args: string[], app: string): Promise<number> {
   // `--help`/`-h` are a question, never a path segment or an operation param.
@@ -76,7 +84,9 @@ export async function run(args: string[], app: string): Promise<number> {
   // self-describing rather than guessable.
   let path = "";
   const walked: string[] = [];
-  let level = await fetchLevel(client, cache, [], false);
+  // The root is the walk of no segments: `--all` reaches it as it reaches any
+  // other level.
+  let level = await fetchLevel(client, cache, [], wantAll && segments.length === 0);
   if (level === null) return unreachable(app);
 
   // On every screen, not only the first: an agent that knows a path starts there.
@@ -101,8 +111,13 @@ export async function run(args: string[], app: string): Promise<number> {
     if (level.level === "record") {
       const operation = level.operations.find((o) => o.name === segment);
       // Under help the operation is never invoked: help always means help, so
-      // the caller lands on the screen that names the operation and its state.
-      if (operation) return help ? renderLevel(level, app) : invokeOperation(client, level, operation.name, args, app);
+      // the caller lands on the operation, every parameter in full.
+      const module = level.path.split("/")[0]!;
+      if (operation) {
+        return help
+          ? renderLevel(await fetchLevel(client, cache, [module, operation.name], false), app)
+          : invokeOperation(client, cache, module, level, operation.name, args, app);
+      }
       const relation = (level.relations ?? []).find((r) => r.name === segment);
       if (!relation) {
         return notHere(segment, level, app, path);
@@ -112,7 +127,12 @@ export async function run(args: string[], app: string): Promise<number> {
     // At a module, a remaining segment may be a module-level operation.
     if (level.level === "module") {
       const operation = level.operations.find((o) => o.name === segment);
-      if (operation) return help ? renderLevel(level, app) : invokeOperation(client, null, operation.name, args, app);
+      if (operation) {
+        cache?.flush();
+        return help
+          ? renderLevel(await fetchLevel(client, cache, [...walked, segment], false), app)
+          : invokeOperation(client, cache, level.path, null, operation.name, args, app);
+      }
     }
 
     const isLast = i === walkSegments.length - 1;
@@ -144,7 +164,7 @@ type Client = Awaited<ReturnType<typeof clientForTarget>>;
  * record screen describing a state the record has left, and it would act on it.
  * That is the exact "never write against a stale schema" failure, one level down.
  */
-const CACHEABLE_LEVELS = new Set(["root", "module", "entity"]);
+const CACHEABLE_LEVELS = new Set(["root", "module", "operation", "entity"]);
 
 /** One level, from cache when it is safe to cache, else from the app.
  *  `?all=true` is never cached either: it is the deliberate escape hatch from
@@ -174,15 +194,88 @@ async function fetchFind(client: Client, term: string): Promise<DescribeLevel | 
 /* --------------------------------------------------------------- invoking */
 
 /**
+ * A flag's value as the operation's declared parameter takes it. A string stays
+ * the text typed (a phone number is not a number), a number or a boolean is
+ * read as one, and `json` or a list is read as JSON (a list may also be written
+ * `a,b,c`). A parameter the operation does not declare is read as before, and
+ * the app's guard says whether it belongs.
+ */
+function asDeclared(raw: string, param: DescribeField | undefined): unknown {
+  if (param === undefined) return coerceScalar(raw);
+  switch (param.type) {
+    case "number":
+      return /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(raw.trim()) ? Number(raw) : raw;
+    case "boolean":
+      return raw === "true" ? true : raw === "false" ? false : raw;
+    case "json":
+      try {
+        return JSON.parse(raw) as unknown;
+      } catch {
+        return raw;
+      }
+    case "list<ref>":
+    case "list<enum>":
+      if (raw.trim().startsWith("[")) {
+        try {
+          return JSON.parse(raw) as unknown;
+        } catch {
+          return raw;
+        }
+      }
+      return raw === "" ? [] : raw.split(",").map((s) => s.trim());
+    default:
+      return raw;
+  }
+}
+
+/**
+ * The arguments of an operation call: each `--name value`, read as its declared
+ * type, and `--items '[...]'`, a JSON list that runs the operation once per item.
+ */
+function callArgs(args: string[], declared: Record<string, DescribeField> | null): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--help" || token === "-h" || !token.startsWith("--")) continue;
+    const key = token.slice(2);
+    if (WALK_FLAGS.has(key)) {
+      i++;
+      continue;
+    }
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith("--")) {
+      throw new ValuelessFlagError(`--${key} has no value. Every flag needs one: --${key} "value".`);
+    }
+    i++;
+    if (key === "items" && (declared === null || declared["items"] === undefined)) {
+      let list: unknown;
+      try {
+        list = JSON.parse(next) as unknown;
+      } catch (err) {
+        throw new ValuelessFlagError(`--items is not valid JSON: ${(err as Error).message}. Write a list: --items '[{"name":"a"},{"name":"b"}]'`);
+      }
+      if (!Array.isArray(list)) throw new ValuelessFlagError(`--items is a JSON list, one object per call: --items '[{...},{...}]'`);
+      out["items"] = list;
+      continue;
+    }
+    out[key] = asDeclared(next, declared?.[key]);
+  }
+  return out;
+}
+
+/**
  * Invoke an operation at the path that identified it.
  *
  * When the path reached a record, that record is passed as the operation's
  * target so the caller does not repeat an id the path already carries. A
- * destructive operation still needs a human's approval key — the CLI never
- * self-approves, at any level.
+ * destructive operation called by an agent waits for a person: the answer is
+ * the link they approve it at, and the same command run again collects the
+ * result. Nothing here approves anything.
  */
 async function invokeOperation(
   client: Client,
+  cache: DescribeCache | null,
+  module: string,
   record: DescribeRecord | null,
   operation: string,
   args: string[],
@@ -194,34 +287,39 @@ async function invokeOperation(
     return 1;
   }
 
-  const params = collectFields(args, WALK_FLAGS);
+  // The operation's own level says how each argument is typed. It is cached
+  // with the other code-derived levels, so this costs a request once per app
+  // version, never once per call.
+  const opLevel = await fetchLevel(client, cache, [module, operation], false).catch(() => null);
+  cache?.flush();
+  const params = callArgs(args, opLevel?.level === "operation" ? (opLevel as DescribeOperation).params : null);
   // The path already named the record, so fill in the parameter that takes it
   // rather than making the caller repeat the id. The record level names that
   // parameter; an explicit flag still wins, so a caller can always be exact.
   if (record && declared?.targetParam && params[declared.targetParam] === undefined) {
     params[declared.targetParam] = record.id;
   }
-  const approvalKey = flag(args, "approve");
-  const res = await client.callOperation(operation, params, approvalKey);
+  const res = await client.callOperation(operation, params);
 
   if (res.status >= 300) {
     const parsed = res.json as Record<string, unknown> | null;
-    log.error(String(parsed?.["message"] ?? `HTTP ${res.status}`));
-    if (parsed?.["code"] === "approval_required" && typeof parsed["approvalKey"] === "string") {
-      // What the app says the call would do is what the person approves; a key
-      // is held to it, so it is shown before the line that would run it.
+    const approval = parsed?.["approval"] as { url?: string; status?: string } | undefined;
+    if (parsed?.["code"] === "approval_required" && typeof approval?.url === "string") {
+      log.raw(`Waiting for a person's approval. Nothing has run yet.`);
+      // What the app says the call would do is what the person sees.
       if (parsed["preview"] !== undefined) {
-        log.warn("What it would do now, for the person to see:");
+        log.raw(`What it would do now:`);
         log.raw(`  ${JSON.stringify(parsed["preview"])}`);
         const omitted = parsed["previewOmitted"];
-        if (omitted !== undefined) log.raw(`  … and ${String(omitted)} more: a2app ${app} … ${String(parsed["previewOperation"])}`);
+        if (omitted !== undefined) log.raw(`  … and ${String(omitted)} more (${String(parsed["previewOperation"])} lists them all)`);
       }
-      log.warn("This is a destructive operation. A human must approve it, then re-run:");
-      // The retry line repeats every argument. An approval key is bound to the
-      // exact call it was issued for, so a hint that dropped the parameters
-      // would produce a key mismatch when copied verbatim.
-      const echoed = args.filter((a) => a !== "--approve" && a !== approvalKey).join(" ");
-      log.raw(`  a2app ${app} ${echoed} --approve ${parsed["approvalKey"]}`.replace(/\s+/g, " "));
+      log.raw(`Send the person this link to approve it: ${approval.url}`);
+      log.raw(`Once they approve, it runs. Run the same command again to get its result.`);
+      return 1;
+    }
+    log.error(String(parsed?.["message"] ?? `HTTP ${res.status}`));
+    if (parsed && Array.isArray(parsed["results"]) && (parsed["results"] as unknown[]).length > 0) {
+      log.raw(`Items before ${String(parsed["item"])} ran: ${JSON.stringify(parsed["results"])}`);
     }
     return 1;
   }
@@ -240,6 +338,13 @@ function renderLevel(level: DescribeLevel | null, app: string): number {
       break;
     case "module":
       log.raw(renderModule(level, app));
+      break;
+    case "operation":
+      log.raw(renderOperation(level, app));
+      break;
+    case "manual":
+      // The manual is read, not walked: its text, then the way back in.
+      log.raw(renderManual(level));
       break;
     case "entity":
       log.raw(renderEntityLevel(level, app));
@@ -281,7 +386,7 @@ function renderRoot(level: DescribeRoot): string {
     const counts = `${m.entities} entit${m.entities === 1 ? "y" : "ies"}, ${m.operations} op${m.operations === 1 ? "" : "s"}`;
     return `  ${m.name.padEnd(width)}  ${(m.summary ?? "").padEnd(40)} ${counts}${note}`.trimEnd();
   });
-  return [`${level.app.name ?? level.app.id} — ${level.modules.length} modules`, "", ...rows].join("\n");
+  return [`${level.app.name ?? level.app.id} — ${level.modules.length} modules`, "", ...rows].join("\n") + truncationNote(level.truncated);
 }
 
 /**
@@ -311,11 +416,48 @@ function renderModule(level: DescribeModule, app: string): string {
   if (level.operations.length > 0) {
     lines.push("", "  HERE");
     for (const o of level.operations) {
-      lines.push(`  ${invocation(app, level.path, o.name)}${o.destructive ? "   needs approval" : ""}`);
+      // The line that calls it, parameters and all: copied, it runs.
+      const call = `${invocation(app, level.path, o.name)} ${o.signature ?? ""}`.trimEnd();
+      lines.push(`  ${call}${o.destructive ? "   needs a person's approval" : ""}${o.blocked ? `   blocked: ${o.blocked}` : ""}`);
       if (o.summary) lines.push(`      ${o.summary}`);
     }
+    lines.push("", `  An operation's parameters in full: add --help after it.`);
   }
   return lines.join("\n") + truncationNote(level.truncated);
+}
+
+/** One operation in full: what it does and what each parameter means. */
+function renderOperation(level: DescribeOperation, app: string): string {
+  const [module = ""] = level.path.split("/");
+  const at = level.entity ? `${module}/${level.entity}/{id}` : module;
+  const lines = [`${level.path}${level.description ? ` — ${level.description}` : ""}`, ""];
+  lines.push(`  ${invocation(app, at, level.name)} ${level.signature}`.trimEnd());
+  const notes = [
+    level.destructive ? "needs a person's approval: you get a link to send them" : "",
+    level.readOnly ? "read-only" : "",
+    level.blocked ? `blocked: ${level.blocked}` : "",
+  ].filter(Boolean);
+  if (notes.length > 0) lines.push(`      ${notes.join("; ")}`);
+  const entries = Object.entries(level.params);
+  if (entries.length > 0) {
+    const width = Math.max(...entries.map(([n]) => n.length + 2));
+    lines.push("", "  PARAMETERS");
+    for (const [name, p] of entries) {
+      const type = p.values ? p.values.join("|") : p.entity ? `${p.type} -> ${p.entity}` : p.type;
+      const marks = [p.required ? "required" : "optional", p.max ? `max ${p.max}` : ""].filter(Boolean).join(", ");
+      lines.push(`  ${`--${name}`.padEnd(width)}  ${type}   ${marks}`);
+      if (p.description) lines.push(`  ${" ".repeat(width)}  ${p.description}`);
+    }
+  }
+  lines.push("", `  For many in one call: --items '[{...},{...}]', one object of these parameters per call.`);
+  return lines.join("\n");
+}
+
+/** The app's manual, as written. */
+function renderManual(level: DescribeManual): string {
+  if (level.text === null) return `${level.app.name ?? level.app.id} has no manual yet. Its screens say what it holds.`;
+  // A manual longer than its budget is cut at a section; the rest is one flag away.
+  return level.truncated ? `${level.text}\n\n  … ${level.truncated} more characters of the manual (add --all)` : level.text;
 }
 
 function renderEntityLevel(level: Extract<DescribeLevel, { level: "entity" }>, app: string): string {
@@ -421,14 +563,15 @@ function nextLine(level: DescribeLevel, app: string): string {
   const moves = level.next.map((move) => {
     const search = /^describe\?find=(.*)$/.exec(move);
     if (search) return `a2app ${app} --find ${word(plain(search[1]!))}`;
-    const described = /^describe\/(.*)$/.exec(move);
+    // `describe` is the root and `describe/<path>` a place; either may end in
+    // `?all=true`, the wire form of the un-truncate escape hatch, which on the
+    // CLI is a flag. Printing the query string would offer a line that does not
+    // run, on the exact screen where the caller most needs one that does.
+    const described = /^describe(?:\/([^?]*))?(?:\?(.*))?$/.exec(move);
     if (described) {
-      // `?all=true` is the wire form of the un-truncate escape hatch; on the CLI
-      // it is a flag. Printing the query string would offer a line that does not
-      // run, on the exact screen where the caller most needs one that does.
-      const [target, query] = described[1]!.split("?");
-      const flag = query === "all=true" ? " --all" : "";
-      return `a2app ${app} ${placeWords(target!)}${flag}`;
+      const target = described[1] ?? "";
+      const flag = described[2] === "all=true" ? " --all" : "";
+      return `a2app ${app}${target === "" ? "" : ` ${placeWords(target)}`}${flag}`;
     }
     // An action move is `<path> <operation> [args]`; only the path is
     // slash-separated. A move that is a command of the CLI (`data …`) is one.
@@ -452,11 +595,13 @@ function helpHeader(app: string): string {
   // widest form rather than a fixed stop — otherwise a long path collides with
   // its own gloss.
   const rows: [string, string][] = [
+    [`a2app ${app} manual`, "the app's manual: read it first"],
     [`a2app ${app}`, "the app's modules (root)"],
     [`a2app ${app} <module>`, "a module's entities and operations"],
     [`a2app ${app} <module> <entity>`, "an entity's fields and operations"],
     [`a2app ${app} <module> <entity> <id>`, "one record, and what it allows now"],
     [`a2app ${app} <path…> <operation> [--param …]`, "invoke, where the path identifies it"],
+    [`a2app ${app} <path…> <operation> --help`, "one operation, every parameter in full"],
     [`a2app ${app} --find <term>`, "search names, get locations"],
   ];
   const width = Math.max(...rows.map(([form]) => form.length));

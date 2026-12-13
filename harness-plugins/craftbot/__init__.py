@@ -425,9 +425,11 @@ def _positionals(path: list) -> list:
     return [f"./{path[0]}", *path[1:]] if path and path[0] in _COMMAND_WORDS else list(path)
 
 
-def _run_operation(send, path: list, operation: str, fields: dict, approve) -> tuple:
+def _run_operation(send, path: list, operation: str, fields: dict) -> tuple:
     """Invoke an operation found at `path`. At a record's place the CLI fills in the parameter that takes the
-    record, so this does too: the record's own screen names it (`targetParam`)."""
+    record, so this does too: the record's own screen names it (`targetParam`). A destructive one called by an
+    agent answers `approval_required` with `approval.url`, the link a person approves it at, and a message that
+    says to send it and make the same call again; that call collects the result. No key is sent: there is none."""
     if len(path) == 3:
         # Encoded over MCP too, where a path may also carry a query.
         at = "/".join(map(_segment, path))
@@ -439,9 +441,7 @@ def _run_operation(send, path: list, operation: str, fields: dict, approve) -> t
         target = found[0].get("targetParam") if found else None
         if isinstance(target, str) and target not in fields:
             fields = {**fields, target: path[2]}
-    return send("POST", f"/api/ops/{_segment(operation)}", "run_operation",
-                {"operation": operation, "args": fields, **({"approval": approve} if approve else {})},
-                body=fields, headers={"X-A2App-Approval": approve} if approve else None)
+    return send("POST", f"/api/ops/{_segment(operation)}", "run_operation", {"operation": operation, "args": fields}, body=fields)
 
 
 @action(
@@ -554,8 +554,10 @@ def agent_app_find(input_data: dict) -> dict:
 @action(
     name="agent_app_run_operation",
     description=(
-        "Invoke a declared operation at the path that identifies it. A destructive op returns "
-        "approval_required with a key; pass 'approve' to execute."
+        "Invoke a declared operation at the path that identifies it. 'fields.items', a list of argument "
+        "objects, runs it once per item in one call. A destructive one waits for a person: it answers "
+        "approval_required with 'approval.url'; send the person that link, and once they approve, the same "
+        "call again returns its result."
     ),
     mode="CLI", action_sets=["agent_app"], parallelizable=False,
     input_schema={
@@ -565,20 +567,19 @@ def agent_app_find(input_data: dict) -> dict:
             "description": "The module, entity and record the operation was found under, or just the module for a module-level operation.",
         },
         "operation": {"type": "string", "description": "Operation name."},
-        "fields": {"type": "object", "description": "Operation arguments."},
-        "approve": {"type": "string", "description": "Approval key from a prior call."},
+        "fields": {"type": "object", "description": "Operation arguments; 'items' for many."},
     },
     output_schema=_OUT,
 )
 def agent_app_run_operation(input_data: dict) -> dict:
     path, operation = _path_segments(input_data.get("path")), str(input_data["operation"])
-    fields, approve = input_data.get("fields") or {}, str(input_data.get("approve") or "")
+    fields = input_data.get("fields") or {}
     a = [str(input_data["dir"]), *_positionals(path), operation]
     for key, value in fields.items():
-        a += [f"--{key}", str(value)]
-    if approve:
-        a += ["--approve", approve]
-    return _operate(a, lambda send: _run_operation(send, path, operation, fields, approve))
+        # Text as typed; anything else (a list, an object, `items`) as JSON, which the CLI reads by the
+        # operation's declared types.
+        a += [f"--{key}", value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), ensure_ascii=False)]
+    return _operate(a, lambda send: _run_operation(send, path, operation, fields))
 
 
 @action(

@@ -15,17 +15,6 @@ OpenAPI tags, its route prefixes, its controllers — and declare them in
 `manifest.json`.
 - **core** — rename it after the app's first area; add one module per area.
 
-## Entities
-None, by design. An adopted app is operate-only: its data model is the app's
-own and is not mapped, so describe reports no entities and the `data` verbs do
-not apply.
-
-## Operations
-None yet. Each operation is declared in `operations.json` (name, module, typed
-params, `destructive`) and mapped onto one of the app's routes in
-`sidecar.json` (method, path, query or body). List each one here: its module,
-the route it reaches, and what it does.
-
 ## Conventions
 - The adapter is the only agent surface: agents run the declared operations
   over A2App and never drive the app's own UI to operate it.
@@ -34,7 +23,3 @@ the route it reaches, and what it does.
 - Anything that deletes or overwrites is `"destructive": true`, so a person
   approves each call.
 - Credentials are runtime-only; never commit them.
-
-## Checklist
-Build and evolve tasks live in `reference/tasks.md` — one home. This section
-points there.

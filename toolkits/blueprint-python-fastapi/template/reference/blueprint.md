@@ -34,7 +34,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 |---|---|---|
 | `schema.py` | **YOURS** | the data model + operations: `ENTITIES`, `OPERATIONS`, `OPERATION_RUNNERS`, `EVENTS`, `SEED`. Edit this to evolve the app; `describe`/`schemaVersion` derive from it. |
 | `operations.json` | **YOURS** | the operation declarations `describe` and approval read (name, module, typed params, entity, appliesWhen, flags). Mirror of `schema.OPERATIONS`. |
-| `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
+| `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
 | `reference/tasks.md` | **YOURS** | the build ledger — one task per feature/quality item, ticked as you complete it. |
 | `reference/blueprint.md` | reference | this file — the stack map. |
@@ -161,11 +161,14 @@ OPERATION_RUNNERS = {"clear-done": _clear_done, "list-done": _list_done, "comple
   availability on a record and the adapter derives the blocked reason from it.
   Comparisons only — `eq`, `ne`, `in`, `notIn`, `isBlank`, composed with
   `all`/`any`/`not`. Never a natural-language rule.
-- **Flags:** `destructive: True` (requires human approval: the first call
-  answers `428` with an `approvalKey` for that exact call, good once and for
-  10 minutes), `readOnly: True` (no side effects), `idempotent: True` (safe to
-  repeat). A caller's `Idempotency-Key` makes any call run once (`409
-  duplicate_request` on a replay, for 24 hours).
+- **Flags:** `destructive: True` (a person approves it: an agent's call
+  answers `428 approval_required` with `approval.url`, the link where the
+  person approves or declines it on the account page; once they approve, it
+  runs, and the agent's same call again returns its result. A person's own
+  call, and the app's admin credential, run it at once), `readOnly: True` (no
+  side effects), `idempotent: True` (safe to repeat). A caller's
+  `Idempotency-Key` makes any call run once (`409 duplicate_request` on a
+  replay, for 24 hours).
 - The gate step **"operations resolve"** fails the build if any op in
   `OPERATIONS` has no entry in `OPERATION_RUNNERS`.
 

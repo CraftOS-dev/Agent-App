@@ -72,8 +72,8 @@ func mine(ctx M, rec M) M {
 // "blocked" reason from it. Comparisons only — never a natural-language rule.
 var OPERATIONS = []M{
 	// Its arguments don't say which tasks go, so it names a `preview`: a
-	// read-only operation that does. The person approves that list, and the
-	// approval ends if the list changes.
+	// read-only operation that does. The person approves that list, and if it
+	// changes before they do, nothing runs.
 	{
 		"name":        "clear-done",
 		"description": "Delete every task whose status is done.",
@@ -188,7 +188,7 @@ var OPERATION_RUNNERS = map[string]OperationRunner{
 		return M{"removed": removed}, nil
 	},
 	// Only what decides clear-done, in a stable order: a preview that moved by
-	// itself would end every approval.
+	// itself would stop every approved call from running.
 	"list-done": func(_ M, ctx M, store *Store) (any, error) {
 		result, err := store.listRecords("tasks", M{})
 		if err != nil {

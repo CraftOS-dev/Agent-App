@@ -56,8 +56,8 @@ pub fn entities() -> Value {
 pub fn operations() -> Value {
     json!([
         // Its arguments don't say which tasks go, so it names a `preview`: a
-        // read-only operation that does. The person approves that list, and the
-        // approval ends if the list changes.
+        // read-only operation that does. The person approves that list, and if
+        // it changes before they do, nothing runs.
         {
             "name": "clear-done",
             "description": "Delete every task whose status is done.",
@@ -214,7 +214,7 @@ fn run_clear_done(_args: &Value, ctx: &Value, store: &mut Store) -> Result<Value
 }
 
 // Only what decides clear-done, in a stable order: a preview that moved by
-// itself would end every approval.
+// itself would stop every approved call from running.
 fn run_list_done(_args: &Value, ctx: &Value, store: &mut Store) -> Result<Value, String> {
     let mut done: Vec<Value> = my_tasks(ctx, store)?
         .iter()

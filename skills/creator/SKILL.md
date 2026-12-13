@@ -43,7 +43,7 @@ says "per your stack", `reference/blueprint.md` is the answer.
 
 Edit ONLY agent-accessible paths: your app/View code, your schema migrations,
 your operation implementations, the non-system entries of `operations.json`,
-`AGENT_APP.md` (your plan/context/index — keep it current), and in
+`AGENT_APP.md` (the app's manual for the agents that operate it; keep it current), and in
 `manifest.json` the keys `name`, `authMode`, `modules`, `appVersion`,
 `transports` and `capabilities`. Exact paths are per your blueprint.
 
@@ -205,18 +205,22 @@ are what an agent sees when it opens the app — the root screen of `describe`
 lists them and nothing else.
 
 Read the `## Features` and `## Operations Design` sections of
-`reference/requirements.md` and group them into 3–8 areas a person would
-recognise as tabs: `sales`, `inventory`, `support`. Write them into
+`reference/requirements.md` and group them into the areas a person would
+recognise as tabs: `sales`, `inventory`, `support`. Usually 3 to 12; the root
+screen lists every one, so name an area, never an operation group. Write them into
 `manifest.json` and into `## Modules` in `AGENT_APP.md` (the spec's Features
 are already grouped by module) BEFORE declaring an entity or an operation,
 because each of those has to name one.
 
 Two rules that keep this honest as the app grows:
 
-- **A module must fit its screen.** Every describe level is capped at 2,000
-  characters and the gate walks the running app to check it. A module whose
-  screen would overflow gets split — that is how an app grows. Lengthening a
-  flat list is not.
+- **A module must fit its screen, whole.** Every describe level is capped at 5,000
+  characters, and a module's screen lists each operation as the line that calls
+  it, parameters and all. The gate walks the running app and fails any screen it
+  had to cut, because an agent cannot use what it cannot see: the root must list
+  every module, and a module every entity and operation it holds. A module whose
+  screen would overflow gets split into areas that each still mean something to
+  a person.
 - **Avoid the CLI's command names**: `data`, `identity`, `whoami`, `context`,
   `tasks`, `events`, `login`, `logout`. A module may have one, and is then written
   `./tasks` on the command line, which is easy to get wrong.
@@ -267,10 +271,25 @@ Each declaration carries four things beyond its name:
   there. Comparisons only (`eq`, `ne`, `in`, `notIn`,
   `isBlank`, composed with `all`/`any`/`not`) — never a natural-language rule.
 
-**Flags:** mark data-deleting operations `"destructive": true` (they require
-human approval). Also set `"readOnly": true` when an operation has no side
-effects, and `"idempotent": true` when repeating it is safe — an agent uses both
-to plan and to retry, and neither is assumed when absent.
+**Flags:** mark `"destructive": true` on every operation a person must sign off
+before it runs: deleting data, moving money, sending to customers, undoing a
+sale. When an agent calls one, it waits: the agent gets a link, the person
+approves or declines it on the app's account page, and approving runs it. A
+person's own call from the app's screens runs after the app's own confirm dialog.
+So never keep an operation from agents because it is risky: declare it, and mark
+it. Also set `"readOnly": true` when an operation has no side effects, and
+`"idempotent": true` when repeating it is safe; an agent uses both to plan and to
+retry, and neither is assumed when absent.
+
+**Write each operation for one record.** Every operation also runs for many in
+one call (`items`, a list of its arguments) with no code of yours: the adapter
+checks every item, then runs your operation once per item. Never write a second,
+bulk version of an operation.
+
+**Every stored entity is the agent's too.** Declare every collection the app
+stores to agents; hide none. What a caller may read or change is decided by the
+app's own rules, the same for an agent as for the person it acts for, and the
+app's own hooks guard every write either way.
 
 **A destructive operation whose arguments don't say what it touches gets a
 `preview`** ("clear what is done", "reset", "prune old entries", "delete the first
@@ -306,8 +325,15 @@ Destructive actions confirm in the app's own dialog, naming the target. All
 colours, spacing, and type come from your tokens — never hardcode a value where
 a token exists. (Kit components and data hooks: see `reference/blueprint.md`.)
 
-After each feature: update `AGENT_APP.md` (entities, operations) and tick the
-completed tasks in `reference/tasks.md`.
+After each feature: update the manual, `AGENT_APP.md`, and tick the completed
+tasks in `reference/tasks.md`. The manual is what every agent reads first, once,
+to work the app: what the app is for (a short intro), `## Modules` (one line per
+module: what it is for), and `## Conventions` (recipes for the jobs people ask
+for, naming the operations they use, and the app's rules). Never list entities,
+fields or operation parameters there: the screens show those. An agent reads the
+first 12,000 characters, and the gate fails an app whose intro, Modules and
+Conventions do not fit in them. The steps of work the app queues go last, in
+`## Work the app asks for`: the agent that takes a task reads the manual whole.
 
 **App→agent triggers** — when a feature needs the AGENT to react to something in
 the app, the app puts the work on its **own queue** and an agent takes it from
@@ -380,14 +406,18 @@ someone leave the screen and come back.
    app, and HTTP to its usual address, still reach the live app, so try the
    candidate with `a2app`. Then **`agent-app <dir> validate`** runs
    the gate (app-part consistency → build → migrations-on-a-fresh-db →
-   operations resolve → ownership canon → describe budget, measured on the dev
-   instance). On errors: read ALL of them, fix ALL of them, re-run `dev` (a
+   operations resolve → ownership canon → every describe screen within 5,000
+   characters and cut short nowhere, and the manual's intro, Modules and
+   Conventions within its first 12,000, measured on the
+   dev instance). On errors: read ALL of them, fix ALL of them, re-run `dev` (a
    fresh boot picks up backend edits) and `validate` again. A step the gate
    reports **UNCHECKED** did not pass — it could not run; with the dev instance
    up, nothing should be unchecked. `validate` records the gate pass `promote`
    will demand. Never start servers by hand.
 2. **REALITY CHECK — look at what actually exists, not at what you wrote.** Success
    messages lie by omission; stored state does not. While the app runs:
+   - `a2app <dir> manual` → does it say, in a page, what the app is for and how
+     its common jobs are done?
    - `a2app <dir>` → does the root show the modules you declared, with the entity
      counts you expect? A module reading `0 entities` means nothing was filed
      under it.

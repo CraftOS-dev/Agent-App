@@ -334,8 +334,12 @@ class PluginRegistration(unittest.TestCase):
         self.assertEqual((out["bin"], out["argv"]), ("a2app", ["/apps/crm", "sales", "invoices", "INV-1", "--all"]))
         out = json.loads(self.call("agent_app_create", dir="crm", entity="deals", fields={"title": 'x & "y" | z', "amount": 5}))
         self.assertEqual(out["argv"], ["crm", "data", "deals", "create", "--json", '{"title":"x & \\"y\\" | z","amount":5}'])
-        out = json.loads(self.call("agent_app_run_operation", dir="crm", path="sales/invoices/INV-1", operation="void", fields={"reason": "dup"}, approve="k1"))
-        self.assertEqual(out["argv"], ["crm", "sales", "invoices", "INV-1", "void", "--reason", "dup", "--approve", "k1"])
+        out = json.loads(self.call("agent_app_run_operation", dir="crm", path="sales/invoices/INV-1", operation="void", fields={"reason": "dup"}))
+        self.assertEqual(out["argv"], ["crm", "sales", "invoices", "INV-1", "void", "--reason", "dup"])
+        # No key exists: an operation that waits for a person is the same call made again.
+        self.assertNotIn("approve", self.ctx.tools["agent_app_run_operation"]["schema"]["parameters"]["properties"])
+        out = json.loads(self.call("agent_app_run_operation", dir="crm", path="sales", operation="close", fields={"items": [{"n": 1}, {"n": 2}]}))
+        self.assertEqual(out["argv"], ["crm", "sales", "close", "--items", '[{"n":1},{"n":2}]'], "many in one call reach the CLI as --items")
         # A module named like a command is the place, however the path writes it.
         for path in ("tasks/jobs", "./tasks/jobs"):
             self.assertEqual(json.loads(self.call("agent_app_describe", dir="crm", path=path))["argv"], ["crm", "./tasks", "jobs"])
@@ -431,11 +435,9 @@ class PluginRegistration(unittest.TestCase):
         self.assertIn("`https://github.com/x/y`, which is not from the marketplace", asks("agent_app_install", **{"from": "https://github.com/x/y"}))
         self.assertIn("nothing from it runs", asks("agent_app_inspect", **{"from": "./board.zip"}))
         self.assertIn("the marketplace `github:acme/market`", asks("agent_app_install", id="kanban-board", source="github:acme/market"))
-        # An operation the app holds for approval, re-run with its key.
-        self.assertIsNone(asks("agent_app_run_operation", dir="crm", path="sales/invoices/INV-1", operation="void"))
-        held = asks("agent_app_run_operation", dir="crm", path="sales/invoices/INV-1", operation="void", fields={"reason": "dup"}, approve="k1")
-        self.assertIn('run `void` at `sales/invoices/INV-1` in the app `crm`', held)
-        self.assertIn('{"reason":"dup"}', held)
+        # An operation the app holds for approval: the app asks the person on
+        # its own page, so Hermes does not ask as well, before or after.
+        self.assertIsNone(asks("agent_app_run_operation", dir="crm", path="sales/invoices/INV-1", operation="void", fields={"reason": "dup"}))
         # Writing, or running an app's code, outside the apps folder and the working directory.
         self.assertIsNone(asks("agent_app_export", dir="crm"))
         self.assertIsNone(asks("agent_app_export", dir="crm", out="crm.zip"))
@@ -699,7 +701,8 @@ class Engine(unittest.TestCase):
             ["agent_app_create", {"dir": "crm", "entity": "deals", "fields": {"a": 1, "b": [1, "x"], "c": None, "d": "é & ü"}}],
             ["agent_app_update", {"dir": "crm", "entity": "deals", "id": "D1", "fields": {"t": True}}],
             ["agent_app_delete", {"dir": "crm", "entity": "deals", "id": "D1"}],
-            ["agent_app_run_operation", {"dir": "crm", "path": "sales", "operation": "close", "fields": {"n": 2, "ok": False, "s": "x y"}, "approve": "abc"}],
+            ["agent_app_run_operation", {"dir": "crm", "path": "sales", "operation": "close", "fields": {"n": 2, "ok": False, "s": "x y"}}],
+            ["agent_app_run_operation", {"dir": "crm", "path": "sales", "operation": "close", "fields": {"items": [{"n": 1}, {"n": 2}]}}],
             ["agent_app_poll_tasks", {"dir": "crm"}],
             ["agent_app_poll_tasks", {"dir": "crm", "status": "working"}],
             ["agent_app_next_task", {"dir": "crm", "waitMs": 60000, "capability": "report"}],
@@ -787,6 +790,50 @@ class Engine(unittest.TestCase):
              "steps": list(e.INSTALL_STEPS), "panelNote": e.BUILD_PANEL_NOTE},
             ts["tables"], "the router, the build form's stacks, the install steps and the build panel's note are the TypeScript engine's",
         )
+
+
+class Wire(unittest.TestCase):
+    """Operating an app without the CLI: what an operation call sends, and how
+    an answer that waits for a person reaches the model."""
+
+    def setUp(self) -> None:
+        self.engine = load_plugin().engine
+        self.wire = self.engine.wire
+
+    def test_an_operation_call_sends_no_key(self) -> None:
+        sent: list = []
+
+        def send(method, path, tool, args, **http):
+            sent.append((method, path, tool, args, http))
+            return (200, {"operations": [{"name": "void", "targetParam": "invoice"}]}) if method == "GET" else (428, {})
+
+        self.wire.run_operation(send, ["sales", "invoices", "INV 1"], "void", {"reason": "dup"})
+        args = {"reason": "dup", "invoice": "INV 1"}
+        self.assertEqual(sent[-1], ("POST", "/api/ops/void", "run_operation", {"operation": "void", "args": args}, {"body": args}),
+                         "the record's place fills its parameter, and nothing carries a key, over HTTP or MCP")
+        self.wire.run_operation(send, ["sales"], "close", {"items": [{"n": 1}, {"n": 2}]})
+        self.assertEqual(sent[-1][3:], ({"operation": "close", "args": {"items": [{"n": 1}, {"n": 2}]}}, {"body": {"items": [{"n": 1}, {"n": 2}]}}))
+
+    def test_a_call_that_waits_for_a_person_says_where_and_what_next(self) -> None:
+        url = "http://127.0.0.1:8090/_a2app/account#approval=apr_1"
+        # What the app answers (the adapter's approval message, word for word).
+        message = (f"\"clear-done\" needs a person's approval before it runs. Send the person this link to approve it: {url} "
+                   "Once they approve, it runs: make the same call again to get its result.")
+        asked = {
+            "a2app": True, "ok": False, "code": "approval_required", "message": message, "operation": "clear-done",
+            "approval": {"id": "apr_1", "status": "pending", "url": url, "expiresAt": "2026-12-14T09:00:00.000Z"},
+            "preview": {"tasks": [{"id": "t1"}]}, "previewOperation": "list-done",
+        }
+        code, stdout, stderr = self.wire._answer(428, asked)
+        self.assertEqual((code, json.loads(stdout), stderr), (1, asked, message), "the app's answer, whole, and what it says to do")
+        text = self.engine.CliResult(code, stdout, stderr).text()
+        self.assertIn(f"Send the person this link to approve it: {url}", text, "the model is handed the link")
+        self.assertIn("make the same call again to get its result", text, "and told how to collect the result")
+        collected = {"a2app": True, "ok": True, "operation": "clear-done", "result": {"removed": 1}, "approval": {**asked["approval"], "status": "done"}}
+        self.assertEqual(self.wire._answer(200, collected)[0::2], (0, ""), "the same call collects the result")
+        declined = {"a2app": True, "ok": False, "code": "approval_declined", "message": "Owner declined \"clear-done\". It did not run.",
+                    "approval": {**asked["approval"], "status": "declined"}}
+        self.assertEqual(self.wire._answer(403, declined)[2], declined["message"], "a decision is the app's to say")
 
 
 try:

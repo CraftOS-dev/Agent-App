@@ -92,6 +92,9 @@ adapter = Adapter(
     # How agents reach the app, in order (manifest.json). Without `mcp` in the
     # list the app serves no MCP endpoint; with no list it serves one.
     **({"transports": manifest["transports"]} if "transports" in manifest else {}),
+    # The app's manual (describe/manual): AGENT_APP.md, read fresh on each
+    # request, so an edit to it is what the next agent reads.
+    manual_path=str(HERE / "AGENT_APP.md"),
 )
 
 # The framework's account page: sign in, accept an invite, people (owner), the

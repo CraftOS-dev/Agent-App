@@ -189,6 +189,10 @@ function describe(e, segments) {
   }
 
   if (segments.length === 0) return e.json(200, rootLevel());
+  // The manual is a place of its own, read first; no module may take its name.
+  if (segments.length === 1 && segments[0] === rules.MANUAL_PATH) {
+    return e.json(200, rules.manualLevel(appPart.app, manualText(), query.all === "true"));
+  }
 
   const moduleName = segments[0];
   const module = modules.filter((m) => m.name === moduleName)[0];
@@ -203,8 +207,19 @@ function describe(e, segments) {
 
   const entityName = segments[1];
   const def = entities[entityName];
+  // Not an entity of this module: an operation of this module opens as its own
+  // level. An entity wins over an operation of the same name.
+  if ((!def || entityModule[entityName] !== moduleName) && segments.length === 2) {
+    const op = declaredOperation(operations, entityName);
+    if (op && op.module === moduleName) {
+      return e.json(200, rules.operationLevel(moduleName, op, callerAccess().run(op) ? null : rules.notInGrant(op.name), BUDGET));
+    }
+  }
   if (!def) {
-    return e.json(404, { a2app: true, ok: false, code: "unknown_entity", message: `No such entity "${entityName}".` });
+    return e.json(404, {
+      a2app: true, ok: false, code: "unknown_entity",
+      message: `No entity or operation "${entityName}" in module "${moduleName}".`,
+    });
   }
   if (entityModule[entityName] !== moduleName) {
     return e.json(404, {
@@ -359,39 +374,26 @@ function describe(e, segments) {
       if (m.summary) row.summary = m.summary;
       rows.push(row);
     }
+    // The manual comes first: read once, it answers what a walk would take many
+    // screens to piece together.
+    const first = manualText() === null ? [] : [`describe/${rules.MANUAL_PATH}`];
     return {
       level: "root",
       app: appPart.app,
       modules: rows,
       conventions: Object.assign(conventions(), { transports: require(`${__hooks}/_a2app_mcp.js`).transportOrderText(appPart.transports, callerIsLimited()) }),
-      next: ["describe/{module}", "describe?find={term}"],
+      next: first.concat(["describe/{module}", "describe?find={term}"]),
     };
   }
 
+  /** A module's entities by name, and its own operations as the line that calls
+   *  each, every one of them: one outside the caller's grant says so. */
   function moduleLevel(module, showAll) {
     const owned = Object.keys(entities)
       .filter((n) => entityModule[n] === module.name)
       .map((n) => ({ name: n }));
-    const ops = operations
-      .filter((o) => o.module === module.name && !o.entity)
-      .map((o) => {
-        const row = { name: o.name, destructive: !!o.destructive };
-        if (o.description) row.summary = o.description;
-        return row;
-      });
-    const baseNext = [`describe/${module.name}/{entity}`];
-    if (ops.length) baseNext.push(`${module.name} <operation> [--params]`);
-
-    const build = (rows, truncated) => {
-      const level = {
-        level: "module", path: module.name, entities: rows, operations: ops,
-        next: truncated ? baseNext.concat([`describe/${module.name}?all=true`]) : baseNext,
-      };
-      if (module.summary) level.summary = module.summary;
-      if (truncated) level.truncated = truncated;
-      return level;
-    };
-    return showAll ? build(owned, 0) : fitList(build, owned);
+    const ops = operations.filter((o) => o.module === module.name && !o.entity);
+    return rules.moduleLevel(module, owned, ops, callerAccess().run, showAll, BUDGET);
   }
 
   function entityLevel(moduleName, name, def) {
@@ -406,12 +408,16 @@ function describe(e, segments) {
       if (f.dayKey) field.format = "YYYY-MM-DD";
       fields[f.name] = field;
     }
+    const access = callerAccess();
     const ops = operations.filter((o) => o.entity === name).map((o) => {
-      const decl = { name: o.name, destructive: !!o.destructive, params: o.params, entity: name };
+      const decl = { name: o.name, destructive: !!o.destructive, params: o.params };
       if (o.description) decl.description = o.description;
       if (o.readOnly) decl.readOnly = true;
       if (o.idempotent) decl.idempotent = true;
+      decl.entity = name;
       if (o.preview) decl.preview = o.preview;
+      // Outside the caller's grant it stays, with the reason.
+      if (!access.run(o)) decl.blocked = rules.notInGrant(o.name);
       return decl;
     });
     const level = {
@@ -430,6 +436,7 @@ function describe(e, segments) {
   function recordLevel(moduleName, name, def, values) {
     const labelField = rules.labelField(def);
     const label = labelField ? values[labelField] : null;
+    const access = callerAccess();
     const ops = operations.filter((o) => o.entity === name).map((o) => {
       const row = { name: o.name, available: true };
       if (o.destructive) row.destructive = true;
@@ -437,7 +444,10 @@ function describe(e, segments) {
       // at its path; without one, the caller passes it explicitly.
       const target = targetParamOf(o, name);
       if (target !== null) row.targetParam = target;
-      if (o.appliesWhen && !rules.evaluatePredicate(o.appliesWhen, values, def)) {
+      if (!access.run(o)) {
+        row.available = false;
+        row.blocked = rules.notInGrant(o.name);
+      } else if (o.appliesWhen && !rules.evaluatePredicate(o.appliesWhen, values, def)) {
         row.available = false;
         row.blocked = rules.explainPredicate(o.appliesWhen, values, def);
       }
@@ -495,6 +505,7 @@ function describe(e, segments) {
 
   /** Trim a list until the level fits, always reporting what was dropped. */
   function fitList(build, items) {
+    // The find and relation levels; the module level fits itself (rules.moduleLevel).
     const whole = build(items.slice(), 0);
     if (JSON.stringify(whole).length <= BUDGET) return whole;
     let lo = 0;
@@ -525,7 +536,20 @@ function describe(e, segments) {
       labels: "Resolve a label to an id by a filtered read on the entity's label field; on multi-match, ask or fail — never pick.",
       dates: 'Relative words ("tomorrow") are rejected by the app; resolve them to ISO 8601 client-side.',
       honesty: "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
+      many:
+        "Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.",
     };
+  }
+}
+
+/** The app's manual, its `AGENT_APP.md`, read fresh on every request: an edit to
+ *  it is what the next agent reads. Null when it is missing or blank. */
+function manualText() {
+  try {
+    const text = toString($os.readFile(`${__hooks}/../../AGENT_APP.md`));
+    return text.trim() === "" ? null : text;
+  } catch (_none) {
+    return null;
   }
 }
 
@@ -889,7 +913,7 @@ function deleteGuard(e) {
  * `handleOperation`/`handleTasks`/`handleEvents`; the lifecycle rules
  * themselves live in `_a2app_rules.js`, where the gate's self-test holds them.
  *
- * STORAGE. Tasks, events and approval keys are adapter state, not records, so
+ * STORAGE. Tasks, events and approval requests are adapter state, not records, so
  * they are not collections: an agent must not be able to list, edit or delete
  * them through the records API, and describe must not publish them. They are
  * tables of their own in PocketBase's data.db, created at bootstrap. That puts
@@ -945,8 +969,8 @@ function ensureStore(app) {
     // AUTOINCREMENT, not a plain rowid: a pruned seq must never be handed out
     // again, or a client holding an old cursor would skip the new event.
     "CREATE TABLE IF NOT EXISTS _a2app_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, body TEXT NOT NULL)",
-    // Keyed by who asked, for what, and the key they were given (rules.approvalEntry).
-    "CREATE TABLE IF NOT EXISTS _a2app_approvals (key TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
+    // Approval requests a person decides, keyed by their id (see viaApproval).
+    `CREATE TABLE IF NOT EXISTS ${APPROVALS} (key TEXT PRIMARY KEY, body TEXT NOT NULL)`,
     "CREATE TABLE IF NOT EXISTS _a2app_idempotency (scope TEXT NOT NULL, key TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (scope, key))",
     // The same for record writes (see keyedWrite), which name the record.
     "CREATE TABLE IF NOT EXISTS _a2app_record_keys (scope TEXT NOT NULL, key TEXT NOT NULL, record TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (scope, key))",
@@ -1107,13 +1131,17 @@ function declarationProblems(code, entities, operations) {
 }
 
 function inconsistentAppPart(e, problems) {
-  return e.json(500, {
+  return e.json(500, inconsistentBody(problems));
+}
+
+function inconsistentBody(problems) {
+  return {
     a2app: true,
     ok: false,
     code: "inconsistent_app_part",
     message: "The app's declarations are inconsistent and cannot be served.",
     problems: problems,
-  });
+  };
 }
 
 /* ---------------------------------------------------------------- access */
@@ -1285,10 +1313,23 @@ function resolve(e, isWrite, env) {
  * be handed back as a value.)
  */
 function authorize(e, opts) {
+  const caller = authorizeCaller(e, opts);
+  return caller === null ? null : caller.ctx;
+}
+
+/** `authorize`, answering the whole caller (`{ ctx, held, grant, account }`). */
+function authorizeCaller(e, opts) {
   const caller = callerOf(e, opts.isWrite);
   if (caller === null) return null;
   if (opts.scope && caller.held !== "anonymous" && caller.held.indexOf(opts.scope) === -1) return deny(e, insufficientScope(opts.scope));
-  return caller.ctx;
+  return caller;
+}
+
+/** An issued agent credential: its destructive calls wait for a person. A
+ *  person's own call (their session, the app's View, the admin credential the
+ *  host's tools use) is the person acting, and runs. */
+function isAgent(caller) {
+  return !!caller.grant && caller.grant.admin !== true;
 }
 
 /** Host, then the caller: what `resolve` found (`{ ctx, held, grant, account }`),
@@ -1781,14 +1822,17 @@ function trigger(type, payload, capability, txApp) {
 /* ------------------------------------------------------------ operations */
 
 /**
- * POST /api/ops/{name}: guard the arguments, gate a destructive call behind an
- * approval key (spec/v0_2/approvals.md), then run the app's own runner from
- * `pb/pb_hooks/operations.js`.
+ * POST /api/ops/{name}: guard the arguments, then run the app's own runner from
+ * `pb/pb_hooks/operations.js`: once, or once per item when the call passes
+ * `items` and the operation declares no `items` of its own. A destructive call by
+ * an agent's issued credential does not run here: it opens a request a person
+ * decides (spec/v0_2/approvals.md; see `viaApproval`).
  *
- * The runner runs inside ONE transaction with everything it writes — records
- * through `a2app.app`, tasks through `a2app.trigger` — so an operation either
- * happened or did not: a runner that throws leaves no half-written record and
- * no task queued for work that never started.
+ * Each run happens inside ONE transaction with everything it writes (records
+ * through `a2app.app`, tasks through `a2app.trigger`), so a run either happened
+ * or did not: a runner that throws leaves no half-written record and no task
+ * queued for work that never started. In a batch each item is its own run, in
+ * order, and the first that fails stops the rest.
  */
 function runOperation(e, name) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
@@ -1796,97 +1840,153 @@ function runOperation(e, name) {
   const decl = declaredOperation(decls, name);
   if (!decl) return fail(e, 404, "unknown_operation", `No declared operation "${name}".`);
 
-  const ctx = authorize(e, { scope: `op:${name}`, isWrite: decl.readOnly !== true });
-  if (ctx === null) return;
+  const caller = authorizeCaller(e, { scope: `op:${name}`, isWrite: decl.readOnly !== true });
+  if (caller === null) return;
+  const ctx = caller.ctx;
   const args = bodyOf(e);
 
-  // Guard the RAW args before anything acts on them, and before an approval
-  // key is minted: a human must never be asked to approve a call that cannot run.
-  const violations = rules.validateArgs(decl.params || {}, args);
-  if (violations.length) return argsRefused(e, violations);
+  // Guard every call before anything acts on any, and before a person is
+  // asked: nobody is asked to approve a call that cannot run.
+  const made = rules.callsOf(decl.params || {}, args);
+  if (made.refusal) return failWith(e, made.refusal);
+  const refused = rules.guardCalls(decl.params || {}, made.calls, made.batch, new Date().toISOString());
+  if (refused !== null) return e.json(400, refused);
 
   // Idempotency, as adapter-core: a retried call carrying a key that already
-  // ran is a 409, not a second run. Checked before approval so a replay never
-  // mints a key; checked again inside the run's transaction, where it counts.
+  // ran is a 409, not a second run. Checked before a person is asked; checked
+  // again inside the run's transaction, where it counts.
   const idemKey = header(e, "Idempotency-Key");
-  const idemScope = `op:${name}`;
-  if (idemKey !== "" && idempotencySeen($app.db(), idemScope, idemKey)) return duplicateRequest(e, name);
+  if (idemKey !== "" && idempotencySeen($app.db(), `op:${name}`, idemKey)) return duplicateRequest(e, name);
 
   const code = appCode();
-  if (code.problem !== null) {
-    return fail(e, 500, "operation_failed", `pb/pb_hooks/operations.js could not be loaded: ${code.problem}`);
-  }
+  if (code.problem !== null) return sendReply(e, codeFailure(code));
   const runner = code.runners[name];
   if (typeof runner !== "function") return noRunner(e, name);
-  const manifest = readManifest();
-  const env = { events: code.events, appId: manifest && manifest.id ? String(manifest.id) : "" };
+  const env = runEnv(code);
 
   // Whether it applies to its record now, as the record's screen says: a caller
-  // over any transport gets the one answer. After the replay check, so a repeated
-  // call that already ran is told that; before approval, so nobody is asked to
-  // approve what cannot run.
-  const blocked = blockedHere(e, decl, args, ctx, code);
-  if (blocked !== null) {
-    const why = `"${name}" is not available on this record: ${blocked.why}`;
-    return fail(e, 409, "operation_blocked", why, { operation: name, record: blocked.record });
-  }
-
-  // Approval: a destructive operation needs the key for this exact call, and for
-  // what the app says the call would do now.
-  if (decl.destructive) {
-    let preview = null;
-    if (decl.preview !== undefined) {
-      const problems = rules.appPartProblems(null, decls);
-      if (problems.length > 0) return inconsistentAppPart(e, problems);
-      const target = declaredOperation(decls, decl.preview);
-      const previewer = code.runners[decl.preview];
-      if (typeof previewer !== "function") return noRunner(e, decl.preview);
-      const given = rules.previewArgs(target, args);
-      // Held to its own declaration, as a call of it is.
-      const unfit = rules.validateArgs(target.params || {}, given);
-      if (unfit.length) return argsRefused(e, unfit);
-      const shown = runPreview(previewer, given, ctx, env);
-      // What cannot be previewed is not run: the person would be approving blind.
-      if (shown.thrown) return runnerFailed(e, shown.thrown, `The preview of "${name}" threw`);
-      preview = { operation: decl.preview, result: shown.result };
+  // over any transport gets the one answer. After the replay check, so a
+  // repeated call that already ran is told that; before anyone is asked.
+  for (let i = 0; i < made.calls.length; i++) {
+    const blocked = blockedHere(e, decl, made.calls[i], ctx, code, caller.held);
+    if (blocked !== null) {
+      const why = `"${name}" is not available on this record: ${blocked.why}`;
+      const extra = { operation: name, record: blocked.record };
+      if (made.batch) extra.item = i;
+      return fail(e, 409, "operation_blocked", made.batch ? `Item ${i}: ${why}` : why, extra);
     }
-    const presented = header(e, "X-A2App-Approval") || header(e, "X-LUI-Approval");
-    const refused = judgeApproval(name, args, ctx, presented, preview);
-    if (refused !== null) return fail(e, 428, "approval_required", refused.message, refused.extra);
   }
 
+  if (decl.destructive && isAgent(caller)) return viaApproval(e, decl, decls, args, made, ctx, code, env);
+  return sendReply(e, runCalls(decl, runner, made.calls, made.batch, ctx, env, idemKey));
+}
+
+/** The declared event types and the app id, as a runner's `a2app.trigger` reads them. */
+function runEnv(code) {
+  const manifest = readManifest();
+  return { events: code.events, appId: manifest && manifest.id ? String(manifest.id) : "" };
+}
+
+/**
+ * Run the calls in order, after every check has passed: `{ status, json }`. One
+ * call answers its result; a batch answers every result in order, or stops at
+ * the first that fails and says which item it was and what ran before it.
+ */
+function runCalls(decl, runner, calls, batch, ctx, env, idemKey) {
+  const name = decl.name;
+  const results = [];
+  for (let i = 0; i < calls.length; i++) {
+    const idem = idemKey === "" ? null : { scope: `op:${name}`, key: idemKey, first: i === 0, last: i === calls.length - 1 };
+    const ran = runOne(runner, calls[i], ctx, env, idem);
+    if (ran.duplicate) {
+      return { status: 409, json: envelope("duplicate_request", "This idempotency key already ran this operation.", { operation: name }) };
+    }
+    if (ran.failed) {
+      const reply = runnerFailure(ran.thrown, `Operation "${name}" threw`);
+      if (!batch) return reply;
+      const json = Object.assign({}, reply.json, { message: `Item ${i}: ${reply.json.message}`, operation: name, item: i, results: results });
+      return { status: reply.status, json: json };
+    }
+    results.push(ran.result);
+  }
+  const done = { a2app: true, ok: true, operation: name };
+  if (batch) done.results = results;
+  else done.result = results[0];
+  return { status: 200, json: done };
+}
+
+/**
+ * One run of a runner, in a transaction of its own: `{ result }`, `{ failed,
+ * thrown }` or `{ duplicate }`. With an Idempotency-Key, the first run of a call
+ * checks the key and the last records it, each inside its transaction, so a
+ * call that throws leaves its key unused.
+ */
+function runOne(runner, args, ctx, env, idem) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
   // A JS exception crossing runInTransaction comes back as a Go error and loses
   // its fields, so the runner's own failure is caught inside and carried out.
   let result = null;
   let thrown = null;
+  let failed = false;
   let duplicate = false;
   try {
     $app.runInTransaction((tx) => {
-      if (idemKey !== "") {
-        if (idempotencySeen(tx.db(), idemScope, idemKey)) {
-          duplicate = true;
-          return;
-        }
+      if (idem !== null && idem.first && idempotencySeen(tx.db(), idem.scope, idem.key)) {
+        duplicate = true;
+        return;
+      }
+      if (idem !== null && idem.last) {
         tx.db().newQuery("DELETE FROM _a2app_idempotency WHERE created < {:cutoff}")
           .bind({ cutoff: Date.now() - IDEMPOTENCY_TTL_MS })
           .execute();
-        tx.db().newQuery("INSERT INTO _a2app_idempotency (scope, key, created) VALUES ({:scope}, {:key}, {:now})")
-          .bind({ scope: idemScope, key: idemKey, now: Date.now() })
+        tx.db().newQuery("INSERT OR REPLACE INTO _a2app_idempotency (scope, key, created) VALUES ({:scope}, {:key}, {:now})")
+          .bind({ scope: idem.scope, key: idem.key, now: Date.now() })
           .execute();
       }
       try {
         result = runner(args, ctx, runnerHandle(tx, ctx, env));
       } catch (err) {
         thrown = err;
+        failed = true;
         throw new Error("a2app: rolled back");
       }
     });
   } catch (err) {
-    if (thrown === null) thrown = err;
+    if (!failed) {
+      thrown = err;
+      failed = true;
+    }
   }
-  if (duplicate) return duplicateRequest(e, name);
-  if (thrown !== null) return runnerFailed(e, thrown, `Operation "${name}" threw`);
-  return e.json(200, { a2app: true, ok: true, operation: name, result: rules.plainJson(result) });
+  if (duplicate) return { duplicate: true };
+  if (failed) return { failed: true, thrown: thrown };
+  return { result: rules.plainJson(result) };
+}
+
+/**
+ * What the operation's preview says these calls would do, run as `ctx`:
+ * `{ preview }` (`{ operation, result }`, or null when it names none), or
+ * `{ reply }` to answer instead. What cannot be previewed is not run: the
+ * person would be approving blind.
+ */
+function previewOf(decl, decls, calls, batch, ctx, code, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  if (decl.preview === undefined) return { preview: null };
+  const problems = rules.appPartProblems(null, decls);
+  if (problems.length > 0) return { reply: { status: 500, json: inconsistentBody(problems) } };
+  const target = declaredOperation(decls, decl.preview);
+  const previewer = code.runners[decl.preview];
+  if (typeof previewer !== "function") return { reply: noRunnerReply(decl.preview) };
+  const results = [];
+  for (let i = 0; i < calls.length; i++) {
+    const given = rules.previewArgs(target, calls[i]);
+    // Held to its own declaration, as a call of it is.
+    const unfit = rules.validateArgs(target.params || {}, given);
+    if (unfit.length) return { reply: argsRefusal(unfit) };
+    const shown = runPreview(previewer, given, ctx, env);
+    if ("thrown" in shown) return { reply: runnerFailure(shown.thrown, `The preview of "${decl.name}" threw`) };
+    results.push(shown.result);
+  }
+  return { preview: { operation: decl.preview, result: batch ? results : results[0] } };
 }
 
 /**
@@ -1897,9 +1997,10 @@ function runOperation(e, name) {
  * names no one record is not held to it, and a record the caller cannot see is
  * the runner's to answer. Nor is the app's own page: what a person may press
  * there is the page's to decide. The reason reads the record's values, so only a
- * caller who may read it is told.
+ * caller who may read it is told: `held` is the caller's effective scopes (or
+ * "anonymous"), the agent's own when a person approves its call.
  */
-function blockedHere(e, decl, args, ctx, code) {
+function blockedHere(e, decl, args, ctx, code, held) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   if (!decl.appliesWhen || !decl.entity || ctx.credentialId === "ui" || ctx.credentialId === "session") return null;
   const target = targetParamOf(decl, decl.entity);
@@ -1918,8 +2019,7 @@ function blockedHere(e, decl, args, ctx, code) {
   if (ownerField && isMultiUser() && ctx.role !== "owner" && record.getString(ownerField) !== ctx.principal) return null;
   const values = plainRecord(record, def);
   if (rules.evaluatePredicate(decl.appliesWhen, values, def)) return null;
-  const held = resolve(e, false, accessEnv()).held || [];
-  const readable = held === "anonymous" || held.indexOf(`data:${decl.entity}:read`) !== -1;
+  const readable = held === "anonymous" || (Array.isArray(held) && held.indexOf(`data:${decl.entity}:read`) !== -1);
   return { record: id, why: readable ? rules.explainPredicate(decl.appliesWhen, values, def) : "its condition does not hold" };
 }
 
@@ -1958,8 +2058,8 @@ function runnerHandle(tx, ctx, env) {
 /**
  * Run the operation a destructive one names as its preview, as the caller, so it
  * shows what this caller's call would do. It needs no scope or approval of its
- * own, and no idempotency key applies: it is part of asking. Its transaction is
- * always rolled back, because nobody has approved anything yet.
+ * own, and no idempotency key applies: it is part of asking, and of approving.
+ * Its transaction is always rolled back: a preview changes nothing.
  *
  * `{ result }` as plain JSON, or `{ thrown }`.
  */
@@ -1981,50 +2081,319 @@ function runPreview(runner, args, ctx, env) {
   return outcome;
 }
 
-/**
- * Judge one destructive call: null to run it, or the refusal to send.
+/* ------------------------------------------------------------- approvals */
+
+/*
+ * A person's approval (spec/v0_2/approvals.md). An agent's call to a destructive
+ * operation does not run: it opens a request, and a person decides it on the
+ * app's account page. Approving runs the call, as the agent that asked, with the
+ * arguments the person saw. The agent collects the outcome by making the same
+ * call again. Nothing the agent holds can approve anything: there is no key.
  *
- * Every refusal carries a key that works, issued to this caller: one that did
- * not would send a caller that retries with it round for ever. A key that is
- * presented is spent, whether it runs the call or not, and one read-modify-write
- * does both, so of two calls presenting it at once only one is run.
+ * Requests are rows of `_a2app_approval_requests` in data.db, one JSON body per
+ * request id, so they survive a restart. The rules of a request (`newApproval`,
+ * `openApproval`, `approvalGone`, `approvalWire`) are in _a2app_rules.js.
  */
-function judgeApproval(name, args, ctx, presented, preview) {
-  const rules = require(`${__hooks}/_a2app_rules.js`);
-  const call = $security.sha256(rules.approvalText(name, args, null));
-  const key = preview === null ? call : $security.sha256(rules.approvalText(name, args, preview));
-  const nowMs = Date.now();
-  let reason = null;
-  $app.runInTransaction((tx) => {
-    const db = tx.db();
-    db.newQuery("DELETE FROM _a2app_approvals WHERE expires < {:now}").bind({ now: nowMs }).execute();
-    const held = presented !== "" && deleteRow(db, "_a2app_approvals", rules.approvalEntry(ctx, call, presented)) === 1;
-    reason = rules.approvalReason(presented, key, held);
-    if (reason === null) return;
-    db.newQuery("INSERT OR REPLACE INTO _a2app_approvals (key, expires) VALUES ({:key}, {:expires})")
-      .bind({ key: rules.approvalEntry(ctx, call, key), expires: nowMs + rules.QUEUE.APPROVAL_TTL_MS })
-      .execute();
-  });
-  return reason === null ? null : rules.approvalRefusal(name, reason, key, preview);
+
+const APPROVALS = "_a2app_approval_requests";
+/** How long one decision holds a request while it runs the call. Of two people
+ *  deciding at once, the second is told it is being decided; a claim left by a
+ *  run that never finished lapses after this. */
+const APPROVAL_CLAIM_MS = 5 * 60 * 1000;
+
+function approvalRows(db) {
+  return allRows(db, APPROVALS).map((r) => r.body);
 }
 
-function argsRefused(e, violations) {
+/** Drop the requests nobody can use any more. */
+function pruneApprovals() {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const db = $app.db();
+  const nowMs = Date.now();
+  const all = approvalRows(db);
+  for (let i = 0; i < all.length; i++) if (rules.approvalGone(all[i], nowMs)) deleteRow(db, APPROVALS, all[i].id);
+}
+
+/** Where a person decides a request: the account page, at its public origin. */
+function approvalUrl(e, id) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  return `${publicLink(e)}${rules.AUTH.ACCOUNT_URL}#approval=${encodeURIComponent(id)}`;
+}
+
+function claimLive(row) {
+  return typeof row.claimedAt === "string" && Date.parse(row.claimedAt) + APPROVAL_CLAIM_MS > Date.now();
+}
+
+/**
+ * A destructive call by an agent's issued credential: collect what a person
+ * decided, or open (or find) the request they decide. Every path ends in a
+ * reply. The reference adapter's `viaApproval`, on this adapter's tables.
+ */
+function viaApproval(e, decl, decls, args, made, ctx, code, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const name = decl.name;
+  pruneApprovals();
+  const call = $security.sha256(rules.callText(name, args));
+  const open = rules.openApproval(approvalRows($app.db()), ctx, call);
+  let row = open !== null && open.status === "pending" ? open : null;
+  if (open !== null && open.status !== "pending") {
+    // A person decided (or what the call would do changed): the outcome is the
+    // agent's, once. Read and marked in one transaction, so it is handed out once.
+    let taken = null;
+    $app.runInTransaction((tx) => {
+      const current = rowBody(tx.db(), APPROVALS, open.id);
+      if (current === null || current.collected) return;
+      current.collected = true;
+      putRowBody(tx.db(), APPROVALS, current.id, current);
+      taken = current;
+    });
+    if (taken !== null && taken.status !== "changed") return collected(e, name, taken, made.batch);
+  }
+  if (row === null) {
+    const shown = previewOf(decl, decls, made.calls, made.batch, ctx, code, env);
+    if (shown.reply) return sendReply(e, shown.reply);
+    $app.runInTransaction((tx) => {
+      // Of two calls at once, the second finds the request the first opened.
+      const again = rules.openApproval(approvalRows(tx.db()), ctx, call);
+      if (again !== null && again.status === "pending") {
+        row = again;
+        return;
+      }
+      const id = `apr_${$security.randomStringWithAlphabet(24, "0123456789abcdef")}`;
+      row = rules.newApproval({ id: id, operation: name, args: args, call: call, ctx: ctx, preview: shown.preview }, Date.now());
+      putRowBody(tx.db(), APPROVALS, row.id, row);
+    });
+  }
+  const url = approvalUrl(e, row.id);
+  const wire = rules.approvalWire(row, url);
+  const extra = { operation: name, approval: { id: row.id, status: row.status, url: url, expiresAt: row.expiresAt } };
+  ["preview", "previewOperation", "previewOmitted"].forEach((k) => {
+    if (wire[k] !== undefined) extra[k] = wire[k];
+  });
+  return fail(e, 428, "approval_required", rules.approvalMessage(name, url), extra);
+}
+
+/** What the agent is told when it collects a decided request. */
+function collected(e, name, row, batch) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const approval = rules.approvalWire(row, approvalUrl(e, row.id));
+  if (row.status === "done") {
+    const body = { a2app: true, ok: true, operation: name, approval: approval };
+    const result = row.result === undefined ? null : row.result;
+    if (batch) body.results = result;
+    else body.result = result;
+    return e.json(200, body);
+  }
+  if (row.status === "declined") {
+    return fail(e, 403, "approval_declined", `${row.decidedBy || "A person"} declined "${name}". It did not run.`, { operation: name, approval: approval });
+  }
+  const failure = row.error || { status: 500, code: "operation_failed", message: `"${name}" failed.` };
+  return fail(e, failure.status, failure.code, failure.message, Object.assign({}, failure.extra || {}, { operation: name, approval: approval }));
+}
+
+/**
+ * Approval requests:
+ *
+ *   GET  /api/_a2app/approvals[?status=]   a person: every request; an agent: its own
+ *   GET  /api/_a2app/approvals/{id}        one request
+ *   POST /api/_a2app/approvals/{id}        a person decides: {"approve": true|false}
+ *
+ * A person is the app's View on a single-user app, a signed-in person on a
+ * multi-user one, or the admin credential (`.agent-token`, what the host's tools
+ * use). An issued agent credential sees its own requests and decides none.
+ * `id` is null for the list.
+ */
+function approvals(e, id) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  pruneApprovals();
+  const method = String(e.request.method || "GET").toUpperCase();
+  const caller = callerOf(e, method !== "GET");
+  if (caller === null) return;
+  if (caller.ctx.credentialId === "anonymous") {
+    return failWith(e, unauthenticated(e, isMultiUser(), "Approvals are decided by a person, signed in to the app."));
+  }
+  const agent = isAgent(caller);
+  const owner = !agent && caller.ctx.role === "owner";
+  const sees = (row) => (agent ? row.credentialId === caller.ctx.credentialId : owner || row.principal === caller.ctx.principal);
+
+  if (id === null) {
+    if (method !== "GET") return fail(e, 405, "method_not_allowed", "GET lists approval requests.");
+    const status = queryParam(e, "status");
+    const rows = approvalRows($app.db())
+      .filter((row) => sees(row) && (status === "" || row.status === status))
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return e.json(200, { a2app: true, approvals: rows.map((row) => rules.approvalWire(row, approvalUrl(e, row.id))) });
+  }
+
+  const row = rowBody($app.db(), APPROVALS, id);
+  if (row === null || !sees(row)) return fail(e, 404, "approval_not_found", `No approval request "${id}".`);
+  if (method === "GET") return e.json(200, { a2app: true, approval: rules.approvalWire(row, approvalUrl(e, row.id)) });
+  if (agent) {
+    return fail(e, 403, "not_a_person", "A person decides an approval request, on the app's account page. An agent's credential cannot.", {
+      url: approvalUrl(e, row.id),
+    });
+  }
+  if (row.status !== "pending" || claimLive(row)) return decidedAlready(e, row);
+  const body = bodyOf(e);
+  if (typeof body.approve !== "boolean") return fail(e, 400, "usage", 'Decide with {"approve": true} or {"approve": false}.');
+  const info = principalInfo(caller.ctx.principal);
+  return decide(e, row.id, body.approve, info ? info.name : caller.ctx.principal);
+}
+
+/** A request that is not this person's to decide now: decided, or being decided. */
+function decidedAlready(e, row) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const said = row.status === "pending" ? "This request is being decided now." : `This request was decided already: ${row.status}.`;
+  return fail(e, 409, "approval_decided", said, { approval: rules.approvalWire(row, approvalUrl(e, row.id)) });
+}
+
+/**
+ * Decide a pending request: decline it, or run the call as the agent that
+ * asked. The decision claims the request first, in a transaction, so of two
+ * people deciding at once only one decides.
+ */
+function decide(e, id, approve, by) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const at = new Date().toISOString();
+  let claimed = null;
+  let taken = null;
+  $app.runInTransaction((tx) => {
+    const current = rowBody(tx.db(), APPROVALS, id);
+    if (current === null) return;
+    if (current.status !== "pending" || claimLive(current)) {
+      taken = current;
+      return;
+    }
+    current.claimedAt = at;
+    putRowBody(tx.db(), APPROVALS, id, current);
+    claimed = current;
+  });
+  if (taken !== null) return decidedAlready(e, taken);
+  if (claimed === null) return fail(e, 404, "approval_not_found", `No approval request "${id}".`);
+
+  const decided = Object.assign({}, claimed, { decidedAt: at, decidedBy: by });
+  delete decided.claimedAt;
+  let next = null;
+  try {
+    next = approve ? approvedOutcome(e, decided) : Object.assign({}, decided, { status: "declined" });
+  } finally {
+    // Settled, or given back for someone to decide again when running it broke.
+    const settled = next;
+    $app.runInTransaction((tx) => {
+      const current = rowBody(tx.db(), APPROVALS, id);
+      if (current === null) return;
+      if (settled !== null) putRowBody(tx.db(), APPROVALS, id, settled);
+      else if (current.status === "pending") {
+        delete current.claimedAt;
+        putRowBody(tx.db(), APPROVALS, id, current);
+      }
+    });
+  }
+  return e.json(200, { a2app: true, approval: rules.approvalWire(next, approvalUrl(e, id)) });
+}
+
+/**
+ * What approving a request comes to: `done` with its result, `failed` with its
+ * error, or `changed` with what the call would do now (and nothing ran). The
+ * call runs as the agent that asked, with what that agent holds now, after the
+ * checks it would have met then: its credential still good and still holding
+ * the operation, the arguments still valid, the record still open to it, and
+ * the preview still what the person saw.
+ */
+function approvedOutcome(e, row) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const failed = (reply) => failedRequest(row, reply);
+  const refused = (status, code, message, extra) => failed({ status: status, json: envelope(code, message, extra) });
+  const db = $app.db();
+
+  const grant = grantById(db, row.credentialId);
+  if (grant === null || rules.grantRefusal(grant, grant.task === null ? null : loadTask(db, grant.task), Date.now()) !== null) {
+    return refused(401, "credential_revoked", "The agent's credential ended before the approval: nothing ran. The agent can ask again.");
+  }
+  const env = accessEnv();
+  const code = env.code;
+  if (code.problem !== null) return failed(codeFailure(code));
+  const info = principalInfo(row.principal);
+  const allowed = permissions(info, env);
+  const held = allowed === null ? [] : rules.intersectScopes(rules.expandScopes(grant.scopes, env.declared), allowed);
+  if (held.indexOf(`op:${row.operation}`) === -1) {
+    return refused(403, "insufficient_scope", `The agent no longer holds op:${row.operation}: nothing ran.`);
+  }
+  const decls = readDeclaredOperations();
+  const decl = declaredOperation(decls, row.operation);
+  if (!decl) return refused(404, "unknown_operation", `The app no longer has "${row.operation}": nothing ran.`);
+  const runner = code.runners[row.operation];
+  if (typeof runner !== "function") return failed(noRunnerReply(row.operation));
+
+  const ctx = callCtx(row.credentialId, row.agentName, info);
+  const made = rules.callsOf(decl.params || {}, row.args);
+  if (made.refusal) return refused(made.refusal.status, made.refusal.code, made.refusal.message, made.refusal.extra);
+  const unfit = rules.guardCalls(decl.params || {}, made.calls, made.batch, new Date().toISOString());
+  if (unfit !== null) return failed({ status: 400, json: unfit });
+  for (let i = 0; i < made.calls.length; i++) {
+    const blocked = blockedHere(e, decl, made.calls[i], ctx, code, held);
+    if (blocked !== null) {
+      return refused(409, "operation_blocked", `"${row.operation}" is not available on this record: ${blocked.why}`, { record: blocked.record });
+    }
+  }
+  const env2 = runEnv(code);
+  if (row.preview !== null && row.preview !== undefined) {
+    const now = previewOf(decl, decls, made.calls, made.batch, ctx, code, env2);
+    if (now.reply) return failed(now.reply);
+    if (now.preview === null || rules.canonicalize(now.preview.result) !== rules.canonicalize(row.preview.result)) {
+      return Object.assign({}, row, { status: "changed", preview: now.preview });
+    }
+  }
+  const reply = runCalls(decl, runner, made.calls, made.batch, ctx, env2, "");
+  if (reply.status >= 300) return failed(reply);
+  return Object.assign({}, row, { status: "done", result: made.batch ? reply.json.results : reply.json.result });
+}
+
+/** A request that failed with this reply: its error, as the agent will be told it. */
+function failedRequest(row, reply) {
+  const extra = {};
+  for (const k in reply.json) if (["a2app", "ok", "code", "message"].indexOf(k) === -1) extra[k] = reply.json[k];
+  return Object.assign({}, row, {
+    status: "failed",
+    error: { status: reply.status, code: String(reply.json.code), message: String(reply.json.message), extra: extra },
+  });
+}
+
+/* ------------------------------------------------------------- replies */
+
+/** Write a `{ status, json }` reply. */
+function sendReply(e, reply) {
+  return e.json(reply.status, reply.json);
+}
+
+function codeFailure(code) {
+  return { status: 500, json: envelope("operation_failed", `pb/pb_hooks/operations.js could not be loaded: ${code.problem}`) };
+}
+
+function argsRefusal(violations) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   const first = violations[0];
-  return e.json(400, {
-    a2app: true, ok: false, code: first.code, field: first.field, expected: first.expected, got: first.got,
-    message: rules.describeViolation(first, new Date().toISOString()), violations: violations,
-  });
+  return {
+    status: 400,
+    json: {
+      a2app: true, ok: false, code: first.code, field: first.field, expected: first.expected, got: first.got,
+      message: rules.describeViolation(first, new Date().toISOString()), violations: violations,
+    },
+  };
+}
+
+function noRunnerReply(name) {
+  return { status: 501, json: envelope("not_implemented", `This app declares "${name}" but implements no operation runner.`) };
 }
 
 function noRunner(e, name) {
-  return fail(e, 501, "not_implemented", `This app declares "${name}" but implements no operation runner.`);
+  return sendReply(e, noRunnerReply(name));
 }
 
-/** A runner's own refusal, or the error it threw. */
-function runnerFailed(e, thrown, what) {
-  if (thrown && thrown.a2appOperationError) return fail(e, thrown.status, thrown.code, thrown.message, thrown.extra);
-  return fail(e, 500, "operation_failed", `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`);
+/** A runner's own refusal, or the error it threw, as `{ status, json }`. */
+function runnerFailure(thrown, what) {
+  if (thrown && thrown.a2appOperationError) return { status: thrown.status, json: envelope(thrown.code, thrown.message, thrown.extra) };
+  return { status: 500, json: envelope("operation_failed", `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`) };
 }
 
 /** How long an Idempotency-Key is remembered. A retry comes within seconds; a
@@ -2180,7 +2549,8 @@ function operationMethod(e) {
  * same question `authorize` asks: the credential, its person, until when, and
  * its effective scopes. An anonymous read on a single-user app was never
  * scope-checked, so it reports what it may actually do there: read, and run
- * read-only operations.
+ * read-only operations. Every scope the app declares is written `*`: a narrower
+ * reach is listed in full, since what is missing is the point.
  */
 function whoami(e) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
@@ -2202,7 +2572,7 @@ function whoami(e) {
     principalName: info ? info.name : null,
     role: caller.ctx.role,
     expiresAt: caller.grant ? caller.grant.expiresAt : null,
-    scopes: scopes.slice().sort(),
+    scopes: env.declared.every((scope) => scopes.indexOf(scope) !== -1) ? ["*"] : scopes.slice().sort(),
     limited: isLimited(caller, env),
   });
 }
@@ -2912,7 +3282,7 @@ function updateScript(e) {
 module.exports = {
   identity: identity, describe: describe, guard: guard, deleteGuard: deleteGuard, keyedWrite: keyedWrite,
   nativeGate: nativeGate,
-  ensureStore: ensureStore, runOperation: runOperation, trigger: trigger,
+  ensureStore: ensureStore, runOperation: runOperation, approvals: approvals, trigger: trigger,
   listTasks: listTasks, getTask: getTask, taskAction: taskAction,
   listEvents: listEvents, context: context, operationMethod: operationMethod,
   whoami: whoami, mcp: mcp,

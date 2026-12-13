@@ -17,10 +17,11 @@
 //!
 //! An agent reaches the app over HTTP, through the CLI, or over MCP
 //! (spec/v0_2/transports.md): one tool call is one request through `dispatch`,
-//! so no rule is written twice. A destructive call runs once its exact form, and
-//! what it would do, has been approved (spec/v0_2/approvals.md). Parity oracle:
-//! adapter-core's mcp.ts and approval.ts, and @a2app/rules' transports.ts and
-//! preview.ts.
+//! so no rule is written twice. An agent's destructive call waits for a person:
+//! it opens an approval request, a person decides it on the account page, and
+//! the agent's same call collects the outcome (spec/v0_2/approvals.md). Parity
+//! oracle: adapter-core's mcp.ts and approval.ts, and @a2app/rules'
+//! transports.ts and preview.ts.
 //!
 //! The pure validation rules below MUST match `@a2app/rules`
 //! (adapters/rules/src) so a Rust app and a Node app reject identical payloads
@@ -35,8 +36,8 @@
 //! Everything is plumbed as owned `serde_json::Value`s with `preserve_order`:
 //! an object keeps its keys in arrival order, as a JavaScript object does, so a
 //! body's violations come back in body order and entities in declaration
-//! order. Where a key order must not matter (the fingerprint, the approval
-//! key, dedup keys) `stable_json` sorts explicitly.
+//! order. Where a key order must not matter (the fingerprint, a call's
+//! fingerprint, dedup keys) `stable_json` sorts explicitly.
 
 // The port is kept whole — every error code, and the app->agent trigger — even
 // where this starter does not exercise a corner yet; dead-code warnings on a
@@ -83,6 +84,14 @@ pub const ERR_NOT_STORED: &str = "not_stored";
 pub const ERR_DUPLICATE_REQUEST: &str = "duplicate_request";
 pub const ERR_OPERATION_BLOCKED: &str = "operation_blocked";
 pub const ERR_APPROVAL_REQUIRED: &str = "approval_required";
+// A person declined the call (spec/v0_2/approvals.md).
+pub const ERR_APPROVAL_DECLINED: &str = "approval_declined";
+// What the call would do changed before a person approved it; nothing ran.
+pub const ERR_APPROVAL_CHANGED: &str = "approval_changed";
+// No approval request with that id, or not one this caller may see.
+pub const ERR_APPROVAL_NOT_FOUND: &str = "approval_not_found";
+// The request was decided already.
+pub const ERR_APPROVAL_DECIDED: &str = "approval_decided";
 pub const ERR_INSUFFICIENT_SCOPE: &str = "insufficient_scope";
 pub const ERR_AMBIGUOUS_REF: &str = "ambiguous_ref";
 pub const ERR_INVALID_EVENT: &str = "invalid_event";
@@ -131,11 +140,10 @@ const TERMINAL_TASK: [&str; 3] = ["completed", "failed", "canceled"];
 const OPEN_TASK: [&str; 3] = ["submitted", "working", "input-required"];
 
 /// Adapter state that outlives a request, with adapter-core's bounds: an
-/// idempotency key holds for at least a day, an approval key for ten minutes,
-/// and the event log and the audit log are rings of the newest 5000 rows. An
-/// event's `seq` keeps counting across a prune, so a saved cursor stays good.
+/// idempotency key holds for at least a day, and the event log and the audit
+/// log are rings of the newest 5000 rows. An event's `seq` keeps counting across
+/// a prune, so a saved cursor stays good.
 const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-const APPROVAL_TTL_MS: i64 = 10 * 60 * 1000;
 const EVENT_RETENTION: i64 = 5000;
 const AUDIT_RETENTION: i64 = 5000;
 
@@ -145,7 +153,19 @@ const VIEWER_TTL_MS: i64 = 60_000;
 const VIEWER_CAP: usize = 1_000;
 const VIEWER_ID_MAX: usize = 64;
 
-pub const DESCRIBE_BUDGET_CHARS: usize = 2000;
+/// The most one describe level may hold, in characters (UTF-16 code units of
+/// its compact JSON): @a2app/rules' `DESCRIBE_BUDGET_CHARS`. The manual and
+/// `?all=true` are exempt.
+pub const DESCRIBE_BUDGET_CHARS: usize = 5000;
+
+/// The describe path of the app's manual (A2APP-SPEC 3.7). No module may have
+/// this name: `describe/manual` is the manual on every transport.
+pub const MANUAL_PATH: &str = "manual";
+
+/// The most the manual level shows, in characters (UTF-16 code units):
+/// @a2app/rules' `MANUAL_BUDGET_CHARS`. A longer manual is cut at a section
+/// heading, and `describe/manual?all=true` answers it whole.
+pub const MANUAL_BUDGET_CHARS: usize = 12000;
 
 /// A miss inside the adapter's own namespaces names the routes that answer.
 const UNKNOWN_ROUTE_MESSAGE: &str =
@@ -560,8 +580,8 @@ pub fn js_json(value: &Value) -> String {
 
 /// JSON with object keys sorted (by UTF-16 code unit) at every depth, so two
 /// equal values that differ only in key order serialize identically. For the
-/// JSON value subset A2App carries this IS RFC 8785 (JCS): the approval key and
-/// the dedup key are hashed over it, so they match adapter-core's exactly.
+/// JSON value subset A2App carries this IS RFC 8785 (JCS): a call's fingerprint
+/// and the dedup key are hashed over it, so they match adapter-core's exactly.
 pub fn stable_json(value: &Value) -> String {
     let mut out = String::new();
     write_json(value, true, &mut out);
@@ -1895,13 +1915,14 @@ fn storage_failed<T>(e: rusqlite::Error) -> T {
 ///
 /// Everything else the adapter keeps is durable too, as adapter-core's file
 /// store keeps it: a restart is exactly when a retried write arrives, a saved
-/// event cursor is read, an approved destructive call is replayed, or a task's
-/// agent comes back with its credential. Idempotency keys (24 h), approvals
-/// (10 min), tasks and their dedup keys, the event log (newest 5000, `seq`
-/// counting on) and the audit log (newest 5000) live beside the records, as do
-/// credentials, accounts, sessions, invites and device codes (the
-/// `adapter_state` table). They are adapter state, never records — no record
-/// route reaches them, and a runner's `Store` methods cannot.
+/// event cursor is read, a person decides a request an agent opened before it,
+/// or a task's agent comes back with its credential. Idempotency keys (24 h),
+/// approval requests (24 h to decide, 24 h to collect), tasks and their dedup
+/// keys, the event log (newest 5000, `seq` counting on) and the audit log
+/// (newest 5000) live beside the records, as do credentials, accounts,
+/// sessions, invites and device codes (the `adapter_state` table). They are
+/// adapter state, never records: no record route reaches them, and a runner's
+/// `Store` methods cannot.
 ///
 /// Writes are durable when the call returns — there is no separate persist()
 /// step. A record read from this store is a COPY: mutate it, then
@@ -2222,11 +2243,9 @@ impl Store {
         }
     }
 
-    // idempotency / approvals -------------------------------------------------
+    // idempotency -------------------------------------------------------------
     // An idempotency key is scoped (`<entity>` for a create, `<entity>#<id>` for
-    // an update, `op:<name>` for an operation) and holds for 24 hours. An
-    // approval key, kept under its caller and its call (see `approval_entry`),
-    // holds for 10 minutes and is consumed by its one use.
+    // an update, `op:<name>` for an operation) and holds for 24 hours.
 
     fn idem_get(&mut self, scope: &str, key: &str) -> Option<String> {
         let found: Option<(String, i64)> = match &self.backend {
@@ -2271,24 +2290,6 @@ impl Store {
                     .unwrap_or_else(storage_failed);
             }
         }
-    }
-
-    fn approval_issue(&mut self, key: &str) {
-        let now = epoch_ms_now();
-        // An expired key can never be consumed: drop those as new ones come.
-        for (old, approval) in self.rows("approvals") {
-            if get(&approval, "expiresAt").as_i64().map_or(true, |expires| expires < now) {
-                self.delete_row("approvals", &old);
-            }
-        }
-        self.put_row("approvals", key, &json!({ "expiresAt": now + APPROVAL_TTL_MS }));
-    }
-
-    /// Spend an approval key: true only for one issued, unspent and unexpired.
-    fn approval_consume(&mut self, key: &str) -> bool {
-        let Some(approval) = self.row("approvals", key) else { return false };
-        self.delete_row("approvals", key);
-        get(&approval, "expiresAt").as_i64().map_or(false, |expires| expires >= epoch_ms_now())
     }
 
     // events ----------------------------------------------------------------------
@@ -2652,53 +2653,56 @@ pub fn references_to(entity_defs: &Value, store: &Store, entity: &str, rec_id: &
 
 // ----------------------------------------------------------------- adapter
 
-/// The content-addressed key that approves one exact destructive call: the hex
-/// SHA-256 of the RFC 8785 serialization of `{"operation", "args"}` —
-/// adapter-core's `approvalKey`, so a key means the same call on every stack.
-/// Approving one call approves no argument variant.
-pub fn approval_key(name: &str, args: &Value) -> String {
+/// The fingerprint of one exact operation call: the hex SHA-256 of the RFC 8785
+/// serialization of `{"operation", "args"}`, adapter-core's `callFingerprint`,
+/// so it means the same call on every stack. An approval request is found by
+/// it, so asking again for the same call finds the request already open, and
+/// approving one call approves no argument variant. It is never a credential: a
+/// person's decision is what runs the call.
+pub fn call_fingerprint(name: &str, args: &Value) -> String {
     hash_secret(&stable_json(&json!({ "operation": name, "args": args })))
 }
 
 /* ---------------------------------------------------------------- approvals
  *
- * Asking for approval (spec/v0_2/approvals.md; oracle: adapter-core approval.ts).
+ * A person's approval (A2APP-SPEC 7, spec/v0_2/approvals.md; oracle:
+ * adapter-core approval.ts).
  *
- * A destructive call is refused once, with a key, and runs when the key comes
- * back. The key says what was approved: the operation, its arguments, and — when
- * the operation names a preview — what the app said the call would do. So an
- * approval ends when the thing it would do changes, and not when anything else
- * does.
+ * An agent's call to a destructive operation does not run: it opens a request,
+ * and a person decides it on the app's account page (or wherever the harness
+ * shows that page). Approving runs the call, as the agent that asked, with the
+ * arguments the person saw. The agent collects the outcome by making the same
+ * call again. Nothing the agent holds can approve anything: there is no key.
+ *
+ * A request is found again by the caller and the call's fingerprint, so asking
+ * twice for the same thing opens one request, and an agent that makes the call
+ * again while the person has not decided is told the same link.
+ *
+ * A request is one row of the `approvals` table: `{id, operation, args, call,
+ * credentialId, principal, agentName, role, preview, status, createdAt,
+ * expiresAt, decidedAt, decidedBy, collected}`, plus `result` once it ran and
+ * `error` once it failed. `status` is `pending` (waiting for a person), `done`
+ * (approved, ran, and has its result), `failed` (approved, and the call
+ * failed), `declined` (a person said no) or `changed` (what the call would do
+ * changed before it was approved: nothing ran). `preview` is `{operation,
+ * result}`, or null when the operation names none.
  */
 
-/// What an operation's preview answered.
-struct Preview {
-    operation: String,
-    result: Value,
-}
+/// How long a person has to decide.
+pub const APPROVAL_PENDING_MS: i64 = 24 * 60 * 60 * 1000;
+/// How long a decided request waits for the agent to collect it.
+pub const APPROVAL_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Why a destructive call was not run, as a sentence. `reason` is `asked` (no
-/// key was presented), `changed` (what it would do is not what was approved),
-/// `spent` (the key expired, was used, or was issued to another caller) or
-/// `mismatch` (the key is for another call).
-fn approval_message(reason: &str, operation: &str, previewed: bool) -> String {
-    match reason {
-        "changed" => "What this call would do has changed since it was approved. Nothing was run: \
-                      see `preview`, and ask again."
-            .to_string(),
-        "spent" => "This approval key expired, was already used, or was issued to another caller. \
-                    Nothing was run: ask again."
-            .to_string(),
-        "mismatch" => "Approval key does not match this exact call. Nothing was run: ask again.".to_string(),
-        _ => {
-            let shown = if previewed { " What it would do is in `preview`." } else { "" };
-            format!("Operation \"{operation}\" is destructive and requires approval.{shown}")
-        }
-    }
+/// What an agent is told when its call waits for a person.
+fn approval_message(operation: &str, url: &str) -> String {
+    format!(
+        "\"{operation}\" needs a person's approval before it runs. Send the person this link to approve it: {url} \
+         Once they approve, it runs: make the same call again to get its result."
+    )
 }
 
 /// A preview cut to `budget` characters, with how many entries were left out.
-/// The key always covers the whole of it: what is cut is only what is shown.
+/// The request covers the whole of it: what is cut is only what is shown.
 fn fit_preview(result: &Value, budget: usize) -> (Value, usize) {
     let size = |v: &Value| js_len(&js_json(v));
     if size(result) <= budget {
@@ -2739,54 +2743,100 @@ fn fit_preview(result: &Value, budget: usize) -> (Value, usize) {
     }
 }
 
-/// The name an approval key is kept under: issued to the caller that asked, for
-/// this call (`plain`, its content-addressed key). Another caller's key, or the
-/// same caller's key for another call, is not in the table under this name.
-fn approval_entry(ctx: &Value, plain: &str, key: &str) -> String {
-    format!("{}|{}|{plain}|{key}", get_str(ctx, "credentialId"), get_str(ctx, "principal"))
+/// Drop requests nobody can use any more: undecided past their time, or decided
+/// and either collected or kept long enough for the agent to collect. A row
+/// whose time cannot be read is one nobody can use either.
+fn prune_approvals(store: &mut Store, now: i64) {
+    for (id, row) in store.rows("approvals") {
+        let gone = if get_str(&row, "status") == "pending" {
+            get(&row, "expiresAt").as_str().and_then(iso_epoch_ms).map_or(true, |expires| expires <= now)
+        } else {
+            let since = get(&row, "decidedAt").as_str().or_else(|| get(&row, "createdAt").as_str());
+            truthy(get(&row, "collected")) || since.and_then(iso_epoch_ms).map_or(true, |at| at + APPROVAL_KEPT_MS <= now)
+        };
+        if gone {
+            store.delete_row("approvals", &id);
+        }
+    }
 }
 
-/// Judge one destructive call: None to run it, or the refusal to send — its
-/// message, and the fields it adds.
-///
-/// Every refusal carries a key that works, issued to this caller: one that did
-/// not would send a caller that retries with it round for ever.
-fn judge_approval(
+/// This caller's request for this call that the agent has not collected yet.
+fn open_approval(store: &Store, ctx: &Value, call: &str) -> Option<Value> {
+    store.rows("approvals").into_iter().map(|(_, row)| row).find(|row| {
+        !truthy(get(row, "collected"))
+            && get_str(row, "call") == call
+            && get(row, "credentialId") == get(ctx, "credentialId")
+            && get(row, "principal") == get(ctx, "principal")
+    })
+}
+
+/// Open a request for this call, as this caller.
+fn ask_approval(
     store: &mut Store,
     operation: &str,
     args: &Value,
+    call: &str,
     ctx: &Value,
-    presented: Option<&str>,
-    preview: Option<&Preview>,
-) -> Option<(String, Vec<(&'static str, Value)>)> {
-    let plain = approval_key(operation, args);
-    let key = match preview {
-        None => plain.clone(),
-        Some(p) => hash_secret(&stable_json(&json!({ "operation": operation, "args": args, "preview": p.result }))),
-    };
+    preview: Option<Value>,
+    now: i64,
+) -> Value {
+    let row = json!({
+        "id": format!("apr_{}", random_hex(12)),
+        "operation": operation,
+        "args": args,
+        "call": call,
+        "credentialId": get(ctx, "credentialId"),
+        "principal": get(ctx, "principal"),
+        "agentName": get(ctx, "agentName"),
+        "role": get(ctx, "role"),
+        "preview": preview,
+        "status": "pending",
+        "createdAt": iso_of_ms(now),
+        "expiresAt": iso_of_ms(now + APPROVAL_PENDING_MS),
+        "decidedAt": null,
+        "decidedBy": null,
+        "collected": false,
+    });
+    store.put_row("approvals", get_str(&row, "id"), &row);
+    row
+}
 
-    let mut reason = "asked";
-    if let Some(presented) = presented {
-        let held = store.approval_consume(&approval_entry(ctx, &plain, presented));
-        reason = match (held, presented == key) {
-            (true, true) => return None,
-            (true, false) => "changed",
-            (false, true) => "spent",
-            (false, false) => "mismatch",
-        };
-    }
-    store.approval_issue(&approval_entry(ctx, &plain, &key));
-
-    let mut extra = vec![("approvalKey", json!(key)), ("reason", json!(reason))];
-    if let Some(p) = preview {
-        let (shown, omitted) = fit_preview(&p.result, DESCRIBE_BUDGET_CHARS);
-        extra.push(("preview", shown));
-        extra.push(("previewOperation", json!(p.operation)));
+/// A request as the wire shows it. `url` is where a person decides it. The
+/// arguments and the preview are what the person is shown, so they are what is
+/// listed; the result and error are there once it ran.
+fn approval_wire(row: &Value, url: &str) -> Value {
+    let mut out = json!({
+        "id": get(row, "id"),
+        "status": get(row, "status"),
+        "url": url,
+        "operation": get(row, "operation"),
+        "args": get(row, "args"),
+        "agentName": get(row, "agentName"),
+        "principal": get(row, "principal"),
+        "createdAt": get(row, "createdAt"),
+        "expiresAt": get(row, "expiresAt"),
+    });
+    let preview = get(row, "preview");
+    if !preview.is_null() {
+        let (shown, omitted) = fit_preview(get(preview, "result"), DESCRIBE_BUDGET_CHARS);
+        out["preview"] = shown;
+        out["previewOperation"] = get(preview, "operation").clone();
         if omitted > 0 {
-            extra.push(("previewOmitted", json!(omitted)));
+            out["previewOmitted"] = json!(omitted);
         }
     }
-    Some((approval_message(reason, operation, preview.is_some()), extra))
+    for key in ["decidedAt", "decidedBy"] {
+        if !get(row, key).is_null() {
+            out[key] = get(row, key).clone();
+        }
+    }
+    if get_str(row, "status") == "done" {
+        out["result"] = get(row, "result").clone();
+    }
+    if let Some(error) = row.get("error") {
+        out["error"] = error.clone();
+    }
+    out
 }
 
 /// Every problem with the previews these operations name, as `<operation>: …`.
@@ -2930,10 +2980,10 @@ fn mcp_tools() -> &'static [McpTool] {
         vec![
             McpTool {
                 name: "describe",
-                description: "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, \
-                              operations) and `module/entity/id` (what that record allows now). `next` names the \
-                              moves from here. The other tools take an entity or operation by its own name, without \
-                              the path.",
+                description: "One level of the app. No path: its modules. `manual`: the app's manual, read first. \
+                              `module`: entities, and operations with their parameters. `module/operation`: one in \
+                              full. `module/entity`: fields, operations. `module/entity/id`: what that record allows \
+                              now. `next` names the moves. Other tools take an entity or operation by its own name.",
                 properties: json!({
                     "path": string,
                     "find": { "type": "string", "description": "Search names instead; answers with paths." },
@@ -2992,13 +3042,13 @@ fn mcp_tools() -> &'static [McpTool] {
             },
             McpTool {
                 name: "run_operation",
-                description: "Run an operation. A destructive one answers approval_required with an approvalKey for \
-                              that exact call, and what it would do in `preview` where the app says: a person \
-                              approves it, and the same call is made again with `approval`.",
+                description: "Run an operation; `args.items`, a list of argument objects, runs it once per item. A \
+                              destructive one waits for a person: approval_required carries a link to send them (and \
+                              `preview`, what it would do); once they approve it runs, and the same call again \
+                              returns its result.",
                 properties: json!({
                     "operation": string,
-                    "args": { "type": "object", "description": "Its declared parameters." },
-                    "approval": { "type": "string", "description": "The approvalKey a person approved." },
+                    "args": { "type": "object", "description": "Its declared parameters; `items` for many." },
                     "idempotencyKey": idempotency,
                 }),
                 required: &["operation"],
@@ -3100,12 +3150,11 @@ fn bearer_token(header: &str) -> Option<&str> {
 
 /// The caller as a program. What a browser adds is dropped (a session cookie is
 /// a person, and an Origin makes the adapter treat a caller as the app's own
-/// page), and so are the keys a tool takes as arguments: a header a client sends
-/// on every call would otherwise approve, or dedupe, calls nobody meant it for.
+/// page), and so is the key a tool takes as an argument: a header a client sends
+/// on every call would otherwise dedupe calls nobody meant it for.
 fn as_program(headers: &HashMap<String, String>) -> HashMap<String, String> {
-    const DROPPED: [&str; 9] = [
-        "cookie", "origin", "referer", "authorization", "idempotency-key", "x-a2app-approval", "x-lui-approval",
-        "content-length", "content-type",
+    const DROPPED: [&str; 7] = [
+        "cookie", "origin", "referer", "authorization", "idempotency-key", "content-length", "content-type",
     ];
     let dropped = |name: &str| DROPPED.contains(&name) || name.starts_with("sec-fetch-") || name.starts_with("mcp-");
     let mut out: HashMap<String, String> =
@@ -3359,6 +3408,11 @@ pub struct AdapterConfig {
     /// files changed under it — the same "derive, do not declare" rule
     /// schemaVersion follows. None omits appVersion (the selftest's adapters).
     pub app_version: Option<Box<dyn Fn() -> String>>,
+    /// The app's manual, `AGENT_APP.md` in the app's folder (A2APP-SPEC 3.7),
+    /// served at `describe/manual`. Read on each request, as every level is
+    /// built from the live app, so an edit to the manual is what the next agent
+    /// reads. None, absent or unreadable: no manual.
+    pub manual_path: Option<std::path::PathBuf>,
 }
 
 pub struct Adapter {
@@ -3403,6 +3457,8 @@ pub struct Adapter {
     /// Open tabs, by the opaque per-tab id their update watcher sends, with
     /// when each was last heard from. A count is all that is ever published.
     viewers: HashMap<String, i64>,
+    /// Where the app's manual is (see [`AdapterConfig::manual_path`]).
+    manual_path: Option<std::path::PathBuf>,
 }
 
 /* ---------------------------------------------------------------- network
@@ -3531,6 +3587,35 @@ pub fn network_policy(
     Ok(NetworkPolicy { host, public_url: public, frame_ancestors })
 }
 
+/// An operation's parameters in the form a caller writes them (A2APP-SPEC
+/// 3.2): `--name <type>` when required, `[--name <type>]` when not, in
+/// declared order. An enum shows its values (`<draft|paid>`), a ref the entity
+/// its id names (`<ref:tables>`). One definition, so the module screen, the
+/// operation screen and every client print the same line.
+///
+/// Parity oracle: `signatureOf` in adapters/rules/src/index.ts.
+pub fn signature_of(params: &Value) -> String {
+    let lines: Vec<String> = js_object(params)
+        .iter()
+        .map(|(name, p)| {
+            let declared = p.get("type");
+            let mut kind = declared.map_or_else(|| "undefined".to_string(), js_string);
+            let entity = get(p, "entity");
+            if let Some(values) = p.get("values").and_then(Value::as_array).filter(|v| !v.is_empty()) {
+                kind = js_join(values, "|");
+            } else if truthy(entity) && (declared == Some(&json!("ref")) || declared == Some(&json!("list<ref>"))) {
+                kind = format!("{kind}:{}", js_string(entity));
+            }
+            if get(p, "required") == &json!(true) {
+                format!("--{name} <{kind}>")
+            } else {
+                format!("[--{name} <{kind}>]")
+            }
+        })
+        .collect();
+    lines.join(" ")
+}
+
 /// Everything wrong with the app part's module/operation declarations.
 ///
 /// Parity oracle: `modelProblems` in adapters/adapter-core/src/describe.ts.
@@ -3549,6 +3634,11 @@ fn model_problems(modules: &Value, entity_defs: &Value, operations: &Value) -> V
         let name = get_str(m, "name");
         if seen.contains(name) {
             problems.push(format!("duplicate module \"{name}\""));
+        }
+        if name == MANUAL_PATH {
+            problems.push(format!(
+                "a module may not be named \"{MANUAL_PATH}\": describe/{MANUAL_PATH} is the app's manual"
+            ));
         }
         seen.insert(name);
     }
@@ -3690,6 +3780,7 @@ impl Adapter {
             boot_mark: base36(epoch_ms_now() as u64),
             data_writes: 0,
             viewers: HashMap::new(),
+            manual_path: config.manual_path,
         };
 
         // A capability's agent may hold only scopes the app declares.
@@ -4014,6 +4105,10 @@ impl Adapter {
             }
             modules.push(row);
         }
+        // The manual comes first: read once, it answers what a walk would take
+        // many screens to piece together.
+        let first: Vec<Value> =
+            self.manual().map(|_| json!(format!("describe/{MANUAL_PATH}"))).into_iter().collect();
         let build = |rows: &[Value], truncated: usize, summaries: bool| -> Value {
             let rows: Vec<Value> = rows
                 .iter()
@@ -4027,7 +4122,8 @@ impl Adapter {
                     r
                 })
                 .collect();
-            let mut next = vec![json!("describe/{module}"), json!("describe?find={term}")];
+            let mut next = first.clone();
+            next.extend([json!("describe/{module}"), json!("describe?find={term}")]);
             if truncated > 0 {
                 next.push(json!("describe?all=true"));
             }
@@ -4054,6 +4150,26 @@ impl Adapter {
         Self::fit_list(|rows, truncated| build(rows, truncated, false), &modules)
     }
 
+    /// Why this caller cannot run an operation it can see, or None when it can.
+    ///
+    /// An operation outside the caller's grant stays on its screen with this
+    /// reason, as a blocked operation does on a record: an agent that cannot see
+    /// why it may not run something retries it or invents a worse route, and a
+    /// hidden operation is indistinguishable from one the app does not have.
+    fn not_in_grant(o: &Value, access: &Access) -> Option<String> {
+        let name = get_str(o, "name");
+        (!access.run(name)).then(|| format!("not in your grant (op:{name}): ask the person for it"))
+    }
+
+    /// A module's contents: its entities by name and summary, and its
+    /// operations as the line that calls each (A2APP-SPEC 3.2).
+    ///
+    /// An operation's parameters are what an agent needs to call it, and a
+    /// module is where a module-level operation is found, so its signature is
+    /// shown here: an agent reads a module once and can call anything on it.
+    /// Detail goes before existence when the screen would overflow: operation
+    /// summaries, then every summary, then trailing operations and entities,
+    /// counted in `truncated`.
     fn describe_module(&self, module: &Value, access: &Access, show_all: bool) -> Value {
         let module_name = get_str(module, "name").to_string();
         let mut owned = Vec::new();
@@ -4067,28 +4183,41 @@ impl Adapter {
             }
             owned.push(row);
         }
+        // Every module-level operation, those outside the caller's grant too.
         let mut ops = Vec::new();
         for o in self.operation_list() {
-            if get_str(o, "module") != module_name || o.get("entity").is_some() || !access.run(get_str(o, "name")) {
+            if get_str(o, "module") != module_name || o.get("entity").is_some() {
                 continue;
             }
             let mut row = json!({ "name": get(o, "name") });
+            if truthy(get(o, "description")) {
+                row["summary"] = get(o, "description").clone();
+            }
             if let Some(destructive) = o.get("destructive") {
                 row["destructive"] = destructive.clone();
             }
-            if truthy(get(o, "description")) {
-                row["summary"] = get(o, "description").clone();
+            if truthy(get(o, "readOnly")) {
+                row["readOnly"] = json!(true);
+            }
+            row["signature"] = json!(signature_of(get(o, "params")));
+            if let Some(blocked) = Self::not_in_grant(o, access) {
+                row["blocked"] = json!(blocked);
             }
             ops.push(row);
         }
 
-        let mut base_next = vec![format!("describe/{module_name}/{{entity}}")];
+        let mut base_next = Vec::new();
+        if !owned.is_empty() {
+            base_next.push(format!("describe/{module_name}/{{entity}}"));
+        }
+        // Each operation's own row is the line that calls it; the move here is
+        // to open one in full.
         if !ops.is_empty() {
-            base_next.push(format!("{module_name} <operation> [--params]"));
+            base_next.push(format!("describe/{module_name}/{{operation}}"));
         }
 
         let summary = get(module, "summary").clone();
-        let build = |entity_rows: &[Value], truncated: usize| -> Value {
+        let build = |entity_rows: &[Value], op_rows: &[Value], truncated: usize| -> Value {
             let mut next: Vec<Value> = base_next.iter().map(|s| json!(s)).collect();
             if truncated > 0 {
                 next.push(json!(format!("describe/{module_name}?all=true")));
@@ -4097,7 +4226,7 @@ impl Adapter {
                 "level": "module",
                 "path": module_name.clone(),
                 "entities": entity_rows,
-                "operations": ops.clone(),
+                "operations": op_rows,
                 "next": next,
             });
             if truthy(&summary) {
@@ -4109,11 +4238,168 @@ impl Adapter {
             level
         };
 
+        // `?all=true` returns every name, without signatures or summaries: the
+        // escape hatch that keeps a cut honest, bounded by being names only.
         if show_all {
-            build(&owned, 0)
-        } else {
-            Self::fit_list(build, &owned)
+            let entity_names: Vec<Value> = owned.iter().map(|r| json!({ "name": r["name"] })).collect();
+            let op_names: Vec<Value> = ops
+                .iter()
+                .map(|r| {
+                    let mut row = json!({ "name": r["name"] });
+                    if let Some(destructive) = r.get("destructive") {
+                        row["destructive"] = destructive.clone();
+                    }
+                    row
+                })
+                .collect();
+            return build(&entity_names, &op_names, 0);
         }
+
+        let whole = build(&owned, &ops, 0);
+        if Self::fits(&whole) {
+            return whole;
+        }
+        let bare = |rows: &[Value]| -> Vec<Value> {
+            rows.iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    if let Some(row) = r.as_object_mut() {
+                        row.shift_remove("summary");
+                    }
+                    r
+                })
+                .collect()
+        };
+        let ops_bare = bare(&ops);
+        let without_op_summaries = build(&owned, &ops_bare, 0);
+        if Self::fits(&without_op_summaries) {
+            return without_op_summaries;
+        }
+        let entities_bare = bare(&owned);
+        let all_bare = build(&entities_bare, &ops_bare, 0);
+        if Self::fits(&all_bare) {
+            return all_bare;
+        }
+        // Still too wide: drop trailing operations, then trailing entities. The
+        // order the app declared decides what stays.
+        let with_every_entity = Self::fit_list(|kept, cut| build(&entities_bare, kept, cut), &ops_bare);
+        let kept_ops = with_every_entity["operations"].as_array().map_or(0, Vec::len);
+        if Self::fits(&with_every_entity) && kept_ops > 0 {
+            return with_every_entity;
+        }
+        Self::fit_list(|kept, cut| build(kept, &[], cut + ops_bare.len()), &entities_bare)
+    }
+
+    /// One operation in full (A2APP-SPEC 3.3): what it does, and each parameter
+    /// with its description, values and target. Reached at
+    /// `describe/{module}/{operation}`, so the meaning of an argument is one
+    /// call from the line that names it.
+    fn describe_operation(&self, module: &str, o: &Value, access: &Access) -> Value {
+        let name = js_string(get(o, "name"));
+        // Where it runs: an entity's operation at one of its records, a
+        // module's at the module. The parameters are on this screen, in
+        // `signature`.
+        let call = match get(o, "entity") {
+            entity if truthy(entity) => format!("describe/{module}/{}/{{id}}", js_string(entity)),
+            _ => format!("{module} {name}"),
+        };
+        let signature = signature_of(get(o, "params"));
+        let blocked = Self::not_in_grant(o, access);
+        let build = |params: &Value, description: Option<&Value>| -> Value {
+            // `next` is set last, so it reads last.
+            let mut level = json!({ "level": "operation", "path": format!("{module}/{name}"), "name": get(o, "name") });
+            if let Some(description) = description.filter(|d| truthy(d)) {
+                level["description"] = description.clone();
+            }
+            if let Some(destructive) = o.get("destructive") {
+                level["destructive"] = destructive.clone();
+            }
+            if truthy(get(o, "readOnly")) {
+                level["readOnly"] = json!(true);
+            }
+            if truthy(get(o, "idempotent")) {
+                level["idempotent"] = json!(true);
+            }
+            for key in ["entity", "appliesWhen", "preview"] {
+                if truthy(get(o, key)) {
+                    level[key] = get(o, key).clone();
+                }
+            }
+            level["params"] = params.clone();
+            level["signature"] = json!(signature);
+            if let Some(blocked) = &blocked {
+                level["blocked"] = json!(blocked);
+            }
+            level["next"] = json!([call, format!("describe/{module}")]);
+            level
+        };
+        let declared = o.get("params").cloned().unwrap_or_else(|| json!({}));
+        let description = o.get("description");
+        let whole = build(&declared, description);
+        if Self::fits(&whole) {
+            return whole;
+        }
+        // Too long: parameter descriptions go first, then the operation's own
+        // words are cut to what fits. Types, values and targets always stay.
+        let bare_params: Map<String, Value> = js_object(&declared)
+            .into_iter()
+            .map(|(param, mut p)| {
+                if let Some(fields) = p.as_object_mut() {
+                    fields.shift_remove("description");
+                }
+                (param, p)
+            })
+            .collect();
+        let bare_params = Value::Object(bare_params);
+        let shorter = build(&bare_params, description);
+        let text = description.and_then(Value::as_str).filter(|d| !d.is_empty());
+        let Some(text) = text.filter(|_| !Self::fits(&shorter)) else { return shorter };
+        let over = js_len(&js_json(&shorter)) - DESCRIBE_BUDGET_CHARS;
+        let room = js_len(text).saturating_sub(over + 1);
+        let kept: Vec<u16> = text.encode_utf16().take(room).collect();
+        build(&bare_params, Some(&json!(format!("{}…", String::from_utf16_lossy(&kept)))))
+    }
+
+    /// The app's manual, read fresh: an edit to it is what the next agent
+    /// reads. None when there is none, it cannot be read, or it is blank.
+    fn manual(&self) -> Option<String> {
+        let bytes = std::fs::read(self.manual_path.as_ref()?).ok()?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (!js_trim(&text).is_empty()).then_some(text)
+    }
+
+    /// The app's manual (A2APP-SPEC 3.7): its `AGENT_APP.md`. Exempt from the
+    /// describe budget: it is read once, at the start, in place of the walk it
+    /// saves. It is bounded by its own, `MANUAL_BUDGET_CHARS`: a longer manual
+    /// is cut at the last section heading inside the bound (or at the bound
+    /// when there is none), says how much was cut, and names `?all=true`,
+    /// which answers it whole. `chars` is always the whole manual's length.
+    fn describe_manual(&self, show_all: bool) -> Value {
+        let whole = self.manual();
+        let mut text = whole.clone();
+        let mut truncated = 0;
+        if let Some(manual) = whole.as_deref().filter(|m| !show_all && js_len(m) > MANUAL_BUDGET_CHARS) {
+            // Counted in UTF-16 code units, as the reference counts them.
+            let head: Vec<u16> = manual.encode_utf16().take(MANUAL_BUDGET_CHARS).collect();
+            let heading: Vec<u16> = "\n## ".encode_utf16().collect();
+            let section = head.windows(heading.len()).rposition(|w| w == heading.as_slice()).filter(|at| *at > 0);
+            let kept = String::from_utf16_lossy(&head[..section.unwrap_or(head.len())]);
+            let kept = kept.trim_end_matches(is_js_space).to_string();
+            truncated = js_len(manual) - js_len(&kept);
+            text = Some(kept);
+        }
+        let next = if truncated > 0 { json!([format!("describe/{MANUAL_PATH}?all=true"), "describe"]) } else { json!(["describe"]) };
+        let mut level = json!({
+            "level": "manual",
+            "app": { "id": self.app_id, "name": self.app_name },
+            "chars": whole.as_deref().map_or(0, js_len),
+            "text": text,
+            "next": next,
+        });
+        if truncated > 0 {
+            level["truncated"] = json!(truncated);
+        }
+        level
     }
 
     /// The first level carrying schemas, for one entity. Fields are never
@@ -4125,9 +4411,11 @@ impl Adapter {
         for f in Self::readable_fields(d) {
             fields.insert(get_str(&f, "name").to_string(), Self::field_doc(&f));
         }
+        // Every operation of the entity, those outside the caller's grant with
+        // the reason.
         let mut ops = Vec::new();
         for o in self.operation_list() {
-            if get(o, "entity").as_str() != Some(name) || !access.run(get_str(o, "name")) {
+            if get(o, "entity").as_str() != Some(name) {
                 continue;
             }
             let mut decl = json!({ "name": get(o, "name") });
@@ -4149,6 +4437,9 @@ impl Adapter {
             decl["entity"] = json!(name);
             if truthy(get(o, "preview")) {
                 decl["preview"] = get(o, "preview").clone();
+            }
+            if let Some(blocked) = Self::not_in_grant(o, access) {
+                decl["blocked"] = json!(blocked);
             }
             ops.push(decl);
         }
@@ -4217,7 +4508,7 @@ impl Adapter {
 
         let mut ops = Vec::new();
         for o in self.operation_list() {
-            if get(o, "entity").as_str() != Some(name) || !access.run(get_str(o, "name")) {
+            if get(o, "entity").as_str() != Some(name) {
                 continue;
             }
             let mut row = json!({ "name": get(o, "name"), "available": true });
@@ -4227,10 +4518,15 @@ impl Adapter {
             if let Some(target) = Self::target_param_of(o, name) {
                 row["targetParam"] = json!(target);
             }
+            // Outside the caller's grant first, then what the record says.
             let when = get(o, "appliesWhen");
-            if truthy(when) && !evaluate_predicate(when, record, &fields) {
+            let blocked = Self::not_in_grant(o, access).or_else(|| {
+                (truthy(when) && !evaluate_predicate(when, record, &fields))
+                    .then(|| explain_predicate(when, record, &fields))
+            });
+            if let Some(blocked) = blocked {
                 row["available"] = json!(false);
-                row["blocked"] = json!(explain_predicate(when, record, &fields));
+                row["blocked"] = json!(blocked);
             }
             ops.push(row);
         }
@@ -4329,6 +4625,7 @@ impl Adapter {
             "labels": "Resolve a label to an id by a filtered read on the entity's label field; on multi-match, ask or fail — never pick.",
             "dates": "Relative words (\"tomorrow\") are rejected by the app; resolve them to ISO 8601 client-side.",
             "honesty": "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
+            "many": "Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.",
             "transports": transport_order_text(&self.transports, limited),
         })
     }
@@ -4745,6 +5042,9 @@ impl Adapter {
             let limited = self.is_limited(headers);
             return (200, self.describe_root(&access, show_all, limited));
         }
+        if segments.len() == 1 && segments[0] == MANUAL_PATH {
+            return (200, self.describe_manual(show_all));
+        }
 
         let module_name = &segments[0];
         let module = self
@@ -4763,8 +5063,18 @@ impl Adapter {
         }
 
         let entity = &segments[1];
-        let Some(d) = self.entity_defs.get(entity.as_str()).cloned() else {
-            return Self::err(404, "unknown_entity", &format!("No such entity \"{entity}\"."));
+        let found = self.entity_defs.get(entity.as_str()).cloned();
+        // Not an entity here: an operation of this module opens as its own
+        // level. An entity of the module wins over an operation of its name.
+        let here = found.as_ref().map_or(false, |d| get_str(d, "module") == module_name.as_str());
+        if !here && segments.len() == 2 {
+            if let Some(op) = self.op_decl(entity).filter(|o| get_str(o, "module") == module_name.as_str()) {
+                return (200, self.describe_operation(module_name, &op, &access));
+            }
+        }
+        let Some(d) = found else {
+            let message = format!("No entity or operation \"{entity}\" in module \"{module_name}\".");
+            return Self::err(404, "unknown_entity", &message);
         };
         if get_str(&d, "module") != module_name.as_str() {
             return Self::err(
@@ -5018,6 +5328,21 @@ impl Adapter {
                 out.headers.push(("Set-Cookie".to_string(), cookie));
             }
             return Some(out);
+        }
+        // Approval requests: an agent's own, and every one for a person, who
+        // decides them here. Metered like the operations they run.
+        if path == "/api/_a2app/approvals" || path.starts_with("/api/_a2app/approvals/") {
+            if let Some(limited) = self.rate_gate(headers, "ops") {
+                return reply(limited);
+            }
+            let rest = match path.strip_prefix("/api/_a2app/approvals/") {
+                None => Ok(Vec::new()),
+                Some(rest) => rest.split('/').map(Self::decode_segment).collect::<Result<Vec<_>, _>>(),
+            };
+            return reply(match rest {
+                Ok(rest) => self.handle_approvals(method, &rest, headers, body, q),
+                Err(malformed) => malformed,
+            });
         }
         if path == "/api/_a2app/context" {
             if let Err(refused) = self.authorize(headers, None, false) {
@@ -5349,7 +5674,7 @@ impl Adapter {
         // Decoded once: what is judged here is the name the route looks up.
         let operation = word("operation").to_string();
         let op_path = format!("/api/ops/{}", encode_uri_component(&operation));
-        // Passed on as given: the approval key is over them, and the guard
+        // Passed on as given: a call's fingerprint is over them, and the guard
         // reports a body's violations in the order it was written.
         let fields = args.get("fields");
         let none = json!({});
@@ -5386,10 +5711,7 @@ impl Adapter {
                 }
                 self.mcp_send(headers, "POST", &op_path, &[], op_args, &[])
             }
-            "run_operation" => {
-                let keys = [idempotency, ("x-a2app-approval", text_arg(args, "approval"))];
-                self.mcp_send(headers, "POST", &op_path, &[], op_args, &keys)
-            }
+            "run_operation" => self.mcp_send(headers, "POST", &op_path, &[], op_args, &[idempotency]),
             "whoami" => {
                 let (status, mut caller) = self.mcp_send(headers, "GET", "/api/_a2app/whoami", &[], None, &[]);
                 if status >= 300 {
@@ -5456,7 +5778,12 @@ impl Adapter {
         let limited = self.is_limited(headers);
         let principal = get_str(&caller.ctx, "principal");
         let principal_name = self.principal_info(principal).map_or(Value::Null, |p| get(&p, "name").clone());
-        let mut scopes: Vec<String> = scopes.into_iter().collect();
+        // Everything the app declares is written `*`: listing each would be one
+        // line per operation, read by an agent that only needs to know it has
+        // them all. A narrower reach is listed in full, since what is missing is
+        // the point.
+        let everything = self.all_scopes().is_subset(&scopes);
+        let mut scopes: Vec<String> = if everything { vec!["*".to_string()] } else { scopes.into_iter().collect() };
         js_sort(&mut scopes);
         (
             200,
@@ -5779,6 +6106,76 @@ impl Adapter {
         Some((record_id, explain_predicate(when, &record, &fields)))
     }
 
+    /// The calls one request makes: None for one call with the arguments as
+    /// given, or, when the operation does not declare its own `items` and the
+    /// caller passed `items`, one set of arguments per item, each item over the
+    /// call's other arguments. Any operation runs for many in one call this
+    /// way, with no code of the app's. `items` that is not a non-empty list of
+    /// objects is refused.
+    fn calls_of(decl: &Value, args: &Value) -> Option<Result<Vec<Value>, Reply>> {
+        let given = args.as_object()?;
+        let list = given.get("items")?;
+        if js_object(get(decl, "params")).contains_key("items") {
+            return None;
+        }
+        let items = match list.as_array() {
+            Some(items) if !items.is_empty() && items.iter().all(Value::is_object) => items,
+            _ => {
+                return Some(Err(Self::err_with(
+                    400,
+                    ERR_INVALID_STRING,
+                    "`items` is a non-empty list of argument objects, one per call: [{...}, {...}].",
+                    &[("field", json!("items")), ("expected", json!("a list of objects"))],
+                )))
+            }
+        };
+        let shared: Map<String, Value> = given.iter().filter(|(k, _)| *k != "items").map(|(k, v)| (k.clone(), v.clone())).collect();
+        let calls = items.iter().map(|item| {
+            let mut call = shared.clone();
+            for (k, v) in item.as_object().into_iter().flatten() {
+                call.insert(k.clone(), v.clone());
+            }
+            Value::Object(call)
+        });
+        Some(Ok(calls.collect()))
+    }
+
+    /// Every violation of every call, each naming its item in a batch, as one
+    /// refusal; None when all pass.
+    fn guard_calls(decl: &Value, calls: &[Value], batch: bool) -> Option<Reply> {
+        let fields = Self::param_fields(decl);
+        let all: Vec<(usize, Value)> = calls
+            .iter()
+            .enumerate()
+            .flat_map(|(i, args)| validate(&fields, args, None, true).into_iter().map(move |v| (i, v)))
+            .collect();
+        let (first, _) = all.first()?;
+        let first = *first;
+        let violations: Vec<Value> = all.iter().map(|(_, v)| v.clone()).collect();
+        let (status, mut body) = Self::guard_envelope(&violations, &now_iso());
+        if batch {
+            body["item"] = json!(first);
+            body["message"] = json!(format!("Item {first}: {}", js_string(get(&body, "message"))));
+            let listed: Vec<Value> = all
+                .iter()
+                .map(|(i, v)| json!({ "item": i, "code": v["code"], "field": v["field"], "expected": v["expected"], "got": v["got"] }))
+                .collect();
+            body["violations"] = json!(listed);
+        }
+        Some((status, body))
+    }
+
+    /// An issued agent credential: its destructive calls wait for a person. A
+    /// person's own call (their session, the app's View, the admin credential
+    /// the host's tools use) is the person acting, and runs.
+    fn is_agent(&self, ctx: &Value) -> bool {
+        let id = get_str(ctx, "credentialId");
+        if ["ui", "session", "anonymous"].contains(&id) {
+            return false;
+        }
+        self.store.grant_by_id(id).map_or(true, |g| get(&g, "admin") != &json!(true))
+    }
+
     fn handle_operation(&mut self, headers: &HashMap<String, String>, name: &str, args: &Value) -> Reply {
         if let Some(limited) = self.rate_gate(headers, "ops") {
             return limited;
@@ -5792,19 +6189,28 @@ impl Adapter {
         };
         let target = format!("op:{name}");
 
-        // Guard the RAW args before anything acts on them, and before an
-        // approval key is minted: a person must never be asked to approve a
-        // call that cannot run. Every argument is supplied fresh on each call,
-        // so a declared `required` is always enforced.
-        let violations = validate(&Self::param_fields(&decl), args, None, true);
-        if !violations.is_empty() {
-            self.audit(Some(&ctx), &target, None, false, violations[0].get("code").and_then(Value::as_str));
-            return Self::guard_envelope(&violations, &now_iso());
+        let many = match Self::calls_of(&decl, args) {
+            None => None,
+            Some(Ok(calls)) => Some(calls),
+            Some(Err(refused)) => return refused,
+        };
+        let batch = many.is_some();
+        let calls = many.unwrap_or_else(|| vec![args.clone()]);
+
+        // Guard every call before anything acts on any, and before a person is
+        // asked: nobody is asked to approve a call that cannot run. Every
+        // argument is supplied fresh on each call, so a declared `required` is
+        // always enforced.
+        if let Some(refused) = Self::guard_calls(&decl, &calls, batch) {
+            let code = js_string(get(&refused.1, "code"));
+            self.audit(Some(&ctx), &target, None, false, Some(&code));
+            return refused;
         }
 
-        // Idempotency: a key already spent on this operation is a 409. Checked
-        // before approval; recorded only after a success, so a first call that
-        // asked for approval or failed leaves the retry free to run.
+        // Idempotency: a call carrying an Idempotency-Key must not run twice. A
+        // replayed key is a 409, namespaced under `op:<name>`, and recorded only
+        // after a success, so a call that waited for a person or failed leaves
+        // the retry free to run.
         let idem_key = headers.get("idempotency-key").filter(|k| !k.is_empty()).cloned();
         if let Some(key) = &idem_key {
             if self.store.idem_get(&target, key).is_some() {
@@ -5826,63 +6232,25 @@ impl Adapter {
         };
 
         // Whether it applies to its record now, as the record's screen says: a
-        // caller over any transport gets the one answer. After the replay check,
-        // so a repeated call that already ran is told that; before approval, so
-        // nobody is asked to approve what cannot run.
-        if let Some((record_id, why)) = self.blocked_here(&decl, args, &ctx, headers) {
-            self.audit(Some(&ctx), &target, Some(&record_id), false, Some(ERR_OPERATION_BLOCKED));
-            return Self::err_with(
-                409,
-                ERR_OPERATION_BLOCKED,
-                &format!("\"{name}\" is not available on this record: {why}"),
-                &[("operation", json!(name)), ("record", json!(record_id))],
-            );
-        }
-
-        // Approval: a destructive op needs the key for this exact call, and for
-        // what the app says the call would do now.
-        if truthy(get(&decl, "destructive")) {
-            if let Some(named) = get(&decl, "preview").as_str() {
-                // Held to its own declaration, as a call of it is.
-                let declared = self.op_decl(named).unwrap_or_default();
-                let refused = validate(&Self::param_fields(&declared), &Self::preview_args(&declared, args), None, true);
-                if !refused.is_empty() {
-                    return Self::guard_envelope(&refused, &now_iso());
+        // caller over any transport gets the one answer, before anyone is asked.
+        for (i, call) in calls.iter().enumerate() {
+            if let Some((record_id, why)) = self.blocked_here(&decl, call, &ctx, headers) {
+                self.audit(Some(&ctx), &target, Some(&record_id), false, Some(ERR_OPERATION_BLOCKED));
+                let message = format!("\"{name}\" is not available on this record: {why}");
+                let mut extra = vec![("operation", json!(name)), ("record", json!(record_id))];
+                if batch {
+                    extra.push(("item", json!(i)));
                 }
-            }
-            let preview = match get(&decl, "preview").as_str().map(|named| self.run_preview(named, args, &ctx)) {
-                None => None,
-                Some(Ok(preview)) => Some(preview),
-                // What cannot be previewed is not run: the person would be
-                // approving blind.
-                Some(Err(e)) => return Self::operation_error(e, &format!("The preview of \"{name}\"")),
-            };
-            let presented = headers.get("x-a2app-approval").or_else(|| headers.get("x-lui-approval"));
-            let presented = presented.map(String::as_str).filter(|p| !p.is_empty());
-            let refusal = judge_approval(&mut self.store, name, args, &ctx, presented, preview.as_ref());
-            if let Some((message, extra)) = refusal {
-                return Self::err_with(428, ERR_APPROVAL_REQUIRED, &message, &extra);
+                let message = if batch { format!("Item {i}: {message}") } else { message };
+                return Self::err_with(409, ERR_OPERATION_BLOCKED, &message, &extra);
             }
         }
 
-        match self.run_as(runner, args, &ctx) {
-            Ok(result) => {
-                if let Some(key) = &idem_key {
-                    self.store.idem_put(&target, key, name);
-                }
-                // A read-only operation promises no side effects; anything else
-                // is assumed to have touched data.
-                if get(&decl, "readOnly") != &json!(true) {
-                    self.mark_data_changed();
-                }
-                self.audit(Some(&ctx), &target, None, true, None);
-                (200, json!({ "a2app": true, "ok": true, "operation": name, "result": result }))
-            }
-            Err(e) => {
-                self.audit(Some(&ctx), &target, None, false, Some(e.code.as_deref().unwrap_or("operation_failed")));
-                Self::operation_error(e, &format!("Operation \"{name}\""))
-            }
+        if truthy(get(&decl, "destructive")) && self.is_agent(&ctx) {
+            return self.via_approval(headers, &decl, args, &calls, batch, &ctx);
         }
+        let idem = idem_key.as_deref().map(|key| (target.as_str(), key));
+        self.run_calls(&decl, runner, &calls, batch, &ctx, idem)
     }
 
     /// Run one runner as its caller: a task it queues records the caller as who
@@ -5893,17 +6261,88 @@ impl Adapter {
             .unwrap_or_else(|panic| Err(OperationError::failure(panic_message(panic.as_ref()))))
     }
 
-    /// What a destructive call would do, as its preview says: run with the
-    /// caller's own reach and those of the call's arguments the preview takes.
-    /// It is part of asking, so it needs no scope or approval of its own, and is
-    /// neither metered nor audited.
-    fn run_preview(&mut self, named: &str, args: &Value, ctx: &Value) -> Result<Preview, OperationError> {
-        let Some(runner) = (self.runner_lookup)(named) else {
-            return Err(OperationError::failure(format!("no runner for operation \"{named}\"")));
-        };
-        let given = Self::preview_args(&self.op_decl(named).unwrap_or_default(), args);
-        let result = self.run_as(runner, &given, ctx)?;
-        Ok(Preview { operation: named.to_string(), result })
+    /// Run the calls in order, after every check has passed. One call answers
+    /// its result; a batch answers every result in order, or stops at the first
+    /// that fails and says which item and what ran before it.
+    fn run_calls(
+        &mut self,
+        decl: &Value,
+        runner: OperationRunner,
+        calls: &[Value],
+        batch: bool,
+        ctx: &Value,
+        idem: Option<(&str, &str)>,
+    ) -> Reply {
+        let name = js_string(get(decl, "name"));
+        let target = format!("op:{name}");
+        // A declared read-only operation promises no side effects; everything
+        // else is assumed to have touched data, because the adapter cannot see
+        // into the runner to check. Erring towards "changed" costs an open tab
+        // one refetch; erring the other way leaves it silently stale.
+        let read_only = get(decl, "readOnly") == &json!(true);
+        let mut results: Vec<Value> = Vec::new();
+        for (i, args) in calls.iter().enumerate() {
+            match self.run_as(runner, args, ctx) {
+                Ok(result) => results.push(result),
+                Err(e) => {
+                    if !results.is_empty() && !read_only {
+                        self.mark_data_changed();
+                    }
+                    let (status, mut body) = Self::operation_error(e, &format!("Operation \"{name}\""));
+                    let code = js_string(get(&body, "code"));
+                    self.audit(Some(ctx), &target, None, false, Some(&code));
+                    if batch {
+                        body["message"] = json!(format!("Item {i}: {}", js_string(get(&body, "message"))));
+                        body["operation"] = json!(name);
+                        body["item"] = json!(i);
+                        body["results"] = json!(results);
+                    }
+                    return (status, body);
+                }
+            }
+        }
+        if let Some((scope, key)) = idem {
+            self.store.idem_put(scope, key, &name);
+        }
+        if !read_only {
+            self.mark_data_changed();
+        }
+        self.audit(Some(ctx), &target, None, true, None);
+        if batch {
+            return (200, json!({ "a2app": true, "ok": true, "operation": name, "results": results }));
+        }
+        let result = results.into_iter().next().unwrap_or(Value::Null);
+        (200, json!({ "a2app": true, "ok": true, "operation": name, "result": result }))
+    }
+
+    /// What the operation's preview says these calls would do, as the caller:
+    /// `{operation, result}`, the result a list for a batch; None when it names
+    /// no preview, or the refusal when it cannot say. Read-only and run with the
+    /// caller's own reach, those of each call's arguments the preview takes: it
+    /// takes no approval of its own, and is neither metered nor audited.
+    fn preview_of(&mut self, decl: &Value, calls: &[Value], batch: bool, ctx: &Value) -> Result<Option<Value>, Reply> {
+        let Some(named) = get(decl, "preview").as_str().map(str::to_string) else { return Ok(None) };
+        let what = format!("The preview of \"{}\"", js_string(get(decl, "name")));
+        let previewer = self.op_decl(&named).unwrap_or_default();
+        let fields = Self::param_fields(&previewer);
+        let mut results = Vec::new();
+        for args in calls {
+            let given = Self::preview_args(&previewer, args);
+            // Held to its own declaration, as a call of it is.
+            let refused = validate(&fields, &given, None, true);
+            if !refused.is_empty() {
+                return Err(Self::guard_envelope(&refused, &now_iso()));
+            }
+            // What cannot be previewed is not run: the person would be
+            // approving blind.
+            let ran = match (self.runner_lookup)(&named) {
+                Some(runner) => self.run_as(runner, &given, ctx),
+                None => Err(OperationError::failure(format!("no runner for operation \"{named}\""))),
+            };
+            results.push(ran.map_err(|e| Self::operation_error(e, &what))?);
+        }
+        let result = if batch { Value::Array(results) } else { results.into_iter().next().unwrap_or(Value::Null) };
+        Ok(Some(json!({ "operation": named, "result": result })))
     }
 
     /// Those of a call's arguments that its preview declares.
@@ -5923,6 +6362,298 @@ impl Adapter {
             refusal.1[key.as_str()] = value;
         }
         refusal
+    }
+
+    // -- approvals ----------------------------------------------------------
+
+    /// Where a person decides a request: the account page, at the request.
+    fn approval_url(&self, headers: &HashMap<String, String>, id: &str) -> String {
+        format!("{}{ACCOUNT_URL}#approval={}", self.public_origin(headers), encode_uri_component(id))
+    }
+
+    /// A destructive call by an agent: collect what a person decided, or open
+    /// (or find) the request they decide. Every path ends in a reply.
+    fn via_approval(
+        &mut self,
+        headers: &HashMap<String, String>,
+        decl: &Value,
+        args: &Value,
+        calls: &[Value],
+        batch: bool,
+        ctx: &Value,
+    ) -> Reply {
+        let name = js_string(get(decl, "name"));
+        let now = epoch_ms_now();
+        prune_approvals(&mut self.store, now);
+        let call = call_fingerprint(&name, args);
+        let open = open_approval(&self.store, ctx, &call);
+        if let Some(open) = open.as_ref().filter(|o| get_str(o, "status") != "pending") {
+            // The person decided: the outcome is the agent's, once. A request
+            // whose call changed is spent too, and the call asks anew below.
+            let mut collected = open.clone();
+            collected["collected"] = json!(true);
+            self.store.put_row("approvals", get_str(open, "id"), &collected);
+            let approval = approval_wire(open, &self.approval_url(headers, get_str(open, "id")));
+            match get_str(open, "status") {
+                "changed" => {}
+                "done" => {
+                    let mut body = json!({ "a2app": true, "ok": true, "operation": name, "approval": approval });
+                    body[if batch { "results" } else { "result" }] = get(open, "result").clone();
+                    return (200, body);
+                }
+                "declined" => {
+                    let by = match get(open, "decidedBy") {
+                        Value::Null => "A person".to_string(),
+                        who => js_string(who),
+                    };
+                    let message = format!("{by} declined \"{name}\". It did not run.");
+                    return Self::err_with(403, ERR_APPROVAL_DECLINED, &message, &[("operation", json!(name)), ("approval", approval)]);
+                }
+                _ => {
+                    let error = get(open, "error");
+                    let (status, code, message) = match error {
+                        Value::Null => (500, "operation_failed".to_string(), format!("\"{name}\" failed.")),
+                        e => (
+                            get(e, "status").as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(500),
+                            js_string(get(e, "code")),
+                            js_string(get(e, "message")),
+                        ),
+                    };
+                    let mut failure = Self::err(status, &code, &message);
+                    for (key, value) in get(error, "extra").as_object().into_iter().flatten() {
+                        failure.1[key.as_str()] = value.clone();
+                    }
+                    failure.1["operation"] = json!(name);
+                    failure.1["approval"] = approval;
+                    return failure;
+                }
+            }
+        }
+
+        let row = match open.filter(|o| get_str(o, "status") == "pending") {
+            Some(row) => row,
+            None => {
+                let preview = match self.preview_of(decl, calls, batch, ctx) {
+                    Ok(preview) => preview,
+                    Err(refused) => return refused,
+                };
+                let row = ask_approval(&mut self.store, &name, args, &call, ctx, preview, now);
+                self.audit(Some(ctx), &format!("op:{name}"), None, false, Some(ERR_APPROVAL_REQUIRED));
+                row
+            }
+        };
+        let url = self.approval_url(headers, get_str(&row, "id"));
+        let wire = approval_wire(&row, &url);
+        let request = json!({ "id": get(&row, "id"), "status": get(&row, "status"), "url": url, "expiresAt": get(&row, "expiresAt") });
+        let mut extra = vec![("operation", json!(name)), ("approval", request)];
+        for key in ["preview", "previewOperation", "previewOmitted"] {
+            if let Some(value) = wire.get(key) {
+                extra.push((key, value.clone()));
+            }
+        }
+        Self::err_with(428, ERR_APPROVAL_REQUIRED, &approval_message(&name, &url), &extra)
+    }
+
+    /// Keep a decided request, and answer with it.
+    fn settle(&mut self, headers: &HashMap<String, String>, decided: Value) -> Reply {
+        let id = get_str(&decided, "id").to_string();
+        self.store.put_row("approvals", &id, &decided);
+        (200, json!({ "a2app": true, "approval": approval_wire(&decided, &self.approval_url(headers, &id)) }))
+    }
+
+    /// Keep an approved request whose call did not run or failed, with the
+    /// refusal the agent collects: its status, code, message and other fields.
+    fn settle_failed(&mut self, headers: &HashMap<String, String>, mut decided: Value, (status, reply): Reply) -> Reply {
+        let mut extra = reply.as_object().cloned().unwrap_or_default();
+        let code = extra.shift_remove("code").unwrap_or(Value::Null);
+        let message = extra.shift_remove("message").unwrap_or(Value::Null);
+        extra.shift_remove("a2app");
+        extra.shift_remove("ok");
+        decided["status"] = json!("failed");
+        decided["error"] = json!({ "status": status, "code": js_string(&code), "message": js_string(&message), "extra": extra });
+        self.settle(headers, decided)
+    }
+
+    /// Approval requests (spec/v0_2/approvals.md).
+    ///
+    ///   GET  /api/_a2app/approvals            a person: every request; an agent: its own
+    ///   GET  /api/_a2app/approvals/{id}       one request
+    ///   POST /api/_a2app/approvals/{id}       a person decides: {"approve": true|false}
+    ///
+    /// Approving runs the call as the agent that asked, with the arguments the
+    /// person was shown, after the checks it would have met then: the agent's
+    /// credential still good, the arguments still valid, the record still open
+    /// to it, and the preview still what the person saw.
+    fn handle_approvals(
+        &mut self,
+        method: &str,
+        rest: &[String],
+        headers: &HashMap<String, String>,
+        body: &Value,
+        q: &HashMap<String, String>,
+    ) -> Reply {
+        let now = epoch_ms_now();
+        prune_approvals(&mut self.store, now);
+        let caller = match self.resolve(headers, method != "GET") {
+            Ok(caller) => caller,
+            Err(refused) => return refused,
+        };
+        let agent = caller.grant.as_ref().map_or(false, |g| get(g, "admin") != &json!(true));
+        let ctx = caller.ctx;
+        if get_str(&ctx, "credentialId") == "anonymous" {
+            return self.unauthenticated(headers, "Approvals are decided by a person, signed in to the app.");
+        }
+        let owner = !agent && get_str(&ctx, "role") == "owner";
+        let sees = |row: &Value| {
+            if agent {
+                get(row, "credentialId") == get(&ctx, "credentialId")
+            } else {
+                owner || get(row, "principal") == get(&ctx, "principal")
+            }
+        };
+
+        if rest.is_empty() {
+            if method != "GET" {
+                return Self::err(405, "method_not_allowed", "GET lists approval requests.");
+            }
+            let status = q.get("status");
+            let mut rows: Vec<Value> = self
+                .store
+                .rows("approvals")
+                .into_iter()
+                .map(|(_, row)| row)
+                .filter(|row| sees(row) && status.map_or(true, |s| get_str(row, "status") == s.as_str()))
+                .collect();
+            rows.sort_by(|a, b| js_cmp(get_str(b, "createdAt"), get_str(a, "createdAt")));
+            let listed: Vec<Value> =
+                rows.iter().map(|row| approval_wire(row, &self.approval_url(headers, get_str(row, "id")))).collect();
+            return (200, json!({ "a2app": true, "approvals": listed }));
+        }
+
+        let id = &rest[0];
+        let Some(row) = self.store.row("approvals", id).filter(|row| rest.len() == 1 && sees(row)) else {
+            return Self::err(404, ERR_APPROVAL_NOT_FOUND, &format!("No approval request \"{id}\"."));
+        };
+        let url = self.approval_url(headers, get_str(&row, "id"));
+        if method == "GET" {
+            return (200, json!({ "a2app": true, "approval": approval_wire(&row, &url) }));
+        }
+        if method != "POST" {
+            return Self::err(405, "method_not_allowed", "GET reads a request; POST decides it.");
+        }
+        if agent {
+            return Self::err_with(
+                403,
+                "not_a_person",
+                "A person decides an approval request, on the app's account page. An agent's credential cannot.",
+                &[("url", json!(url))],
+            );
+        }
+        if get_str(&row, "status") != "pending" {
+            let message = format!("This request was decided already: {}.", js_string(get(&row, "status")));
+            return Self::err_with(409, ERR_APPROVAL_DECIDED, &message, &[("approval", approval_wire(&row, &url))]);
+        }
+        let Some(approve) = body.get("approve").and_then(Value::as_bool) else {
+            return Self::err(400, "usage", "Decide with {\"approve\": true} or {\"approve\": false}.");
+        };
+        let principal = get_str(&ctx, "principal").to_string();
+        let by = match self.principal_info(&principal).map(|p| get(&p, "name").clone()) {
+            Some(name) if !name.is_null() => name,
+            _ => json!(principal),
+        };
+        let mut decided = row.clone();
+        decided["decidedAt"] = json!(now_iso());
+        decided["decidedBy"] = by;
+        let operation = js_string(get(&row, "operation"));
+        let audited = format!("approval:{operation}");
+        let row_id = js_string(get(&row, "id"));
+
+        if !approve {
+            self.audit(Some(&ctx), &audited, Some(&row_id), false, Some(ERR_APPROVAL_DECLINED));
+            decided["status"] = json!("declined");
+            return self.settle(headers, decided);
+        }
+
+        // The call runs as the agent that asked, with what it holds now.
+        let grant = self.store.grant_by_id(get_str(&row, "credentialId"));
+        let ended = grant.as_ref().map_or(true, |g| {
+            let expired = get(g, "expiresAt").as_str().map_or(false, |at| iso_epoch_ms(at).map_or(false, |at| at <= now));
+            !get(g, "revokedAt").is_null() || expired
+        });
+        if ended {
+            let refused = Self::err(
+                401,
+                "credential_revoked",
+                "The agent's credential ended before the approval: nothing ran. The agent can ask again.",
+            );
+            return self.settle_failed(headers, decided, refused);
+        }
+        let info = self.principal_info(get_str(&row, "principal"));
+        let allowed = self.permissions(info.as_ref());
+        let scopes: Vec<String> = grant
+            .as_ref()
+            .and_then(|g| get(g, "scopes").as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let needed = format!("op:{operation}");
+        let holds = allowed.map_or(false, |allowed| allowed.contains(&needed) && self.expand_scopes(&scopes).contains(&needed));
+        let Some(info) = info.filter(|_| holds) else {
+            let refused =
+                Self::err(403, ERR_INSUFFICIENT_SCOPE, &format!("The agent no longer holds op:{operation}: nothing ran."));
+            return self.settle_failed(headers, decided, refused);
+        };
+        let (Some(decl), Some(runner)) = (self.op_decl(&operation), (self.runner_lookup)(&operation)) else {
+            let refused = Self::err(404, "unknown_operation", &format!("The app no longer has \"{operation}\": nothing ran."));
+            return self.settle_failed(headers, decided, refused);
+        };
+        let asker = Self::call_ctx(
+            get_str(&row, "credentialId"),
+            get(&row, "agentName"),
+            get_str(&row, "principal"),
+            get_str(&info, "role"),
+        );
+        let args = get(&row, "args").clone();
+        let many = match Self::calls_of(&decl, &args) {
+            None => None,
+            Some(Ok(calls)) => Some(calls),
+            Some(Err(refused)) => return self.settle_failed(headers, decided, refused),
+        };
+        let batch = many.is_some();
+        let calls = many.unwrap_or_else(|| vec![args.clone()]);
+        if let Some(refused) = Self::guard_calls(&decl, &calls, batch) {
+            return self.settle_failed(headers, decided, refused);
+        }
+        for call in &calls {
+            if let Some((record_id, why)) = self.blocked_here(&decl, call, &asker, headers) {
+                let message = format!("\"{operation}\" is not available on this record: {why}");
+                let refused = Self::err_with(409, ERR_OPERATION_BLOCKED, &message, &[("record", json!(record_id))]);
+                return self.settle_failed(headers, decided, refused);
+            }
+        }
+        if !get(&row, "preview").is_null() {
+            let current = match self.preview_of(&decl, &calls, batch, &asker) {
+                Ok(current) => current,
+                Err(refused) => return self.settle_failed(headers, decided, refused),
+            };
+            let now_shows = current.as_ref().map_or(Value::Null, |p| get(p, "result").clone());
+            if stable_json(&now_shows) != stable_json(get(get(&row, "preview"), "result")) {
+                self.audit(Some(&ctx), &audited, Some(&row_id), false, Some(ERR_APPROVAL_CHANGED));
+                decided["status"] = json!("changed");
+                decided["preview"] = json!(current);
+                return self.settle(headers, decided);
+            }
+        }
+        let (status, reply) = self.run_calls(&decl, runner, &calls, batch, &asker, None);
+        self.audit(Some(&ctx), &audited, Some(&row_id), status < 300, None);
+        if status >= 300 {
+            return self.settle_failed(headers, decided, (status, reply));
+        }
+        decided["status"] = json!("done");
+        decided["result"] = get(&reply, if batch { "results" } else { "result" }).clone();
+        self.settle(headers, decided)
     }
 
     // -- tasks / events -----------------------------------------------------
@@ -7066,6 +7797,14 @@ fn desk(operations: Value) -> AdapterConfig {
         let fired = store.trigger("note.due", &json!({ "note": args["note"] }), Some("summarize"))?;
         Ok(json!({ "ok": true, "queued": fired["taskId"] }))
     }
+    /// Refuses the call it is given `ok: false`, so a batch can fail part way.
+    fn checked(args: &Value, _: &Value, store: &mut Store) -> Result<Value, OperationError> {
+        if args["ok"] == false {
+            return Err(OperationError::new("not_ok", "It is not ok.").status(422));
+        }
+        logged(store, json!({ "op": "check", "args": args }));
+        Ok(json!({ "checked": true }))
+    }
     fn runners(name: &str) -> Option<OperationRunner> {
         match name {
             "wipe" => Some(OperationRunner::from(wipe as Runner)),
@@ -7073,6 +7812,7 @@ fn desk(operations: Value) -> AdapterConfig {
             "list-done" => Some(OperationRunner::from(list_done as Runner<OperationError>)),
             "count" => Some(OperationRunner::from(count as Runner)),
             "stamp" => Some(OperationRunner::from(stamp as Runner)),
+            "check" => Some(OperationRunner::from(checked as Runner<OperationError>)),
             _ => None,
         }
     }
@@ -7104,6 +7844,7 @@ fn desk(operations: Value) -> AdapterConfig {
         credential_hint: None,
         env: None,
         app_version: None,
+        manual_path: None,
     }
 }
 
@@ -7119,6 +7860,8 @@ fn desk_operations() -> Value {
         { "name": "stamp", "destructive": false, "module": "desk",
           "params": { "note": { "type": "ref", "entity": "notes", "required": true } } },
         { "name": "unbuilt", "destructive": true, "module": "desk", "params": {} },
+        { "name": "check", "destructive": false, "module": "desk",
+          "params": { "ok": { "type": "boolean", "required": true } } },
     ])
 }
 
@@ -7258,7 +8001,7 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         failures,
         "ten tools, pinned",
         &json!([tools.as_array().map(Vec::len), hash_secret(&js_json(tools))]),
-        &json!([10, "f6040a52cbea519561125ec50312a8a5a26fb57dadbda4240b1e719967eb5850"]),
+        &json!([10, "fb81cb7a5a783447d94686677509b2ea716e159638be9fc780e1616277c8f35b"]),
     );
     let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../spec/v0_2/mcp-tools.json");
     if let Some(spec) = std::fs::read_to_string(spec).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -7428,6 +8171,8 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         ("describe: the root", "describe", json!({}), "level", json!("root")),
         ("describe: a `next` move, as written", "describe", json!({ "path": "describe/desk?all=true" }), "level", json!("module")),
         ("describe: a record", "describe", json!({ "path": "desk/notes/a" }), "id", json!("a")),
+        ("describe: an operation", "describe", json!({ "path": "desk/wipe" }), "level", json!("operation")),
+        ("describe: the manual, as a `next` move", "describe", json!({ "path": "describe/manual" }), "level", json!("manual")),
         ("describe: find", "describe", json!({ "find": "note" }), "level", json!("find")),
         ("describe: an empty find", "describe", json!({ "find": "" }), "code", json!("usage")),
         ("describe: out of the surface goes nowhere", "describe", json!({ "path": "../../ops/wipe" }), "code", json!("unknown_module")),
@@ -7569,36 +8314,53 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
             "unknown_operation", "unknown_operation", 1, 0,
         ]),
     );
-    let run = |app: &mut Adapter, args: Value, approval: Option<&Value>, extra: &[(&str, &str)]| {
-        let mut call = json!({ "operation": "wipe", "args": args });
-        if let Some(key) = approval {
-            call["approval"] = key.clone();
-        }
-        let mut headers = vec![ADMIN];
-        headers.extend(extra);
-        tool(app, "run_operation", call, &headers)
+    // An agent's destructive call waits for a person, who decides it over HTTP;
+    // the agent's same call collects the result.
+    let (helper, helper_grant) = app.mint_credential(OWNER, Some("helper"), vec!["*".into()], 3600, None);
+    let as_helper = [("x-a2app-token", helper.as_str())];
+    let run = |app: &mut Adapter, args: Value, headers: &[(&str, &str)]| {
+        tool(app, "run_operation", json!({ "operation": "wipe", "args": args }), headers)
     };
     let spring = || json!({ "reason": "spring" });
-    let asked = run(&mut app, spring(), None, &[]);
-    let key = asked["approvalKey"].clone();
-    let http_asked = sent(&mut app, "POST", "/api/ops/wipe", &[ADMIN], Some(spring()));
-    let by_header = run(&mut app, spring(), None, &[("x-a2app-approval", key.as_str().unwrap_or(""))]);
+    let asked = run(&mut app, spring(), &as_helper);
+    let request = asked["approval"].clone();
+    let request_id = request["id"].as_str().unwrap_or("").to_string();
+    let http_asked = sent(&mut app, "POST", "/api/ops/wipe", &as_helper, Some(spring()));
     check(
         failures,
-        "MCP: a destructive operation asks first, with HTTP's key; an approval sent as a header is not one",
-        &json!([asked["_error"], asked["code"], body_of(&http_asked)["approvalKey"] == key, by_header["reason"], ran(&app).len()]),
-        &json!([true, "approval_required", true, "asked", 1]),
+        "MCP: an agent's destructive operation waits for a person, with the link and no key; HTTP finds the same request",
+        &json!([
+            asked["_error"], asked["code"], request["status"],
+            request["url"] == json!(format!("http://app.test/_a2app/account#approval={request_id}")),
+            asked.get("approvalKey").is_none(), body_of(&http_asked)["approval"]["id"] == request["id"], ran(&app).len(),
+        ]),
+        &json!([true, "approval_required", "pending", true, true, true, 1]),
+    );
+    let stale_key = tool(&mut app, "run_operation", json!({ "operation": "wipe", "args": spring(), "approval": "x" }), &as_helper);
+    check(failures, "MCP: run_operation takes no approval", &stale_key["message"], &json!("run_operation takes no \"approval\" (it takes: operation, args, idempotencyKey)."));
+    let decided = sent(&mut app, "POST", &format!("/api/_a2app/approvals/{request_id}"), &[ADMIN], Some(json!({ "approve": true })));
+    check(
+        failures,
+        "MCP: a person approves, and the call runs once, as the agent, with the arguments it sent",
+        &json!([
+            body_of(&decided)["approval"]["status"],
+            app.store.all_records("ran").last().map(|r| json!([r["op"], r["args"], r["principal"]])),
+        ]),
+        &json!(["done", ["wipe", { "reason": "spring" }, "owner"]]),
+    );
+    let collected = run(&mut app, spring(), &as_helper);
+    let anew = run(&mut app, spring(), &as_helper);
+    check(
+        failures,
+        "MCP: the agent's same call collects the result, once; the next one asks anew",
+        &json!([collected["result"], collected["approval"]["status"], anew["code"], anew["approval"]["id"] != json!(request_id), ran(&app).len()]),
+        &json!([{ "wiped": true }, "done", "approval_required", true, 2]),
     );
     check(
         failures,
-        "MCP: a key for other arguments does not run it; the approved call runs, once, with the arguments as sent",
-        &json!([
-            run(&mut app, json!({ "reason": "else" }), Some(&key), &[])["reason"],
-            run(&mut app, spring(), Some(&key), &[])["result"],
-            run(&mut app, spring(), Some(&key), &[])["reason"],
-            app.store.all_records("ran").last().map(|r| json!([r["op"], r["args"], r["principal"]])),
-        ]),
-        &json!(["mismatch", { "wiped": true }, "spent", ["wipe", { "reason": "spring" }, "owner"]]),
+        "MCP: the person's own call (the admin credential) runs without asking",
+        &run(&mut app, json!({ "reason": "own" }), &[ADMIN])["result"],
+        &json!({ "wiped": true }),
     );
     let missing = tool(&mut app, "run_operation", json!({ "operation": "stamp" }), &[ADMIN]);
     check(failures, "MCP: an operation's parameters are guarded", &missing["code"], &json!("missing_required"));
@@ -7635,6 +8397,31 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
         "a write over MCP is audited as its caller's",
         &json!(row.map(|r| json!([r["credentialId"], r["agentName"], r["principal"]]))),
         &json!(["cred_local", "local", "owner"]),
+    );
+    let approved = audited.iter().find(|e| e["target"] == "op:wipe" && e["outcome"] == "ok");
+    let decision = audited.iter().find(|e| e["target"] == "approval:wipe");
+    check(
+        failures,
+        "…an approved call as the agent's, and the decision as the person's",
+        &json!([
+            approved.map(|r| json!([r["credentialId"] == helper_grant["credentialId"], r["agentName"]])),
+            decision.map(|r| json!([r["credentialId"], r["recordId"], r["outcome"]])),
+        ]),
+        &json!([[true, "helper"], ["cred_local", request_id, "ok"]]),
+    );
+
+    // Many in one call.
+    let before = ran(&app).len();
+    let batch = |app: &mut Adapter, operation: &str, args: Value| {
+        tool(app, "run_operation", json!({ "operation": operation, "args": args }), &[ADMIN])
+    };
+    let many = batch(&mut app, "check", json!({ "items": [{ "ok": true }, {}] , "ok": true }));
+    let unchecked = batch(&mut app, "check", json!({ "items": [{ "ok": true }, {}] }));
+    check(
+        failures,
+        "MCP: items run an operation once each, other arguments apply to every item, and every item is checked first",
+        &json!([many["ok"], many["results"], unchecked["code"], unchecked["item"], ran(&app).len() - before]),
+        &json!([true, [{ "checked": true }, { "checked": true }], "missing_required", 1, 2]),
     );
 
     // An app with accounts: a credential for everything, and never a session.
@@ -7709,114 +8496,301 @@ fn selftest_transports(failures: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Approvals (spec/v0_2/approvals.md): what a key covers, who it works for, and
-/// when it ends. The case this exists for: an agent asks to clear what is done,
-/// the person marks one more thing done and approves, and both go. The other half
-/// matters as much: an approval survives everything that does not change what
-/// the call would do, or a busy app could never approve anything.
+/// Approvals (spec/v0_2/approvals.md): an agent's destructive call waits for a
+/// person, who decides it on the account page; approving runs it as the agent,
+/// and the agent's same call collects the outcome, once. The case previews
+/// exist for: an agent asks to clear what is done, one more thing is marked done
+/// before the person approves, and nothing runs. The other half matters as
+/// much: a request survives everything that does not change what the call
+/// would do, or a busy app could never approve anything.
 fn selftest_approvals(failures: &mut Vec<String>) -> Result<(), String> {
-    fn op_as(app: &mut Adapter, token: &str, name: &str, args: Value, key: &Value) -> Value {
-        let mut headers = vec![("x-a2app-token", token)];
-        if let Some(key) = key.as_str() {
-            headers.push(("x-a2app-approval", key));
-        }
-        let answer = sent(app, "POST", &format!("/api/ops/{name}"), &headers, Some(args));
+    const ADMIN: &str = "admin-token";
+    /// One request with these headers: its JSON, the status folded in as
+    /// `_status`.
+    fn call(app: &mut Adapter, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Value {
+        let answer = sent(app, method, path, headers, body);
         let mut out = body_of(&answer);
-        out["_status"] = json!(answer.status);
+        if out.is_object() {
+            out["_status"] = json!(answer.status);
+        }
         out
     }
-    fn op(app: &mut Adapter, name: &str, args: Value, key: &Value) -> Value {
-        op_as(app, "admin-token", name, args, key)
+    fn op_as(app: &mut Adapter, token: &str, name: &str, args: Value) -> Value {
+        call(app, "POST", &format!("/api/ops/{name}"), &[("x-a2app-token", token)], Some(args))
+    }
+    /// The person (the admin credential) decides the request an answer opened.
+    fn decide(app: &mut Adapter, asked: &Value, approve: bool) -> Value {
+        let path = format!("/api/_a2app/approvals/{}", asked["approval"]["id"].as_str().unwrap_or(""));
+        call(app, "POST", &path, &[("x-a2app-token", ADMIN)], Some(json!({ "approve": approve })))
+    }
+    fn read(app: &mut Adapter, id: &str, token: &str) -> Value {
+        call(app, "GET", &format!("/api/_a2app/approvals/{id}"), &[("x-a2app-token", token)], None)
+    }
+    /// The ids a caller is listed, or null when it is refused.
+    fn listed(app: &mut Adapter, headers: &[(&str, &str)], query: &str) -> Value {
+        let answer = call(app, "GET", &format!("/api/_a2app/approvals{query}"), headers, None);
+        json!(answer["approvals"].as_array().map(|a| a.iter().map(|r| r["id"].clone()).collect::<Vec<_>>()))
     }
     fn set(app: &mut Adapter, id: &str, fields: Value) {
-        sent(app, "PATCH", &format!("/api/collections/notes/records/{id}"), &[("x-a2app-token", "admin-token")], Some(fields));
+        sent(app, "PATCH", &format!("/api/collections/notes/records/{id}"), &[("x-a2app-token", ADMIN)], Some(fields));
     }
     fn add(app: &mut Adapter, fields: Value) -> String {
-        let made = sent(app, "POST", "/api/collections/notes/records", &[("x-a2app-token", "admin-token")], Some(fields));
+        let made = sent(app, "POST", "/api/collections/notes/records", &[("x-a2app-token", ADMIN)], Some(fields));
         get_str(&body_of(&made), "id").to_string()
     }
+    /// An agent's credential: its token and its id.
+    fn agent(app: &mut Adapter, name: &str, scopes: &[&str]) -> (String, String) {
+        let scopes = scopes.iter().map(|s| s.to_string()).collect();
+        let (token, grant) = app.mint_credential(OWNER, Some(name), scopes, 3600, None);
+        (token, get_str(&grant, "credentialId").to_string())
+    }
+    let keys = |v: &Value| -> Vec<String> { v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default() };
     let ran = |app: &Adapter| app.store.all_records("ran").len();
+    let last_ran = |app: &Adapter| app.store.all_records("ran").last().map(|r| json!([r["op"], r["args"], r["principal"]]));
+    let requests = |app: &Adapter| app.store.rows("approvals").len();
     let ids = |preview: &Value| -> Vec<Value> {
         preview["tasks"].as_array().map(|a| a.iter().map(|t| t["id"].clone()).collect()).unwrap_or_default()
     };
-    let none = Value::Null;
+    let page = [("origin", "http://app.test"), ("sec-fetch-site", "same-origin")];
 
     // Without a preview.
     let mut app = Adapter::new(desk(desk_operations()))?;
+    let (helper, _) = agent(&mut app, "helper", &["*"]);
+    let as_helper = [("x-a2app-token", helper.as_str())];
     let reason = || json!({ "reason": "spring" });
-    let asked = op(&mut app, "wipe", reason(), &none);
+    let asked = op_as(&mut app, &helper, "wipe", reason());
+    let id = asked["approval"]["id"].as_str().unwrap_or("").to_string();
+    let url = format!("http://app.test/_a2app/account#approval={id}");
+    let expected = json!({
+        "a2app": true, "ok": false, "code": "approval_required",
+        "message": format!(
+            "\"wipe\" needs a person's approval before it runs. Send the person this link to approve it: {url} \
+             Once they approve, it runs: make the same call again to get its result."
+        ),
+        "operation": "wipe",
+        "approval": { "id": id, "status": "pending", "url": url, "expiresAt": asked["approval"]["expiresAt"] },
+        "_status": 428,
+    });
     check(
         failures,
-        "asking: 428, with why, and the key it always was; nothing is previewed",
-        &asked,
-        &json!({
-            "a2app": true, "ok": false, "code": "approval_required",
-            "message": "Operation \"wipe\" is destructive and requires approval.",
-            "approvalKey": approval_key("wipe", &reason()), "reason": "asked", "_status": 428,
-        }),
+        "an agent's destructive call waits for a person: 428, the link, and no key and no preview",
+        &json!(js_json(&asked)),
+        &json!(js_json(&expected)),
     );
-    let key = asked["approvalKey"].clone();
-    set(&mut app, "b", json!({ "done": true }));
-    let first = op(&mut app, "wipe", reason(), &key);
-    let again = op(&mut app, "wipe", reason(), &key);
-    let other = op(&mut app, "wipe", json!({ "reason": "else" }), &key);
+    let seen = read(&mut app, &id, &helper)["approval"].clone();
+    let lasts = |r: &Value| {
+        let at = |k: &str| r[k].as_str().and_then(iso_epoch_ms).unwrap_or(0);
+        at("expiresAt") - at("createdAt")
+    };
     check(
         failures,
-        "a change to the data does not end it; it runs once, and for no other arguments",
-        &json!([first["result"], again["reason"], again["message"], other["reason"], other["message"], ran(&app)]),
+        "…a request a person has a day to decide, saying the call and who asked",
         &json!([
-            { "wiped": true },
-            "spent", "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.",
-            "mismatch", "Approval key does not match this exact call. Nothing was run: ask again.",
-            1,
+            id.starts_with("apr_") && id.len() == 28, keys(&seen), seen["args"], seen["agentName"], seen["principal"],
+            lasts(&seen), ran(&app),
+        ]),
+        &json!([
+            true, ["id", "status", "url", "operation", "args", "agentName", "principal", "createdAt", "expiresAt"],
+            { "reason": "spring" }, "helper", "owner", APPROVAL_PENDING_MS, 0,
         ]),
     );
+    let again = op_as(&mut app, &helper, "wipe", reason());
+    check(
+        failures,
+        "asking again finds the same request",
+        &json!([again["_status"], again["approval"]["id"] == json!(id), requests(&app)]),
+        &json!([428, true, 1]),
+    );
+    let (other, _) = agent(&mut app, "other", &["*"]);
+    let as_other = [("x-a2app-token", other.as_str())];
+    let as_admin = [("x-a2app-token", ADMIN)];
+    check(
+        failures,
+        "an agent lists its own requests and no other's; a person lists every one, by status too",
+        &json!([
+            listed(&mut app, &as_helper, ""), listed(&mut app, &as_other, ""), listed(&mut app, &as_admin, ""),
+            listed(&mut app, &page, ""), listed(&mut app, &as_admin, "?status=pending"),
+            listed(&mut app, &as_admin, "?status=done"),
+        ]),
+        &json!([[id], [], [id], [id], [id], []]),
+    );
+    let not_theirs = read(&mut app, &id, &other);
+    let deciding = call(&mut app, "POST", &format!("/api/_a2app/approvals/{id}"), &as_helper, Some(json!({ "approve": true })));
+    check(
+        failures,
+        "another agent is told there is no such request, and the agent that asked cannot decide it",
+        &json!([not_theirs["_status"], not_theirs["code"], deciding["_status"], deciding["code"], deciding["url"]]),
+        &json!([404, "approval_not_found", 403, "not_a_person", url]),
+    );
+    let refusal = |r: Value| json!([r["_status"], r["code"]]);
+    check(
+        failures,
+        "a request is read with GET and decided with POST, by a caller with a credential, with true or false",
+        &json!([
+            refusal(call(&mut app, "GET", "/api/_a2app/approvals", &[], None)),
+            refusal(call(&mut app, "PUT", &format!("/api/_a2app/approvals/{id}"), &as_admin, Some(json!({})))),
+            refusal(call(&mut app, "POST", "/api/_a2app/approvals", &as_admin, Some(json!({})))),
+            refusal(read(&mut app, "apr_nope", ADMIN)),
+            refusal(read(&mut app, &format!("{id}/more"), ADMIN)),
+            refusal(call(&mut app, "POST", &format!("/api/_a2app/approvals/{id}"), &as_admin, Some(json!({ "approve": "yes" })))),
+            ran(&app),
+        ]),
+        &json!([
+            [401, "agent_token_required"], [405, "method_not_allowed"], [405, "method_not_allowed"],
+            [404, "approval_not_found"], [404, "approval_not_found"], [400, "usage"], 0,
+        ]),
+    );
+    let decided = decide(&mut app, &asked, true);
+    let approval = decided["approval"].clone();
+    check(
+        failures,
+        "a person approves, and the call runs once, as the agent, with the arguments it sent",
+        &json!([
+            decided["_status"], approval["status"], approval["result"], approval["decidedBy"],
+            approval["decidedAt"].is_string(), ran(&app), last_ran(&app),
+        ]),
+        &json!([200, "done", { "wiped": true }, "Owner", true, 1, ["wipe", { "reason": "spring" }, "owner"]]),
+    );
+    let twice = decide(&mut app, &asked, false);
+    check(
+        failures,
+        "a decided request is not decided again",
+        &json!([twice["_status"], twice["code"], twice["message"], twice["approval"]["status"]]),
+        &json!([409, "approval_decided", "This request was decided already: done.", "done"]),
+    );
+    let collected = op_as(&mut app, &helper, "wipe", reason());
+    check(
+        failures,
+        "the agent's same call collects the result, with the request",
+        &json!([keys(&collected), collected["result"], collected["approval"]["status"], collected["approval"]["id"] == json!(id), ran(&app)]),
+        &json!([["a2app", "ok", "operation", "approval", "result", "_status"], { "wiped": true }, "done", true, 1]),
+    );
+    let anew = op_as(&mut app, &helper, "wipe", reason());
+    check(
+        failures,
+        "…once: the request is gone, and the same call asks anew",
+        &json!([read(&mut app, &id, ADMIN)["code"], anew["_status"], anew["approval"]["id"] != json!(id), ran(&app)]),
+        &json!(["approval_not_found", 428, true, 1]),
+    );
+    let declined = decide(&mut app, &anew, false);
+    let told = op_as(&mut app, &helper, "wipe", reason());
+    check(
+        failures,
+        "a person declines: nothing runs, and the agent is told so, once",
+        &json!([
+            declined["approval"]["status"], declined["approval"]["decidedBy"], told["_status"], told["code"], told["message"],
+            told["operation"], told["approval"]["status"], ran(&app), op_as(&mut app, &helper, "wipe", reason())["_status"],
+        ]),
+        &json!([
+            "declined", "Owner", 403, "approval_declined", "Owner declined \"wipe\". It did not run.", "wipe", "declined", 1, 428,
+        ]),
+    );
+    check(
+        failures,
+        "a person's own call runs without asking: the admin credential, and the app's own View",
+        &json!([
+            op_as(&mut app, ADMIN, "wipe", json!({}))["_status"],
+            call(&mut app, "POST", "/api/ops/wipe", &page, Some(json!({})))["_status"],
+            ran(&app),
+        ]),
+        &json!([200, 200, 3]),
+    );
+    let open = requests(&app);
     check(
         failures,
         "arguments are guarded before anyone is asked, and a call that cannot run asks for nothing",
         &json!([
-            op(&mut app, "wipe", json!({ "nope": 1 }), &none)["code"],
-            op(&mut app, "unbuilt", json!({}), &none)["_status"],
-            op(&mut app, "wipe", json!({}), &json!(""))["reason"],
+            op_as(&mut app, &helper, "wipe", json!({ "nope": 1 }))["code"],
+            op_as(&mut app, &helper, "unbuilt", json!({}))["_status"],
+            requests(&app) == open,
         ]),
-        &json!(["unknown_field", 501, "asked"]),
+        &json!(["unknown_field", 501, true]),
     );
-
-    // For one caller: the credential, and the principal.
-    let mut app = Adapter::new(desk(desk_operations()))?;
-    let (second, _) = app.mint_credential(OWNER, Some("two"), vec!["*".into()], 3600, None);
-    let asked = op(&mut app, "wipe", json!({}), &none)["approvalKey"].clone();
-    let borrowed = op_as(&mut app, &second, "wipe", json!({}), &asked);
-    let own = op(&mut app, "wipe", json!({}), &asked);
-    let theirs = op_as(&mut app, &second, "wipe", json!({}), &borrowed["approvalKey"]);
+    let audited = app.store.audit_tail(1000);
+    let asking = audited.iter().filter(|e| e["target"] == "op:wipe" && e["code"] == "approval_required").count();
+    let decisions: Vec<Value> =
+        audited.iter().filter(|e| e["target"] == "approval:wipe").map(|e| json!([e["credentialId"], e["outcome"]])).collect();
     check(
         failures,
-        "another credential's key does not run it, the one that asked still can, and the other was given its own",
-        &json!([borrowed["_status"], borrowed["reason"], own["result"], theirs["result"], ran(&app)]),
-        &json!([428, "spent", { "wiped": true }, { "wiped": true }, 2]),
+        "the audit keeps each request asked for, and each decision as the person's",
+        &json!([asking, decisions]),
+        &json!([3, [["cred_local", "ok"], ["cred_local", "rejected"]]]),
     );
-    let as_mia = json!({ "credentialId": "cred_local", "principal": "usr_mia" });
-    let held = json!({ "credentialId": "cred_local", "principal": OWNER });
-    judge_approval(&mut app.store, "wipe", &json!({}), &held, None, None);
-    let theirs = judge_approval(&mut app.store, "wipe", &json!({}), &as_mia, Some(&approval_key("wipe", &json!({}))), None);
-    check(failures, "…nor another principal's", &json!(theirs.map(|(_, extra)| extra[1].1.clone())), &json!("spent"));
 
-    // A refusal is not a dead end: it carries a key that works.
-    let asked = op(&mut app, "wipe", json!({}), &none)["approvalKey"].clone();
-    for (entry, _) in app.store.rows("approvals") {
-        app.store.put_row("approvals", &entry, &json!({ "expiresAt": epoch_ms_now() - 1 }));
-    }
-    let late = op(&mut app, "wipe", json!({}), &asked);
-    let retried = op(&mut app, "wipe", json!({}), &late["approvalKey"]);
-    let junk = op(&mut app, "wipe", json!({}), &json!("nope"));
+    // A request nobody decides in a day is gone, and so is a decided one
+    // nobody collects.
+    let late = || json!({ "reason": "late" });
+    let first = op_as(&mut app, &helper, "wipe", late());
+    let first_id = first["approval"]["id"].as_str().unwrap_or("").to_string();
+    let mut row = app.store.row("approvals", &first_id).unwrap_or_default();
+    row["expiresAt"] = json!(iso_of_ms(epoch_ms_now() - 1));
+    app.store.put_row("approvals", &first_id, &row);
+    let renewed = op_as(&mut app, &helper, "wipe", late());
+    let renewed_id = renewed["approval"]["id"].as_str().unwrap_or("").to_string();
     check(
         failures,
-        "a key expires, and one that is not a key is refused: each with one that works",
-        &json!([late["reason"], retried["result"], junk["reason"], op(&mut app, "wipe", json!({}), &junk["approvalKey"])["result"]]),
-        &json!(["spent", { "wiped": true }, "mismatch", { "wiped": true }]),
+        "a request nobody decides in a day is gone, and the same call asks anew",
+        &json!([renewed["_status"], renewed_id != first_id, app.store.row("approvals", &first_id).is_none()]),
+        &json!([428, true, true]),
+    );
+    let kept = decide(&mut app, &renewed, true);
+    let mut row = app.store.row("approvals", &renewed_id).unwrap_or_default();
+    row["decidedAt"] = json!(iso_of_ms(epoch_ms_now() - APPROVAL_KEPT_MS - 1));
+    app.store.put_row("approvals", &renewed_id, &row);
+    check(
+        failures,
+        "…and a decided one nobody collects is kept a day",
+        &json!([kept["approval"]["status"], read(&mut app, &renewed_id, ADMIN)["code"], op_as(&mut app, &helper, "wipe", late())["_status"]]),
+        &json!(["done", "approval_not_found", 428]),
     );
 
-    // Across a restart, for the same data.
+    // Approving re-checks the agent: a credential that ended, or a grant that
+    // no longer holds the operation, runs nothing.
+    let before = ran(&app);
+    let (short, short_id) = agent(&mut app, "short", &["*"]);
+    let ask_short = op_as(&mut app, &short, "wipe", json!({ "reason": "short" }));
+    call(&mut app, "DELETE", &format!("/api/_a2app/credentials/{short_id}"), &as_admin, None);
+    let ended = decide(&mut app, &ask_short, true)["approval"].clone();
+    let (narrow, narrow_id) = agent(&mut app, "narrow", &["op:wipe"]);
+    let ask_narrow = op_as(&mut app, &narrow, "wipe", json!({ "reason": "narrow" }));
+    let mut grant = app.store.grant_by_id(&narrow_id).unwrap_or_default();
+    grant["scopes"] = json!(["op:count"]);
+    app.store.put_grant(&grant);
+    let lost = decide(&mut app, &ask_narrow, true)["approval"].clone();
+    check(
+        failures,
+        "approving re-checks the agent's credential and its grant, and the request keeps why nothing ran",
+        &json!([ended["status"], ended["error"], lost["status"], lost["error"]["code"], lost["error"]["message"], ran(&app) - before]),
+        &json!([
+            "failed",
+            {
+                "status": 401, "code": "credential_revoked",
+                "message": "The agent's credential ended before the approval: nothing ran. The agent can ask again.", "extra": {},
+            },
+            "failed", "insufficient_scope", "The agent no longer holds op:wipe: nothing ran.", 0,
+        ]),
+    );
+    // A call that fails once approved keeps its error, and the agent collects it.
+    let (tidier, _) = agent(&mut app, "tidier", &["*"]);
+    let asking = op_as(&mut app, &tidier, "clear-done", json!({}));
+    app.store.put_record("notes", json!({ "id": "broken", "title": "x" }));
+    let broke = decide(&mut app, &asking, true)["approval"].clone();
+    let told = op_as(&mut app, &tidier, "clear-done", json!({}));
+    app.store.delete_record("notes", "broken");
+    check(
+        failures,
+        "a call that fails once approved keeps its error, and the agent's same call is given it",
+        &json!([
+            broke["status"], broke["error"], told["_status"], told["code"], told["retry"], told["operation"],
+            told["approval"]["status"],
+        ]),
+        &json!([
+            "failed", { "status": 503, "code": "upstream_down", "message": "The list is not available.", "extra": { "retry": true } },
+            503, "upstream_down", true, "clear-done", "failed",
+        ]),
+    );
+
+    // Across restarts: asked, approved and collected by three processes.
     let tmp = std::env::temp_dir().join(format!("a2app-selftest-{}", random_hex(8)));
     let db_path = tmp.join("db.sqlite");
     let restarted = |path: &Path| -> Result<Adapter, String> {
@@ -7824,85 +8798,89 @@ fn selftest_approvals(failures: &mut Vec<String>) -> Result<(), String> {
         config.store = Store::sqlite(path, config.store.seed)?;
         Adapter::new(config)
     };
-    let asked = op(&mut restarted(&db_path)?, "clear-done", json!({}), &none)["approvalKey"].clone();
-    let after = op(&mut restarted(&db_path)?, "clear-done", json!({}), &asked);
-    check(failures, "a key outlives a restart", &after["result"], &json!({ "cleared": true }));
+    let (token, asked) = {
+        let mut first = restarted(&db_path)?;
+        let (token, _) = agent(&mut first, "kept", &["*"]);
+        let asked = op_as(&mut first, &token, "clear-done", json!({}));
+        (token, asked)
+    };
+    let (shown, approved) = {
+        let mut second = restarted(&db_path)?;
+        (listed(&mut second, &as_admin, ""), decide(&mut second, &asked, true)["approval"]["status"].clone())
+    };
+    let collected = op_as(&mut restarted(&db_path)?, &token, "clear-done", json!({}));
+    check(
+        failures,
+        "a request outlives a restart: asked, approved and collected across three",
+        &json!([shown, approved, collected["_status"], collected["result"]]),
+        &json!([[asked["approval"]["id"]], "done", 200, { "cleared": true }]),
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 
     // With a preview.
     let mut app = Adapter::new(desk(desk_operations()))?;
-    let (narrow, _) = app.mint_credential(OWNER, Some("three"), vec!["op:clear-done".into()], 3600, None);
+    let (tidier, _) = agent(&mut app, "tidier", &["*"]);
+    let (narrow, _) = agent(&mut app, "narrow", &["op:clear-done"]);
     let tidy = || json!({ "why": "tidy" });
-    let asked = op(&mut app, "clear-done", tidy(), &none);
+    let asked = op_as(&mut app, &tidier, "clear-done", tidy());
     check(
         failures,
-        "the 428 says what it would do, and the key covers it",
+        "the 428 says what the call would do, and which operation said it",
         &json!([
-            asked["_status"], asked["reason"], asked["message"], asked["preview"], asked["previewOperation"],
-            asked.get("previewOmitted"), asked["approvalKey"] != json!(approval_key("clear-done", &tidy())),
+            keys(&asked), asked["preview"], asked["previewOperation"], asked["approval"]["status"],
+            read(&mut app, asked["approval"]["id"].as_str().unwrap_or(""), &tidier)["approval"]["preview"],
         ]),
         &json!([
-            428, "asked", "Operation \"clear-done\" is destructive and requires approval. What it would do is in `preview`.",
-            { "total": 1, "tasks": [{ "id": "a", "title": "A" }] }, "list-done", null, true,
+            ["a2app", "ok", "code", "message", "operation", "approval", "preview", "previewOperation", "_status"],
+            { "total": 1, "tasks": [{ "id": "a", "title": "A" }] }, "list-done", "pending",
+            { "total": 1, "tasks": [{ "id": "a", "title": "A" }] },
         ]),
-    );
-    check(
-        failures,
-        "…as the reference's key: sha256 of the RFC 8785 call and preview",
-        &json!(hash_secret(&stable_json(&json!({
-            "operation": "clear-done", "args": { "why": "tidy" }, "preview": { "total": 1, "tasks": [{ "id": "a", "title": "A" }] },
-        })))),
-        &asked["approvalKey"],
     );
     // The case this exists for.
     set(&mut app, "b", json!({ "done": true }));
-    let changed = op(&mut app, "clear-done", tidy(), &asked["approvalKey"]);
-    set(&mut app, "b", json!({ "done": false }));
-    let back = op(&mut app, "clear-done", tidy(), &asked["approvalKey"]);
+    let stale = decide(&mut app, &asked, true);
+    let again = op_as(&mut app, &tidier, "clear-done", tidy());
     check(
         failures,
-        "one more done: nothing runs, and the new list is shown with another key; the old one is spent",
+        "one more done before the person approves: nothing runs, the request shows what it would do now, and the call asks anew",
         &json!([
-            changed["_status"], changed["reason"], changed["message"], ids(&changed["preview"]), ran(&app),
-            changed["approvalKey"] != asked["approvalKey"], back["reason"],
+            stale["_status"], stale["approval"]["status"], ids(&stale["approval"]["preview"]), ran(&app),
+            again["_status"], again["approval"]["id"] != asked["approval"]["id"], ids(&again["preview"]),
         ]),
-        &json!([
-            428, "changed",
-            "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.",
-            ["a", "b"], 0, true, "spent",
-        ]),
+        &json!([200, "changed", ["a", "b"], 0, 428, true, ["a", "b"]]),
     );
     // Everything that does not change what it would do leaves it standing.
-    let standing = op(&mut app, "clear-done", tidy(), &none)["approvalKey"].clone();
     set(&mut app, "c", json!({ "title": "renamed, not done" }));
     add(&mut app, json!({ "title": "new, not done" }));
-    op(&mut app, "wipe", json!({}), &none);
-    let cleared = op(&mut app, "clear-done", tidy(), &standing);
-    let last = app.store.all_records("ran").last().map(|r| json!([r["op"], r["args"], r["principal"]]));
+    op_as(&mut app, ADMIN, "wipe", json!({}));
+    let approved = decide(&mut app, &again, true);
+    let last = last_ran(&app);
+    let collected = op_as(&mut app, &tidier, "clear-done", tidy());
     check(
         failures,
-        "unrelated writes do not end an approval, and the call runs as its caller with its own arguments",
-        &json!([cleared["result"], last]),
-        &json!([{ "cleared": true }, ["clear-done", { "why": "tidy" }, "owner"]]),
+        "unrelated writes do not end a request; approved, it runs as the agent, with its own arguments",
+        &json!([approved["approval"]["status"], approved["approval"]["result"], last, collected["_status"], collected["result"]]),
+        &json!(["done", { "cleared": true }, ["clear-done", { "why": "tidy" }, "owner"], 200, { "cleared": true }]),
     );
-    let named = op(&mut app, "clear-done", json!({}), &none)["approvalKey"].clone();
+    let named = op_as(&mut app, &tidier, "clear-done", json!({}));
     set(&mut app, "a", json!({ "title": "A, edited" }));
-    let edited = op(&mut app, "clear-done", json!({}), &named);
-    check(failures, "a listed record that changes does", &edited["reason"], &json!("changed"));
+    check(failures, "a listed record that changes does", &decide(&mut app, &named, true)["approval"]["status"], &json!("changed"));
     // The preview takes the call's own arguments, and nothing else.
     let in_x = || json!({ "tag": "x", "why": "tidy" });
-    let tagged = op(&mut app, "clear-done", in_x(), &none);
+    let tagged = op_as(&mut app, &tidier, "clear-done", in_x());
     set(&mut app, "c", json!({ "done": true }));
-    let outside = op(&mut app, "clear-done", in_x(), &tagged["approvalKey"]);
-    let for_x = op(&mut app, "clear-done", in_x(), &none)["approvalKey"].clone();
-    let for_y = op(&mut app, "clear-done", json!({ "tag": "y" }), &for_x);
-    let scoped = op_as(&mut app, &narrow, "clear-done", in_x(), &none);
-    let alone = op_as(&mut app, &narrow, "list-done", json!({}), &none);
+    let outside = decide(&mut app, &tagged, true);
+    let for_y = op_as(&mut app, &tidier, "clear-done", json!({ "tag": "y" }));
+    let scoped = op_as(&mut app, &narrow, "clear-done", in_x());
+    let alone = op_as(&mut app, &narrow, "list-done", json!({}));
     check(
         failures,
         "the preview takes the call's arguments, so a change outside them does not end it; its own scope is not asked for",
-        &json!([ids(&tagged["preview"]), outside["result"], for_y["reason"], ids(&scoped["preview"]), alone["code"]]),
-        &json!([["a"], { "cleared": true }, "mismatch", ["a"], "insufficient_scope"]),
+        &json!([
+            ids(&tagged["preview"]), outside["approval"]["status"], ids(&for_y["preview"]),
+            for_y["approval"]["id"] != tagged["approval"]["id"], ids(&scoped["preview"]), alone["code"],
+        ]),
+        &json!([["a", "b"], "done", ["c"], true, ["a", "b"], "insufficient_scope"]),
     );
     check(
         failures,
@@ -7911,21 +8889,96 @@ fn selftest_approvals(failures: &mut Vec<String>) -> Result<(), String> {
         &json!(0),
     );
 
+    // Many in one call.
+    let both = json!({ "items": [{ "reason": "one" }, { "reason": "two" }] });
+    let before = ran(&app);
+    let batched = op_as(&mut app, &tidier, "wipe", both.clone());
+    let shown = read(&mut app, batched["approval"]["id"].as_str().unwrap_or(""), &tidier)["approval"]["args"].clone();
+    let ran_batch = decide(&mut app, &batched, true)["approval"].clone();
+    let ran_args: Vec<Value> = app.store.all_records("ran").iter().skip(before).map(|r| r["args"].clone()).collect();
+    let collected = op_as(&mut app, &tidier, "wipe", both.clone());
+    check(
+        failures,
+        "a destructive batch is one request; approved, every item runs as the agent; the agent collects every result",
+        &json!([
+            batched["_status"], shown, ran_batch["status"], ran_batch["result"], ran_args, collected["results"],
+            collected.get("result").is_none(),
+        ]),
+        &json!([
+            428, both, "done", [{ "wiped": true }, { "wiped": true }], [{ "reason": "one" }, { "reason": "two" }],
+            [{ "wiped": true }, { "wiped": true }], true,
+        ]),
+    );
+    let previewed = op_as(&mut app, &tidier, "clear-done", json!({ "items": [{ "tag": "x" }, { "tag": "y" }] }));
+    check(
+        failures,
+        "…and a batch's preview is one answer per item",
+        &json!([previewed["previewOperation"], previewed["preview"].as_array().map(Vec::len), ids(&previewed["preview"][1])]),
+        &json!(["list-done", 2, ["c"]]),
+    );
+    let before = ran(&app);
+    let partial = op_as(&mut app, ADMIN, "check", json!({ "items": [{ "ok": true }, { "ok": false }, { "ok": true }] }));
+    check(
+        failures,
+        "a batch stops at the first item that fails, saying which, and what ran before it",
+        &json!(js_json(&json!([partial, ran(&app) - before]))),
+        &json!(js_json(&json!([{
+            "a2app": true, "ok": false, "code": "not_ok", "message": "Item 1: It is not ok.", "operation": "check",
+            "item": 1, "results": [{ "checked": true }], "_status": 422,
+        }, 1]))),
+    );
+    let before = ran(&app);
+    let refused = op_as(&mut app, ADMIN, "check", json!({ "items": [{ "ok": true }, {}, { "ok": "no" }] }));
+    let named: Vec<Value> = refused["violations"]
+        .as_array()
+        .map(|a| a.iter().map(|v| json!([v["item"], v["code"], v["field"]])).collect())
+        .unwrap_or_default();
+    check(
+        failures,
+        "every item is checked before any runs, each violation naming its item",
+        &json!([
+            refused["_status"], refused["code"], refused["item"], refused["message"].as_str().map_or(false, |m| m.starts_with("Item 1: ")),
+            named, ran(&app) - before,
+        ]),
+        &json!([400, "missing_required", 1, true, [[1, "missing_required", "ok"], [2, "invalid_boolean", "ok"]], 0]),
+    );
+    for items in [json!("two"), json!([]), json!([1]), json!([{}, []]), Value::Null] {
+        let refused = op_as(&mut app, ADMIN, "check", json!({ "items": items }));
+        check(
+            failures,
+            &format!("items {items} is refused: a non-empty list of objects"),
+            &json!([refused["_status"], refused["code"], refused["field"], refused["expected"]]),
+            &json!([400, "invalid_string", "items", "a list of objects"]),
+        );
+    }
+    let mut operations = desk_operations();
+    if let Some(count) = operations.as_array_mut().and_then(|ops| ops.iter_mut().find(|o| o["name"] == "count")) {
+        count["params"] = json!({ "items": { "type": "number" } });
+    }
+    let counted = op_as(&mut Adapter::new(desk(operations))?, ADMIN, "count", json!({ "items": 3 }));
+    check(
+        failures,
+        "an operation that declares `items` takes it as its own argument",
+        &json!([counted["_status"], counted["result"]]),
+        &json!([200, { "count": 1 }]),
+    );
+
     // What is shown, and what is kept.
     let mut big = Adapter::new(desk(desk_operations()))?;
+    let (bulk, _) = agent(&mut big, "bulk", &["*"]);
     for n in 0..200 {
         big.store.put_record("notes", json!({ "id": format!("t{n:03}"), "title": format!("Note number {n}"), "done": true }));
     }
-    let asked = op(&mut big, "clear-done", json!({}), &none);
+    let asked = op_as(&mut big, &bulk, "clear-done", json!({}));
     let shown = ids(&asked["preview"]).len();
     set(&mut big, "t199", json!({ "title": "changed past the cut" }));
-    let past = op(&mut big, "clear-done", json!({}), &asked["approvalKey"]);
+    let past = decide(&mut big, &asked, true);
     check(
         failures,
-        "a long preview is cut to the describe budget, saying how much was, and the key covers what was cut too",
+        "a long preview is cut to the describe budget, saying how much was, and the request covers what was cut too",
         &json!([
             js_len(&js_json(&asked["preview"])) <= DESCRIBE_BUDGET_CHARS, asked["preview"]["total"], shown > 10,
-            json!(shown + asked["previewOmitted"].as_u64().unwrap_or(0) as usize), past["reason"],
+            json!(shown + asked["previewOmitted"].as_u64().unwrap_or(0) as usize), past["approval"]["status"],
         ]),
         &json!([true, 201, true, 201, "changed"]),
     );
@@ -7945,32 +8998,37 @@ fn selftest_approvals(failures: &mut Vec<String>) -> Result<(), String> {
     );
     add(&mut big, json!({ "title": "x" }));
     big.store.put_record("notes", json!({ "id": "moving", "title": "m" }));
-    let moving = op(&mut big, "clear-done", json!({}), &none)["approvalKey"].clone();
-    let moved = op(&mut big, "clear-done", json!({}), &moving);
-    check(failures, "a preview that moves by itself never matches, and never runs", &moved["reason"], &json!("changed"));
+    let moving = op_as(&mut big, &bulk, "clear-done", json!({}));
+    check(
+        failures,
+        "a preview that moves by itself never matches, and never runs",
+        &decide(&mut big, &moving, true)["approval"]["status"],
+        &json!("changed"),
+    );
 
     // A preview that fails refuses the call with its own error.
     let mut app = Adapter::new(desk(desk_operations()))?;
+    let (asker, _) = agent(&mut app, "asker", &["*"]);
     app.store.put_record("notes", json!({ "id": "broken", "title": "x" }));
-    let refused = op(&mut app, "clear-done", json!({}), &none);
+    let refused = op_as(&mut app, &asker, "clear-done", json!({}));
     app.store.delete_record("notes", "broken");
     app.store.put_record("notes", json!({ "id": "crashes", "title": "x" }));
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let crashed = op(&mut app, "clear-done", json!({}), &none);
+    let crashed = op_as(&mut app, &asker, "clear-done", json!({}));
     std::panic::set_hook(quiet);
     check(
         failures,
-        "a preview that fails refuses the call with its own error, and so does one that crashes",
+        "a preview that fails refuses the call with its own error, and so does one that crashes; no request is opened",
         &json!([
-            refused["_status"], refused["code"], refused["retry"], refused.get("approvalKey"),
-            crashed["_status"], crashed["code"], crashed["message"], ran(&app),
+            refused["_status"], refused["code"], refused["retry"], refused.get("approval"),
+            crashed["_status"], crashed["code"], crashed["message"], ran(&app), requests(&app),
         ]),
-        &json!([503, "upstream_down", true, null, 500, "operation_failed", "The preview of \"clear-done\" threw: boom", 0]),
+        &json!([503, "upstream_down", true, null, 500, "operation_failed", "The preview of \"clear-done\" threw: boom", 0, 0]),
     );
 
     // The declaration: published, fingerprinted, and held to its rules.
-    let described = body_of(&sent(&mut app, "GET", "/api/_a2app/describe/desk/notes", &[("x-a2app-token", "admin-token")], None));
+    let described = body_of(&sent(&mut app, "GET", "/api/_a2app/describe/desk/notes", &as_admin, None));
     check(failures, "describe publishes the preview", &described["operations"][0]["preview"], &json!("list-done"));
     let with = json!([{ "name": "clear-done", "module": "planning", "destructive": true, "preview": "list-done", "entity": "tasks",
                         "params": { "tag": { "type": "string" } } }]);
@@ -8026,6 +9084,359 @@ fn selftest_approvals(failures: &mut Vec<String>) -> Result<(), String> {
     ] {
         check(failures, &format!("an app does not start when {why}"), &json!(changed(changes)), &json!(says));
     }
+    Ok(())
+}
+
+/// What an agent reads before it acts (A2APP-SPEC 3): each operation's
+/// parameters where the operation is found, one operation in full, the app's
+/// manual, an operation outside the caller's grant shown with the reason, a
+/// whoami that does not list every scope of an app the caller holds whole, and
+/// a level that overflows its budget losing detail before existence. Mirrors
+/// adapter-core's describe-surface test.
+fn selftest_describe(failures: &mut Vec<String>) -> Result<(), String> {
+    const ADMIN: &str = "admin-token";
+    fn tidy(_: &Value, _: &Value, _: &mut Store) -> Result<Value, String> {
+        Ok(json!({ "tidied": 1 }))
+    }
+    fn runners(name: &str) -> Option<OperationRunner> {
+        matches!(name, "tidy" | "file" | "archive").then(|| OperationRunner::from(tidy as Runner))
+    }
+    fn none(_: &str) -> Option<OperationRunner> {
+        None
+    }
+    fn build(
+        manual_path: Option<std::path::PathBuf>,
+        modules: Value,
+        operations: Value,
+        entities: Value,
+        runner_lookup: RunnerLookup,
+    ) -> Result<Adapter, String> {
+        Adapter::new(AdapterConfig {
+            app_id: "desk_app".into(),
+            app_name: Some("Desk".into()),
+            entities,
+            operations,
+            store: Store::memory(json!({ "notes": [{ "id": "n1", "title": "First" }] })),
+            token: ADMIN.into(),
+            permissions_of: None,
+            capabilities: json!({}),
+            modules,
+            allowed_origins: vec!["http://app.test".into()],
+            transports: None,
+            public_url: None,
+            runner_lookup,
+            events: json!([]),
+            auth_mode: "none".into(),
+            credential_hint: None,
+            env: None,
+            app_version: None,
+            manual_path,
+        })
+    }
+    fn read(app: &mut Adapter, path: &str, token: &str) -> Value {
+        body_of(&sent(app, "GET", path, &[("x-a2app-token", token)], None))
+    }
+    let op_row = |level: &Value, name: &str| -> Value {
+        level["operations"].as_array().and_then(|ops| ops.iter().find(|o| o["name"] == name)).cloned().unwrap_or(Value::Null)
+    };
+    let moves = |level: &Value| -> Vec<String> {
+        level["next"].as_array().map(|a| a.iter().map(js_string).collect()).unwrap_or_default()
+    };
+    let dir = std::env::temp_dir().join(format!("a2app-selftest-{}", random_hex(8)));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let manual = dir.join("AGENT_APP.md");
+    let text = "# Desk\n\nWhat this app is for, and how to do the common jobs.\n";
+    std::fs::write(&manual, text).map_err(|e| e.to_string())?;
+    let modules = json!([{ "name": "desk", "summary": "notes" }]);
+    let entities = json!({
+        "notes": { "module": "desk", "summary": "what people wrote", "fields": [{ "name": "title", "type": "string", "required": true }] },
+    });
+    let operations = json!([
+        {
+            "name": "tidy", "description": "Tidy the desk.", "destructive": false, "module": "desk",
+            "params": {
+                "mode": { "type": "enum", "values": ["quick", "deep"], "required": true, "description": "How hard to tidy." },
+                "note": { "type": "ref", "entity": "notes", "description": "Only this note." },
+            },
+        },
+        { "name": "file", "description": "File a note away.", "destructive": false, "module": "desk", "params": { "label": { "type": "string" } } },
+        {
+            "name": "archive", "description": "Archive a note.", "destructive": true, "module": "desk", "entity": "notes",
+            "params": { "note": { "type": "ref", "entity": "notes", "required": true } },
+        },
+    ]);
+    let mut app = build(Some(manual.clone()), modules.clone(), operations.clone(), entities.clone(), runners)?;
+    let (full, _) = app.mint_credential(OWNER, Some("full"), vec!["*".into()], 3600, None);
+    let (narrow, _) = app.mint_credential(OWNER, Some("narrow"), vec!["op:tidy".into(), "data:notes:read".into()], 3600, None);
+
+    // The module screen.
+    let module = read(&mut app, "/api/_a2app/describe/desk", &full);
+    check(
+        failures,
+        "a module shows each operation as the line that calls it",
+        &json!([js_json(&op_row(&module, "tidy")), op_row(&module, "file")["signature"]]),
+        &json!([
+            "{\"name\":\"tidy\",\"summary\":\"Tidy the desk.\",\"destructive\":false,\"signature\":\"--mode <quick|deep> [--note <ref:notes>]\"}",
+            "[--label <string>]",
+        ]),
+    );
+    check(
+        failures,
+        "…and moves to an entity, or to one operation in full",
+        &module["next"],
+        &json!(["describe/desk/{entity}", "describe/desk/{operation}"]),
+    );
+    let narrow_module = read(&mut app, "/api/_a2app/describe/desk", &narrow);
+    check(
+        failures,
+        "an operation outside the grant stays, with the reason; one inside it carries none",
+        &json!([op_row(&narrow_module, "file")["blocked"], op_row(&narrow_module, "tidy").get("blocked").is_some()]),
+        &json!(["not in your grant (op:file): ask the person for it", false]),
+    );
+    let all_names = read(&mut app, "/api/_a2app/describe/desk?all=true", &full);
+    check(
+        failures,
+        "?all=true is names only",
+        &json!([all_names["entities"], all_names["operations"]]),
+        &json!([[{ "name": "notes" }], [{ "name": "tidy", "destructive": false }, { "name": "file", "destructive": false }]]),
+    );
+
+    // One operation.
+    let op = read(&mut app, "/api/_a2app/describe/desk/tidy", &full);
+    let whole = json!({
+        "level": "operation", "path": "desk/tidy", "name": "tidy", "description": "Tidy the desk.", "destructive": false,
+        "params": {
+            "mode": { "type": "enum", "values": ["quick", "deep"], "required": true, "description": "How hard to tidy." },
+            "note": { "type": "ref", "entity": "notes", "description": "Only this note." },
+        },
+        "signature": "--mode <quick|deep> [--note <ref:notes>]",
+        "next": ["desk tidy", "describe/desk"],
+    });
+    check(
+        failures,
+        "an operation opens as its own level: every parameter in full, its signature, and where it runs",
+        &json!(js_json(&op)),
+        &json!(js_json(&whole)),
+    );
+    let entity_op = read(&mut app, "/api/_a2app/describe/desk/archive", &narrow);
+    check(
+        failures,
+        "an entity's operation opens too, points to its record, and says when it is outside the grant",
+        &json!([entity_op["level"], entity_op["entity"], entity_op["destructive"], entity_op["next"], entity_op["blocked"]]),
+        &json!([
+            "operation", "notes", true, ["describe/desk/notes/{id}", "describe/desk"],
+            "not in your grant (op:archive): ask the person for it",
+        ]),
+    );
+    let nope = read(&mut app, "/api/_a2app/describe/desk/nope", &full);
+    check(
+        failures,
+        "an entity is still an entity; a name that is neither says so, and an operation has no records",
+        &json!([
+            read(&mut app, "/api/_a2app/describe/desk/notes", &full)["level"], nope["code"], nope["message"],
+            read(&mut app, "/api/_a2app/describe/desk/tidy/x", &full)["code"],
+        ]),
+        &json!(["entity", "unknown_entity", "No entity or operation \"nope\" in module \"desk\".", "unknown_entity"]),
+    );
+    let entity = read(&mut app, "/api/_a2app/describe/desk/notes", &narrow);
+    let record = read(&mut app, "/api/_a2app/describe/desk/notes/n1", &narrow);
+    let open_record = read(&mut app, "/api/_a2app/describe/desk/notes/n1", &full);
+    check(
+        failures,
+        "an entity's and a record's operations outside the grant stay, blocked, and are not a move",
+        &json!([
+            op_row(&entity, "archive")["blocked"], op_row(&record, "archive")["available"], op_row(&record, "archive")["blocked"],
+            moves(&record).contains(&"desk/notes/n1 archive".to_string()), op_row(&open_record, "archive")["available"],
+            moves(&open_record).contains(&"desk/notes/n1 archive".to_string()),
+        ]),
+        &json!([
+            "not in your grant (op:archive): ask the person for it", false,
+            "not in your grant (op:archive): ask the person for it", false, true, true,
+        ]),
+    );
+
+    // The manual.
+    let root = read(&mut app, "/api/_a2app/describe", &full);
+    check(
+        failures,
+        "the root names the manual first",
+        &root["next"],
+        &json!(["describe/manual", "describe/{module}", "describe?find={term}"]),
+    );
+    let read_manual = read(&mut app, "/api/_a2app/describe/manual", &full);
+    let expected = json!({
+        "level": "manual", "app": { "id": "desk_app", "name": "Desk" }, "chars": js_len(text), "text": text, "next": ["describe"],
+    });
+    check(failures, "the manual is the app's AGENT_APP.md, whole", &json!(js_json(&read_manual)), &json!(js_json(&expected)));
+    std::fs::write(&manual, "# Desk\n\nEdited.\n").map_err(|e| e.to_string())?;
+    check(
+        failures,
+        "…read fresh, so an edit is what the next agent reads",
+        &read(&mut app, "/api/_a2app/describe/manual", &full)["text"],
+        &json!("# Desk\n\nEdited.\n"),
+    );
+    // A manual past its bound is cut at the last section heading inside it.
+    let intro = format!("# Desk\n\n{}", "Line of guidance for the agent.\n".repeat(340));
+    let long = format!("{intro}\n## Later\n\n{}", "More guidance that sits past the cut.\n".repeat(80));
+    std::fs::write(&manual, &long).map_err(|e| e.to_string())?;
+    let cut = read(&mut app, "/api/_a2app/describe/manual", &full);
+    let kept = intro.trim_end();
+    let shown = json!({
+        "level": "manual", "app": { "id": "desk_app", "name": "Desk" }, "chars": js_len(&long), "text": kept,
+        "next": ["describe/manual?all=true", "describe"], "truncated": js_len(&long) - js_len(kept),
+    });
+    let whole = read(&mut app, "/api/_a2app/describe/manual?all=true", &full);
+    check(
+        failures,
+        "a manual over 12000 characters is cut at its last heading inside them, says so, and ?all=true answers it whole",
+        &json!([
+            js_len(&long) > 13000 && js_len(&intro) < MANUAL_BUDGET_CHARS, js_json(&cut), whole["text"] == json!(long),
+            whole["chars"], whole.get("truncated").is_some(), whole["next"],
+        ]),
+        &json!([true, js_json(&shown), true, js_len(&long), false, ["describe"]]),
+    );
+    std::fs::write(&manual, "x\n".repeat(6600)).map_err(|e| e.to_string())?;
+    let headless = read(&mut app, "/api/_a2app/describe/manual", &full);
+    check(
+        failures,
+        "…and with no heading inside them, at the bound, without trailing white space",
+        &json!([headless["text"] == json!("x\n".repeat(6000).trim_end()), headless["truncated"], headless["chars"]]),
+        &json!([true, 13200 - 11999, 13200]),
+    );
+    check(
+        failures,
+        "the conventions say how to run many in one call",
+        &root["conventions"]["many"],
+        &json!(
+            "Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items \
+             '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs."
+        ),
+    );
+
+    // whoami.
+    let whoami = |app: &mut Adapter, token: &str| read(app, "/api/_a2app/whoami", token)["scopes"].clone();
+    check(
+        failures,
+        "whoami writes everything as *, and lists a narrower grant",
+        &json!([whoami(&mut app, &full), whoami(&mut app, ADMIN), whoami(&mut app, &narrow)]),
+        &json!([["*"], ["*"], ["data:notes:read", "op:tidy"]]),
+    );
+
+    // No manual, a blank one, and a module that would hide it.
+    let mut bare = build(Some(dir.join("missing.md")), modules.clone(), operations.clone(), entities.clone(), runners)?;
+    let missing = read(&mut bare, "/api/_a2app/describe/manual", ADMIN);
+    std::fs::write(&manual, " \n\t\n").map_err(|e| e.to_string())?;
+    let blank = read(&mut app, "/api/_a2app/describe/manual", ADMIN);
+    check(
+        failures,
+        "an app with no manual, or a blank one, names none, and its manual level says so",
+        &json!([
+            moves(&read(&mut bare, "/api/_a2app/describe", ADMIN)).contains(&"describe/manual".to_string()),
+            missing["text"], missing["chars"],
+            moves(&read(&mut app, "/api/_a2app/describe", ADMIN)).contains(&"describe/manual".to_string()),
+            blank["text"], blank["chars"],
+        ]),
+        &json!([false, null, 0, false, null, 0]),
+    );
+    let refused = build(None, json!([{ "name": "desk" }, { "name": "manual" }]), operations.clone(), entities.clone(), runners)
+        .err()
+        .unwrap_or_default();
+    check(
+        failures,
+        "a module may not be named manual",
+        &json!(refused.contains("a module may not be named \"manual\": describe/manual is the app's manual")),
+        &json!(true),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The budget: detail goes before existence.
+    check(failures, "the describe budget is 5000 characters", &json!(DESCRIBE_BUDGET_CHARS), &json!(5000));
+    let words = "Moves every finished card to the archive and tells the people who asked for it. ".repeat(2);
+    let ops_of = |n: usize, description: &str| -> Value {
+        let ops = (0..n).map(|i| {
+            let mut o = json!({ "name": format!("op_{i:03}"), "destructive": false, "module": "big", "params": {} });
+            if !description.is_empty() {
+                o["description"] = json!(description);
+            }
+            o
+        });
+        Value::Array(ops.collect())
+    };
+    let entities_of = |n: usize, summary: &str| -> Value {
+        let defs = (0..n).map(|i| {
+            let mut d = json!({ "module": "big", "fields": [{ "name": "title", "type": "string" }] });
+            if !summary.is_empty() {
+                d["summary"] = json!(summary);
+            }
+            (format!("entity_{i:03}"), d)
+        });
+        Value::Object(defs.collect())
+    };
+    let big = json!([{ "name": "big" }]);
+    let module_of = |ops: Value, entities: Value, query: &str| -> Result<Value, String> {
+        let mut app = build(None, big.clone(), ops, entities, none)?;
+        Ok(read(&mut app, &format!("/api/_a2app/describe/big{query}"), ADMIN))
+    };
+    let fits = |level: &Value| js_len(&js_json(level)) <= DESCRIBE_BUDGET_CHARS;
+    let summarized = |rows: &Value| rows.as_array().map_or(false, |a| a.iter().any(|r| r.get("summary").is_some()));
+    let count = |rows: &Value| rows.as_array().map_or(0, Vec::len);
+    let a = module_of(ops_of(30, &words), entities_of(1, &words), "")?;
+    check(
+        failures,
+        "a module over budget loses its operations' summaries first",
+        &json!([fits(&a), summarized(&a["operations"]), summarized(&a["entities"]), a.get("truncated").is_some(), count(&a["operations"])]),
+        &json!([true, false, true, false, 30]),
+    );
+    let b = module_of(ops_of(30, &words), entities_of(20, &words), "")?;
+    check(
+        failures,
+        "…then every summary",
+        &json!([fits(&b), summarized(&b["operations"]), summarized(&b["entities"]), b.get("truncated").is_some(), count(&b["entities"])]),
+        &json!([true, false, false, false, 20]),
+    );
+    let c = module_of(ops_of(120, ""), entities_of(1, ""), "")?;
+    let every = module_of(ops_of(120, ""), entities_of(1, ""), "?all=true")?;
+    let kept = count(&c["operations"]);
+    check(
+        failures,
+        "…then trailing operations, counted, with every name a move away",
+        &json!([
+            fits(&c), count(&c["entities"]), kept > 0 && kept < 120, c["truncated"] == json!(120 - kept),
+            moves(&c).contains(&"describe/big?all=true".to_string()), count(&every["operations"]),
+        ]),
+        &json!([true, 1, true, true, true, 120]),
+    );
+    let d = module_of(ops_of(1, ""), entities_of(400, ""), "")?;
+    let kept = count(&d["entities"]);
+    check(
+        failures,
+        "…then trailing entities, counting the operations too",
+        &json!([fits(&d), count(&d["operations"]), kept > 0 && kept < 400, d["truncated"] == json!(1 + 400 - kept)]),
+        &json!([true, 0, true, true]),
+    );
+    let params: Map<String, Value> =
+        (0..40).map(|i| (format!("p{i:02}"), json!({ "type": "string", "description": words }))).collect();
+    let wordy = json!([{ "name": "wordy", "description": "Does a thing.", "destructive": false, "module": "big", "params": params }]);
+    let level = module_of(wordy, json!({}), "/wordy")?;
+    let described = |level: &Value| {
+        level["params"].as_object().map_or(false, |p| p.values().any(|p| p.get("description").is_some()))
+    };
+    let long = "y".repeat(6000);
+    let rambling = json!([{
+        "name": "rambling", "description": long, "destructive": false, "module": "big",
+        "params": { "a": { "type": "string", "description": "Gone first." } },
+    }]);
+    let cut = module_of(rambling, json!({}), "/rambling")?;
+    let said = cut["description"].as_str().unwrap_or("");
+    check(
+        failures,
+        "an operation over budget loses its parameters' descriptions, then its own words are cut to fit",
+        &json!([
+            fits(&level), described(&level), level["description"], fits(&cut), described(&cut),
+            said.ends_with('…') && js_len(said) < 6000, js_len(&js_json(&cut)),
+        ]),
+        &json!([true, false, "Does a thing.", true, false, true, DESCRIBE_BUDGET_CHARS]),
+    );
     Ok(())
 }
 
@@ -8309,6 +9720,7 @@ pub fn selftest() -> i32 {
         credential_hint: None,
         env: None,
         app_version: None,
+        manual_path: None,
     }) {
         Err(e) => failures.push(format!("could not build an adapter for the host checks: {e}")),
         Ok(mut hosted) => {
@@ -8610,6 +10022,7 @@ pub fn selftest() -> i32 {
         credential_hint: None,
         env: None,
         app_version: None,
+        manual_path: None,
     });
     /// One request through `dispatch`, as the holder of `token`: the reply's
     /// JSON with its status folded in as `_status`.
@@ -8884,6 +10297,7 @@ pub fn selftest() -> i32 {
             credential_hint: None,
             env: None,
             app_version: None,
+            manual_path: None,
         });
         built.err().unwrap_or_default()
     };
@@ -9026,9 +10440,9 @@ pub fn selftest() -> i32 {
         &json!([]),
     );
 
-    // 18. The fingerprint and approval keys, against the reference's values:
-    //     a numeric enum value and a fractional max move the hash, and an
-    //     approval key is the sha256 of the RFC 8785 call.
+    // 18. The fingerprint and call fingerprints, against the reference's
+    //     values: a numeric enum value and a fractional max move the hash, and
+    //     a call's fingerprint is the sha256 of the RFC 8785 call.
     let ops = json!([
         { "name": "op", "module": "core", "destructive": true, "params": { "x": { "type": "number", "max": 2.5 } }, "appliesWhen": {} },
         { "name": "two", "module": "core", "entity": "tasks", "params": {} },
@@ -9041,10 +10455,10 @@ pub fn selftest() -> i32 {
     );
     check(
         &mut failures,
-        "approval keys are adapter-core's",
+        "call fingerprints are adapter-core's",
         &json!([
-            approval_key("clear-done", &json!({})),
-            approval_key("move", &json!({ "to": [1.5, "x", null], "from": { "b": true, "a": 1e21 }, "é": "\n" })),
+            call_fingerprint("clear-done", &json!({})),
+            call_fingerprint("move",&json!({ "to": [1.5, "x", null], "from": { "b": true, "a": 1e21 }, "é": "\n" })),
         ]),
         &json!([
             "7d745c845ebc004f343ea667d5b6e711ae3a8b842858cb0e79e4d3026519c00c",
@@ -9093,6 +10507,7 @@ pub fn selftest() -> i32 {
         credential_hint: None,
         env: None,
         app_version: None,
+        manual_path: None,
     }) {
         Err(e) => failures.push(format!("could not build an adapter for device sign-in: {e}")),
         Ok(mut app) => {
@@ -9230,6 +10645,7 @@ pub fn selftest() -> i32 {
         credential_hint: None,
         env: None,
         app_version: None,
+        manual_path: None,
     }) {
         Err(e) => failures.push(format!("could not build an adapter for operations: {e}")),
         Ok(mut app) => {
@@ -9301,12 +10717,14 @@ pub fn selftest() -> i32 {
                 ]),
                 &json!(["missing_required", "unknown_field"]),
             );
+            let (agent, _) = app.mint_credential(OWNER, Some("agent"), vec!["*".into()], 3600, None);
             let wipe = run(&mut app, "wipe", json!({}));
+            let asked = ask(&mut app, "POST", "/api/ops/wipe", Some(&agent), Some(json!({})));
             check(
                 &mut failures,
-                "a destructive call asks for approval with the reference's key",
-                &json!([wipe["_status"], wipe["approvalKey"]]),
-                &json!([428, approval_key("wipe", &json!({}))]),
+                "a destructive call by the admin credential (the person) runs; an agent's waits for a person",
+                &json!([wipe["_status"], asked["_status"], asked["code"]]),
+                &json!([200, 428, "approval_required"]),
             );
             // Rate limits: keyed by the token's hash, which is all the audit
             // log ever records of it.
@@ -9347,6 +10765,7 @@ pub fn selftest() -> i32 {
         credential_hint: None,
         env: None,
         app_version: None,
+        manual_path: None,
     }) {
         Err(e) => failures.push(format!("could not build an adapter for viewers: {e}")),
         Ok(mut app) => {
@@ -9369,8 +10788,8 @@ pub fn selftest() -> i32 {
     }
 
     // 22. Persistence: tasks, their dedup keys, the event log and its cursor,
-    //     approvals and idempotency keys outlive a restart, with their TTLs;
-    //     the event log keeps the newest 5000 and `seq` counts on.
+    //     approval requests and idempotency keys outlive a restart, with their
+    //     TTLs; the event log keeps the newest 5000 and `seq` counts on.
     let tmp = std::env::temp_dir().join(format!("a2app-selftest-{}", random_hex(8)));
     let db_path = tmp.join("data").join("db.sqlite");
     let restart_run = (|| -> Result<(), String> {
@@ -9378,7 +10797,9 @@ pub fn selftest() -> i32 {
             let mut first = Store::sqlite(&db_path, json!({}))?;
             first.app = "selftest".into();
             let fired = first.trigger_as("work.asked", &json!({ "n": 1 }), Some("work"), Some("usr_mia"))?;
-            first.approval_issue("approved-call");
+            let asker = json!({ "credentialId": "cred_x", "principal": "owner", "agentName": "x", "role": "owner" });
+            let call = call_fingerprint("wipe", &json!({}));
+            ask_approval(&mut first, "wipe", &json!({}), &call, &asker, None, epoch_ms_now());
             first.idem_put("op:wipe", "key-1", "wipe");
             first.append_audit(&json!({ "target": "op:wipe", "outcome": "ok" }));
             let (_, cursor) = first.events_since(None);
@@ -9408,20 +10829,27 @@ pub fn selftest() -> i32 {
             &json!([newer.len(), newer.iter().all(|e| e["id"].as_str().map_or(false, |i| i.starts_with("evt_")))]),
             &json!([2, true]),
         );
+        let asker = json!({ "credentialId": "cred_x", "principal": "owner" });
+        let call = call_fingerprint("wipe", &json!({}));
+        let kept = open_approval(&second, &asker, &call).map(|r| json!([r["operation"], r["status"], r["agentName"]]));
         check(
             &mut failures,
-            "approvals, idempotency keys and the audit log survive a restart",
-            &json!([second.approval_consume("approved-call"), second.approval_consume("approved-call"), second.idem_get("op:wipe", "key-1"), second.audit_tail(1).len()]),
-            &json!([true, false, "wipe", 1]),
+            "approval requests, idempotency keys and the audit log survive a restart",
+            &json!([kept, second.idem_get("op:wipe", "key-1"), second.audit_tail(1).len()]),
+            &json!([["wipe", "pending", "x"], "wipe", 1]),
         );
         if let Backend::Sqlite(db) = &second.backend {
             lock(db).execute("UPDATE idem SET at = 0", []).map_err(|e| e.to_string())?;
         }
-        second.put_row("approvals", "stale-call", &json!({ "expiresAt": epoch_ms_now() - 1 }));
+        for (id, mut row) in second.rows("approvals") {
+            row["expiresAt"] = json!(iso_of_ms(epoch_ms_now() - 1));
+            second.put_row("approvals", &id, &row);
+        }
+        prune_approvals(&mut second, epoch_ms_now());
         check(
             &mut failures,
-            "an idempotency key lapses after a day, an approval after ten minutes",
-            &json!([second.idem_get("op:wipe", "key-1"), second.approval_consume("stale-call")]),
+            "an idempotency key lapses after a day, and so does a request nobody decides",
+            &json!([second.idem_get("op:wipe", "key-1"), open_approval(&second, &asker, &call).is_some()]),
             &json!([null, false]),
         );
         drop(second);
@@ -9454,10 +10882,12 @@ pub fn selftest() -> i32 {
         &json!([5000, 4, "5003", "5003", 5000]),
     );
 
-    // 23. Transports and MCP; 24. approvals and previews.
+    // 23. Transports and MCP; 24. approvals, previews and batches; 25. what an
+    //     agent reads before it acts.
     for (what, run) in [
         ("transports", selftest_transports as fn(&mut Vec<String>) -> Result<(), String>),
         ("approvals", selftest_approvals),
+        ("describe", selftest_describe),
     ] {
         if let Err(e) = run(&mut failures) {
             failures.push(format!("the {what} checks errored: {e}"));
@@ -9473,9 +10903,10 @@ pub fn selftest() -> i32 {
          host and network policy, secrets, passwords, user codes, cookies, sign-in limits, grant requests, \
          the ceiling, record ownership, credential refusals, who reaches a task, asking again, \
          ownedBy and capability declarations, the runner's caller, JavaScript numbers, the reference's guard \
-         vectors, fingerprint, approval keys and blocked reasons, device sign-in confirmation and loopback, \
+         vectors, fingerprint, call fingerprints and blocked reasons, device sign-in confirmation and loopback, \
          operation guard, typed errors, runner panics, idempotency, dataVersion, rate-limit audit, viewers, \
-         restart persistence, the event ring, transports and the app named, MCP, approvals and previews)"
+         restart persistence, the event ring, transports and the app named, MCP, approvals, previews, batches, \
+         and what an agent reads before it acts)"
     );
     0
 }

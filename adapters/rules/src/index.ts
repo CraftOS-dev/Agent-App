@@ -45,7 +45,21 @@ export * from "./preview.js";
  * must subdivide. Lives here because the adapter enforces it at serve time and
  * the build gate enforces it at build time, and the two must not drift.
  */
-export const DESCRIBE_BUDGET_CHARS = 2000;
+export const DESCRIBE_BUDGET_CHARS = 5000;
+
+/**
+ * The most an app's manual may hold, in characters (A2APP-SPEC 3.7). An agent
+ * reads the manual whole at the start of its work, and the gate holds every app
+ * to this, so reading it costs one call, never a search through a file.
+ */
+export const MANUAL_BUDGET_CHARS = 12000;
+
+/**
+ * The describe path of the app's manual (A2APP-SPEC 3.7). No module may have this
+ * name: `describe/manual` is the manual on every transport, and `a2app <app>
+ * manual` walks to it like any other place.
+ */
+export const MANUAL_PATH = "manual";
 
 /**
  * First path segments the operate CLI reads as a command (framework spec 5.1).
@@ -53,6 +67,32 @@ export const DESCRIBE_BUDGET_CHARS = 2000;
  * the command ({@link placeSegment}).
  */
 export const RESERVED_PATH_SEGMENTS = ["data", "identity", "whoami", "context", "tasks", "events", "login", "logout"] as const;
+
+/** One declared parameter, as much of it as a signature shows. */
+export interface SignatureParam {
+  type: string;
+  required?: boolean;
+  values?: readonly string[];
+  entity?: string;
+}
+
+/**
+ * An operation's parameters in the form a caller writes them (A2APP-SPEC 3.2):
+ * `--name <type>` when required, `[--name <type>]` when not, in declared order.
+ * An enum shows its values (`<draft|paid>`), a ref the entity its id names
+ * (`<ref:tables>`). One definition, so the module screen, the operation screen
+ * and every client print the same line.
+ */
+export function signatureOf(params: Readonly<Record<string, SignatureParam>> | undefined): string {
+  return Object.entries(params ?? {})
+    .map(([name, p]) => {
+      let type = p.type;
+      if (p.values && p.values.length > 0) type = p.values.join("|");
+      else if (p.entity && (p.type === "ref" || p.type === "list<ref>")) type = `${p.type}:${p.entity}`;
+      return p.required === true ? `--${name} <${type}>` : `[--${name} <${type}>]`;
+    })
+    .join(" ");
+}
 
 /**
  * What a module or an operation may be called: letters, digits and marks of any
@@ -135,6 +175,14 @@ export const ERROR_CODES = {
   DUPLICATE_REQUEST: "duplicate_request",
   OPERATION_BLOCKED: "operation_blocked",
   APPROVAL_REQUIRED: "approval_required",
+  /** A person declined the call (spec/v0_2/approvals.md). */
+  APPROVAL_DECLINED: "approval_declined",
+  /** What the call would do changed before a person approved it; nothing ran. */
+  APPROVAL_CHANGED: "approval_changed",
+  /** No approval request with that id, or not one this caller may see. */
+  APPROVAL_NOT_FOUND: "approval_not_found",
+  /** The request was decided already. */
+  APPROVAL_DECIDED: "approval_decided",
   INSUFFICIENT_SCOPE: "insufficient_scope",
   AMBIGUOUS_REF: "ambiguous_ref",
   INVALID_FILTER: "invalid_filter",

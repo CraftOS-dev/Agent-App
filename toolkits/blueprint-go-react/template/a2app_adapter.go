@@ -74,18 +74,26 @@ const (
 
 // Wire error codes — identical to ERROR_CODES in every other adapter port.
 const (
-	codeUnknownField       = "unknown_field"
-	codeReadOnlyField      = "read_only_field"
-	codeInvalidDate        = "invalid_date"
-	codeInvalidDaykey      = "invalid_daykey"
-	codeInvalidString      = "invalid_string"
-	codeInvalidNumber      = "invalid_number"
-	codeInvalidBoolean     = "invalid_boolean"
-	codeInvalidEnum        = "invalid_enum"
-	codeNotStored          = "not_stored"
-	codeDuplicateRequest   = "duplicate_request"
-	codeOperationBlocked   = "operation_blocked"
-	codeApprovalRequired   = "approval_required"
+	codeUnknownField     = "unknown_field"
+	codeReadOnlyField    = "read_only_field"
+	codeInvalidDate      = "invalid_date"
+	codeInvalidDaykey    = "invalid_daykey"
+	codeInvalidString    = "invalid_string"
+	codeInvalidNumber    = "invalid_number"
+	codeInvalidBoolean   = "invalid_boolean"
+	codeInvalidEnum      = "invalid_enum"
+	codeNotStored        = "not_stored"
+	codeDuplicateRequest = "duplicate_request"
+	codeOperationBlocked = "operation_blocked"
+	codeApprovalRequired = "approval_required"
+	// A person declined the call (spec/v0_2/approvals.md).
+	codeApprovalDeclined = "approval_declined"
+	// What the call would do changed before a person approved it; nothing ran.
+	codeApprovalChanged = "approval_changed"
+	// No approval request with that id, or not one this caller may see.
+	codeApprovalNotFound = "approval_not_found"
+	// The request was decided already.
+	codeApprovalDecided    = "approval_decided"
 	codeInsufficientScope  = "insufficient_scope"
 	codeAmbiguousRef       = "ambiguous_ref"
 	codeInvalidEvent       = "invalid_event"
@@ -568,7 +576,7 @@ func marshalJSON(value any) ([]byte, error) {
 // canonicalize is RFC 8785 (JCS) JSON for the values A2App arguments are made
 // of: keys sorted by UTF-16 code unit, numbers in their ECMAScript form,
 // minimal string escapes. Parity oracle: adapter-core canon.ts — two adapters
-// that follow it compute the same approval key for the same call. A
+// that follow it compute the same call fingerprint for the same call. A
 // non-finite number cannot be canonicalized, and panics, as it throws there.
 func canonicalize(v any) string {
 	var b strings.Builder
@@ -656,10 +664,12 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// approvalKey is the content address of one exact operation call: sha256 hex
-// of the JCS form of {"operation", "args"} (args default {}). Approving one
-// call approves no argument variant.
-func approvalKey(operation string, args any) string {
+// callFingerprint is the content address of one exact operation call: sha256
+// hex of the JCS form of {"operation", "args"} (args default {}). An approval
+// request is found by it, so asking again for the same call finds the request
+// already open, and approving one call approves no argument variant. It is
+// never a credential: a person's decision is what runs the call.
+func callFingerprint(operation string, args any) string {
 	if args == nil {
 		args = M{}
 	}
@@ -1124,7 +1134,48 @@ func schemaFingerprint(entities map[string]M, operations []M) string {
 // Parity oracle: adapters/rules/src/predicate.ts. Same predicate + same record
 // must yield the same availability and the same blocked reason on every stack.
 
-const describeBudgetChars = 2000
+const describeBudgetChars = 5000
+
+// manualPath is the describe path of the app's manual (A2APP-SPEC 3.7). No
+// module may have this name: `describe/manual` is the manual on every
+// transport. Parity oracle: MANUAL_PATH in @a2app/rules.
+const manualPath = "manual"
+
+// manualBudgetChars is the most of an app's manual its describe level shows
+// unless `?all=true` asks for all of it, in characters as JavaScript counts
+// them. Parity oracle: MANUAL_BUDGET_CHARS in @a2app/rules.
+const manualBudgetChars = 12000
+
+// signatureOf is an operation's parameters in the form a caller writes them
+// (A2APP-SPEC 3.2): `--name <type>` when required, `[--name <type>]` when not.
+// An enum shows its values (`<draft|paid>`), a ref the entity its id names
+// (`<ref:tables>`). Parity oracle: `signatureOf` in @a2app/rules, which lists
+// them in declared order; a Go map keeps no declaration order, so here they
+// are listed by name, as paramFields lists them.
+func signatureOf(params any) string {
+	declared, _ := params.(M)
+	names := make([]string, 0, len(declared))
+	for name := range declared {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		p, _ := declared[name].(M)
+		kind := getStr(p, "type")
+		if values := valuesOf(p); len(values) > 0 {
+			kind = strings.Join(values, "|")
+		} else if entity := getStr(p, "entity"); entity != "" && (kind == "ref" || kind == "list<ref>") {
+			kind = kind + ":" + entity
+		}
+		if p["required"] == true {
+			parts = append(parts, "--"+name+" <"+kind+">")
+		} else {
+			parts = append(parts, "[--"+name+" <"+kind+">]")
+		}
+	}
+	return strings.Join(parts, " ")
+}
 
 // asDeclared reads a value as its field's DECLARED type.
 //
@@ -1901,13 +1952,15 @@ type deviceRow struct {
 }
 
 // The keyed tables the auth layer owns: accounts, sessions, invites and device
-// codes. Rows are keyed by id or by the hash of the secret that finds them; no
-// secret is ever a key or a value.
+// codes; and the approval requests a person decides (spec/v0_2/approvals.md).
+// Rows are keyed by id or by the hash of the secret that finds them; no secret
+// is ever a key or a value.
 const (
-	tableUsers    = "users"
-	tableSessions = "sessions"
-	tableInvites  = "invites"
-	tableDevices  = "devices"
+	tableUsers     = "users"
+	tableSessions  = "sessions"
+	tableInvites   = "invites"
+	tableDevices   = "devices"
+	tableApprovals = "approvals"
 )
 
 /* ------------------------------------------------------------------- store */
@@ -2056,8 +2109,11 @@ type storeState struct {
 const (
 	// An idempotency key answers a retry for at least this long.
 	idempotencyTTL = 24 * time.Hour
-	// An approval key must be used this soon after it was issued.
-	approvalTTL = 10 * time.Minute
+	// How long a person has to decide an approval request (approval.ts
+	// APPROVAL_PENDING_MS), and how long a decided one waits for the agent to
+	// collect it (APPROVAL_KEPT_MS).
+	approvalPending = 24 * time.Hour
+	approvalKept    = 24 * time.Hour
 	// The event log and the audit log are rings of this many rows: the oldest
 	// fall off, and event sequence numbers stay monotonic across the prune, so
 	// a saved cursor keeps working.
@@ -2093,11 +2149,9 @@ var storeSchema = []string{
 	// Credentials, found by the hash of their token — never the token.
 	"CREATE TABLE IF NOT EXISTS grants (credential_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, data TEXT NOT NULL)",
 	"CREATE INDEX IF NOT EXISTS grants_by_token ON grants (token_hash)",
-	// The auth tables (users, sessions, invites, devices).
+	// The auth tables (users, sessions, invites, devices) and the approval
+	// requests a person decides.
 	"CREATE TABLE IF NOT EXISTS auth (tbl TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (tbl, key))",
-	// Approval keys issued and not yet used, each under the caller and the call it
-	// was issued for, with when it stops working (unix ms).
-	"CREATE TABLE IF NOT EXISTS approvals (key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, data TEXT NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
 	// One occurrence makes one task: occurrence key -> task id.
@@ -2469,7 +2523,7 @@ func (s *Store) listGrants() []Grant {
 }
 
 /* auth tables ------------------------------------------------------------ */
-// users · sessions · invites · devices, each row JSON under its key.
+// users · sessions · invites · devices · approvals, each row JSON under its key.
 
 // authRow decodes one row into out; false when there is none.
 func (s *Store) authRow(table, key string, out any) bool {
@@ -2518,7 +2572,7 @@ func authRows[T any](s *Store, table string) []keyedRow[T] {
 	return out
 }
 
-/* idempotency / approvals ------------------------------------------------ */
+/* idempotency ------------------------------------------------------------ */
 
 // idempotencyGet is what an idempotency key already produced in its scope,
 // while it is less than idempotencyTTL old.
@@ -2547,36 +2601,6 @@ func (s *Store) idempotencyPut(scope, key, produced string) {
 		"ON CONFLICT (entity, key) DO UPDATE SET rec_id = excluded.rec_id, at = excluded.at",
 		scope, key, produced, s.now().UnixMilli())
 	must(err)
-}
-
-// approvalIssue records an approval key, usable for approvalTTL.
-func (s *Store) approvalIssue(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	// An expired key can never be consumed: drop those as new ones come.
-	_, err := s.db.Exec("DELETE FROM approvals WHERE expires_at < ?", now.UnixMilli())
-	must(err)
-	_, err = s.db.Exec("INSERT INTO approvals (key, expires_at) VALUES (?, ?) "+
-		"ON CONFLICT (key) DO UPDATE SET expires_at = excluded.expires_at",
-		key, now.Add(approvalTTL).UnixMilli())
-	must(err)
-}
-
-// approvalConsume uses up an approval key: true when it was issued and has
-// not expired. Single use either way.
-func (s *Store) approvalConsume(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var expiresAt int64
-	err := s.db.QueryRow("SELECT expires_at FROM approvals WHERE key = ?", key).Scan(&expiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false
-	}
-	must(err)
-	_, err = s.db.Exec("DELETE FROM approvals WHERE key = ?", key)
-	must(err)
-	return expiresAt >= s.now().UnixMilli()
 }
 
 /* events ---------------------------------------------------------------- */
@@ -2963,6 +2987,11 @@ type AdapterConfig struct {
 	// that moves for changes schemaVersion is blind to. Optional: an API-only
 	// deployment publishes none.
 	AppVersion func() string
+	// ManualPath is the app's manual, `AGENT_APP.md` in the app's folder
+	// (A2APP-SPEC 3.7). It is read on each request, as every level is built
+	// from the live app, so an edit to the manual is what the next agent reads.
+	// Empty, absent or unreadable: the app has no manual.
+	ManualPath string
 }
 
 type Adapter struct {
@@ -2992,6 +3021,7 @@ type Adapter struct {
 	credentialHint string
 	env            string
 	appVersion     func() string
+	manualPath     string
 	limiter        *rateLimiter
 	now            func() time.Time
 
@@ -3011,6 +3041,10 @@ type Adapter struct {
 	// serves concurrently, so without it a second acceptance of one invite, or
 	// two polls of one approved code, could both succeed.
 	authMu sync.Mutex
+	// approvalMu makes each approval step one step: finding or opening a
+	// request, and deciding one. Without it two approvals of one request, sent
+	// at once, could both run the call.
+	approvalMu sync.Mutex
 
 	// dataVersion state — moves on every record write, so an open tab can
 	// re-read without reloading (see a2app-update.js). The boot component makes
@@ -3055,6 +3089,7 @@ func NewAdapter(cfg AdapterConfig) (*Adapter, error) {
 		credentialHint: cfg.CredentialHint,
 		env:            cfg.Env,
 		appVersion:     cfg.AppVersion,
+		manualPath:     cfg.ManualPath,
 		limiter:        newRateLimiter(defaultRateLimits, func() int64 { return time.Now().UnixMilli() }),
 		now:            time.Now,
 		bootMark:       strconv.FormatInt(time.Now().UnixMilli(), 36),
@@ -3186,6 +3221,9 @@ func (a *Adapter) modelProblems() []string {
 		name := getStr(m, "name")
 		if seen[name] {
 			problems = append(problems, `duplicate module "`+name+`"`)
+		}
+		if name == manualPath {
+			problems = append(problems, `a module may not be named "`+manualPath+`": describe/`+manualPath+` is the app's manual`)
 		}
 		seen[name] = true
 	}
@@ -3536,6 +3574,12 @@ func (a *Adapter) describeRoot(access accessView, showAll, limited bool) M {
 		modules = append(modules, row)
 	}
 
+	// The manual comes first: read once, it answers what a walk would take many
+	// screens to piece together.
+	first := []string{}
+	if _, has := a.manual(); has {
+		first = append(first, "describe/"+manualPath)
+	}
 	build := func(rows []M, truncated int, summaries bool) M {
 		listed := rows
 		if !summaries {
@@ -3544,7 +3588,7 @@ func (a *Adapter) describeRoot(access accessView, showAll, limited bool) M {
 				listed[i] = M{"name": row["name"], "entities": row["entities"], "operations": row["operations"], "access": row["access"]}
 			}
 		}
-		next := []string{"describe/{module}", "describe?find={term}"}
+		next := append(append([]string{}, first...), "describe/{module}", "describe?find={term}")
 		if truncated > 0 {
 			next = append(next, "describe?all=true")
 		}
@@ -3576,6 +3620,40 @@ func (a *Adapter) describeRoot(access accessView, showAll, limited bool) M {
 	return fitList(func(rows []M, truncated int) M { return build(rows, truncated, false) }, modules)
 }
 
+// notInGrant is why this caller cannot run an operation it can see, or "" when
+// it can. An operation outside the caller's grant stays on its screen with
+// this reason, as a blocked operation does on a record: an agent that cannot
+// see why it may not run something retries it or invents a worse route, and a
+// hidden operation is indistinguishable from one the app does not have.
+func notInGrant(o M, access accessView) string {
+	if access.run(getStr(o, "name")) {
+		return ""
+	}
+	return "not in your grant (op:" + getStr(o, "name") + "): ask the person for it"
+}
+
+// withoutKey is each row without one key, as a level shows it with less detail.
+func withoutKey(rows []M, key string) []M {
+	out := make([]M, len(rows))
+	for i, row := range rows {
+		copied := make(M, len(row))
+		for k, v := range row {
+			if k != key {
+				copied[k] = v
+			}
+		}
+		out[i] = copied
+	}
+	return out
+}
+
+// describeModule is a module's contents: its entities by name and summary, and
+// its operations as the line that calls each (A2APP-SPEC 3.2). An operation's
+// parameters are what an agent needs to call it, and a module is where a
+// module-level operation is found, so its signature is shown here. Detail goes
+// before existence when the screen would overflow: operation summaries, then
+// every summary, then trailing operations and entities, counted in
+// `truncated`. Parity oracle: describe.ts `buildModule`.
 func (a *Adapter) describeModule(module M, access accessView, showAll bool) M {
 	moduleName := getStr(module, "name")
 	owned := []M{}
@@ -3594,22 +3672,32 @@ func (a *Adapter) describeModule(module M, access accessView, showAll bool) M {
 		if getStr(o, "module") != moduleName || getStr(o, "entity") != "" {
 			continue
 		}
-		if !access.run(getStr(o, "name")) {
-			continue
-		}
-		row := M{"name": getStr(o, "name"), "destructive": getBool(o, "destructive")}
+		row := M{"name": getStr(o, "name")}
 		if getStr(o, "description") != "" {
 			row["summary"] = getStr(o, "description")
+		}
+		row["destructive"] = getBool(o, "destructive")
+		if getBool(o, "readOnly") {
+			row["readOnly"] = true
+		}
+		row["signature"] = signatureOf(o["params"])
+		if blocked := notInGrant(o, access); blocked != "" {
+			row["blocked"] = blocked
 		}
 		ops = append(ops, row)
 	}
 
-	baseNext := []string{"describe/" + moduleName + "/{entity}"}
+	baseNext := []string{}
+	if len(owned) > 0 {
+		baseNext = append(baseNext, "describe/"+moduleName+"/{entity}")
+	}
+	// Each operation's own row is the line that calls it; the move here is to
+	// open one in full.
 	if len(ops) > 0 {
-		baseNext = append(baseNext, moduleName+" <operation> [--params]")
+		baseNext = append(baseNext, "describe/"+moduleName+"/{operation}")
 	}
 
-	build := func(entityRows []M, truncated int) M {
+	build := func(entityRows, opRows []M, truncated int) M {
 		next := append([]string{}, baseNext...)
 		if truncated > 0 {
 			next = append(next, "describe/"+moduleName+"?all=true")
@@ -3618,7 +3706,7 @@ func (a *Adapter) describeModule(module M, access accessView, showAll bool) M {
 			"level":      "module",
 			"path":       moduleName,
 			"entities":   entityRows,
-			"operations": ops,
+			"operations": opRows,
 			"next":       next,
 		}
 		if getStr(module, "summary") != "" {
@@ -3630,10 +3718,185 @@ func (a *Adapter) describeModule(module M, access accessView, showAll bool) M {
 		return level
 	}
 
+	// `?all=true` returns every name, without signatures or summaries: the
+	// escape hatch that keeps a cut honest, bounded by being names only.
 	if showAll {
-		return build(owned, 0)
+		names := make([]M, len(owned))
+		for i, row := range owned {
+			names[i] = M{"name": row["name"]}
+		}
+		flags := make([]M, len(ops))
+		for i, row := range ops {
+			flags[i] = M{"name": row["name"], "destructive": row["destructive"]}
+		}
+		return build(names, flags, 0)
 	}
-	return fitList(build, owned)
+
+	fits := func(level M) bool { return levelSize(level) <= describeBudgetChars }
+	if whole := build(owned, ops, 0); fits(whole) {
+		return whole
+	}
+	opsBare := withoutKey(ops, "summary")
+	if shorter := build(owned, opsBare, 0); fits(shorter) {
+		return shorter
+	}
+	entitiesBare := withoutKey(owned, "summary")
+	if bare := build(entitiesBare, opsBare, 0); fits(bare) {
+		return bare
+	}
+	// Still too wide: drop trailing operations, then trailing entities. The
+	// order the app declared decides what stays.
+	keptOps := 0
+	withEveryEntity := fitList(func(kept []M, cut int) M {
+		keptOps = len(kept)
+		return build(entitiesBare, kept, cut)
+	}, opsBare)
+	if fits(withEveryEntity) && keptOps > 0 {
+		return withEveryEntity
+	}
+	return fitList(func(kept []M, cut int) M { return build(kept, []M{}, cut+len(opsBare)) }, entitiesBare)
+}
+
+// describeOperation is one operation in full (A2APP-SPEC 3.3): what it does,
+// and each parameter with its description, values and target. Reached at
+// `describe/{module}/{operation}`, so the meaning of an argument is one call
+// from the line that names it. Parity oracle: describe.ts `buildOperation`.
+func (a *Adapter) describeOperation(module string, o M, access accessView) M {
+	name := getStr(o, "name")
+	entity := getStr(o, "entity")
+	// Where it runs: an entity's operation at one of its records, a module's at
+	// the module. The parameters are on this screen, in `signature`.
+	call := module + " " + name
+	if entity != "" {
+		call = "describe/" + module + "/" + entity + "/{id}"
+	}
+	build := func(params M, description string) M {
+		level := M{"level": "operation", "path": module + "/" + name, "name": name}
+		if description != "" {
+			level["description"] = description
+		}
+		level["destructive"] = getBool(o, "destructive")
+		if getBool(o, "readOnly") {
+			level["readOnly"] = true
+		}
+		if getBool(o, "idempotent") {
+			level["idempotent"] = true
+		}
+		if entity != "" {
+			level["entity"] = entity
+		}
+		if when, ok := o["appliesWhen"].(M); ok {
+			level["appliesWhen"] = when
+		}
+		if preview := getStr(o, "preview"); preview != "" {
+			level["preview"] = preview
+		}
+		level["params"] = params
+		level["signature"] = signatureOf(o["params"])
+		if blocked := notInGrant(o, access); blocked != "" {
+			level["blocked"] = blocked
+		}
+		level["next"] = []string{call, "describe/" + module}
+		return level
+	}
+	declared, _ := o["params"].(M)
+	if declared == nil {
+		declared = M{}
+	}
+	description := getStr(o, "description")
+	whole := build(declared, description)
+	if levelSize(whole) <= describeBudgetChars {
+		return whole
+	}
+	// Too long: parameter descriptions go first, then the operation's own words
+	// are cut to what fits. Types, values and targets always stay.
+	bare := M{}
+	for param, p := range declared {
+		if fields, ok := p.(M); ok {
+			copied := M{}
+			for k, v := range fields {
+				if k != "description" {
+					copied[k] = v
+				}
+			}
+			bare[param] = copied
+		} else {
+			bare[param] = p
+		}
+	}
+	shorter := build(bare, description)
+	if levelSize(shorter) <= describeBudgetChars || description == "" {
+		return shorter
+	}
+	units := utf16.Encode([]rune(description))
+	room := len(units) - (levelSize(shorter) - describeBudgetChars) - 1
+	if room < 0 {
+		room = 0
+	}
+	return build(bare, string(utf16.Decode(units[:room]))+"…")
+}
+
+// manual is the app's manual (its AGENT_APP.md), read fresh, and whether it
+// has one: an edit to it is what the next agent reads. A file that is missing,
+// unreadable or blank is no manual.
+func (a *Adapter) manual() (string, bool) {
+	if a.manualPath == "" {
+		return "", false
+	}
+	data, err := os.ReadFile(a.manualPath)
+	if err != nil {
+		return "", false
+	}
+	text := string(data)
+	if strings.TrimFunc(text, isJSSpace) == "" {
+		return "", false
+	}
+	return text, true
+}
+
+// describeManual is the app's manual (A2APP-SPEC 3.7): its AGENT_APP.md. It is
+// read once, at the start, in place of the walk it saves, so it has its own
+// bound, manualBudgetChars. A longer manual is cut at the last section heading
+// inside that bound, `chars` still counts the whole of it, `truncated` says how
+// much was left out, and `?all=true` returns it whole. Parity oracle:
+// describe.ts `buildManual`.
+func (a *Adapter) describeManual(all bool) M {
+	level := M{
+		"level": "manual",
+		"app":   M{"id": a.appID, "name": a.appName},
+		"chars": 0,
+		"text":  nil,
+		"next":  []string{"describe"},
+	}
+	whole, has := a.manual()
+	if !has {
+		return level
+	}
+	units := utf16.Encode([]rune(whole))
+	text := whole
+	if !all && len(units) > manualBudgetChars {
+		head := units[:manualBudgetChars]
+		// The last section heading inside the bound, so the cut ends a section.
+		heading := []uint16{'\n', '#', '#', ' '}
+		section := -1
+		for i := len(head) - len(heading); i >= 0; i-- {
+			if head[i] == heading[0] && head[i+1] == heading[1] && head[i+2] == heading[2] && head[i+3] == heading[3] {
+				section = i
+				break
+			}
+		}
+		if section > 0 {
+			head = head[:section]
+		}
+		text = strings.TrimRightFunc(string(utf16.Decode(head)), isJSSpace)
+	}
+	level["chars"] = len(units)
+	level["text"] = text
+	if truncated := len(units) - jsLength(text); truncated > 0 {
+		level["next"] = []string{"describe/" + manualPath + "?all=true", "describe"}
+		level["truncated"] = truncated
+	}
+	return level
 }
 
 func (a *Adapter) describeEntity(module, name string, d M, access accessView, showAll bool) M {
@@ -3643,7 +3906,7 @@ func (a *Adapter) describeEntity(module, name string, d M, access accessView, sh
 	}
 	ops := []M{}
 	for _, o := range a.operations {
-		if getStr(o, "entity") != name || !access.run(getStr(o, "name")) {
+		if getStr(o, "entity") != name {
 			continue
 		}
 		decl := M{"name": getStr(o, "name"), "destructive": getBool(o, "destructive"), "params": o["params"]}
@@ -3659,6 +3922,10 @@ func (a *Adapter) describeEntity(module, name string, d M, access accessView, sh
 		decl["entity"] = name
 		if preview := getStr(o, "preview"); preview != "" {
 			decl["preview"] = preview
+		}
+		// Every one of the entity's operations, an out-of-grant one with why.
+		if blocked := notInGrant(o, access); blocked != "" {
+			decl["blocked"] = blocked
 		}
 		ops = append(ops, decl)
 	}
@@ -3733,7 +4000,7 @@ func (a *Adapter) describeRecord(module, name string, d M, record M, access acce
 
 	ops := []M{}
 	for _, o := range a.operations {
-		if getStr(o, "entity") != name || !access.run(getStr(o, "name")) {
+		if getStr(o, "entity") != name {
 			continue
 		}
 		row := M{"name": getStr(o, "name"), "available": true}
@@ -3743,7 +4010,11 @@ func (a *Adapter) describeRecord(module, name string, d M, record M, access acce
 		if target := targetParamOf(o, name); target != "" {
 			row["targetParam"] = target
 		}
-		if when, ok := o["appliesWhen"].(M); ok && !evaluatePredicate(when, record, fields) {
+		// Outside the caller's grant first, then what the record's state says.
+		if blocked := notInGrant(o, access); blocked != "" {
+			row["available"] = false
+			row["blocked"] = blocked
+		} else if when, ok := o["appliesWhen"].(M); ok && !evaluatePredicate(when, record, fields) {
 			row["available"] = false
 			row["blocked"] = explainPredicate(when, record, fields)
 		}
@@ -3832,6 +4103,8 @@ func (a *Adapter) conventions(limited bool) M {
 		"labels":  "Resolve a label to an id by a filtered read on the entity's label field; on multi-match, ask or fail — never pick.",
 		"dates":   `Relative words ("tomorrow") are rejected by the app; resolve them to ISO 8601 client-side.`,
 		"honesty": "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
+		"many": "Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items '[{...},{...}]'); " +
+			"other arguments apply to every item. Every item is checked before any runs.",
 
 		"transports": transportOrderText(a.transports, limited),
 	}
@@ -4515,6 +4788,9 @@ func (a *Adapter) handleDescribe(headers map[string]string, segments []string, q
 	if len(segments) == 0 {
 		return 200, a.describeRoot(access, q["all"] == "true", a.isLimited(headers))
 	}
+	if len(segments) == 1 && segments[0] == manualPath {
+		return 200, a.describeManual(q["all"] == "true")
+	}
 
 	moduleName := segments[0]
 	var module M
@@ -4537,8 +4813,14 @@ func (a *Adapter) handleDescribe(headers map[string]string, segments []string, q
 
 	entity := segments[1]
 	d, known := a.entityDefs[entity]
+	// Not an entity here: an operation of this module opens as its own level.
+	if (!known || getStr(d, "module") != moduleName) && len(segments) == 2 {
+		if op, declared := a.opByName[entity]; declared && getStr(op, "module") == moduleName {
+			return 200, a.describeOperation(moduleName, op, access)
+		}
+	}
 	if !known {
-		return errEnv(404, "unknown_entity", `No such entity "`+entity+`".`, nil)
+		return errEnv(404, "unknown_entity", `No entity or operation "`+entity+`" in module "`+moduleName+`".`, nil)
 	}
 	if getStr(d, "module") != moduleName {
 		return errEnv(404, "unknown_entity",
@@ -4810,6 +5092,19 @@ func (a *Adapter) route(r *request) (int, M, map[string]string) {
 			return a.handleAccounts(method, path, headers, body)
 		}
 	}
+	// Approval requests: what a person decides, and an agent collects.
+	if path == "/api/_a2app/approvals" || strings.HasPrefix(path, "/api/_a2app/approvals/") {
+		if status, limited := a.rateGate(headers, "ops"); limited != nil {
+			return plain(status, limited)
+		}
+		rest := []string{}
+		if path != "/api/_a2app/approvals" {
+			for _, s := range strings.Split(path[len("/api/_a2app/approvals/"):], "/") {
+				rest = append(rest, mustDecode(s))
+			}
+		}
+		return plain(a.handleApprovals(method, headers, rest, body, q))
+	}
 	if path == "/api/_a2app/context" {
 		if _, status, refusal := a.authorize(headers, "", false); refusal != nil {
 			return plain(status, refusal)
@@ -4837,7 +5132,7 @@ func (a *Adapter) route(r *request) (int, M, map[string]string) {
 		if method != "POST" {
 			return plain(errEnv(405, "usage", "Operations are POST-only.", nil))
 		}
-		return plain(a.handleOperation(headers, mustDecode(m[1]), r.body))
+		return plain(a.handleOperation(headers, mustDecode(m[1]), r.body, r.raw))
 	}
 	// A miss in the adapter's own namespaces is the adapter's to answer; the
 	// rest is the host app's.
@@ -4867,9 +5162,23 @@ func (a *Adapter) whoami(headers map[string]string) (int, M) {
 	// what its person may do now, or a person's own. An anonymous read on a
 	// single-user app was never scope-checked, so it reports the reach describe
 	// renders for it — one source, so the two cannot disagree.
-	scopes := sortedKeys(c.held)
+	reach := c.held
 	if c.anonymous {
-		scopes = a.reachAsScopes(a.accessFor(headers))
+		reach = map[string]bool{}
+		for _, s := range a.reachAsScopes(a.accessFor(headers)) {
+			reach[s] = true
+		}
+	}
+	// Everything the app declares is written `*`: listing each would be one
+	// line per operation, read by an agent that only needs to know it has them
+	// all. A narrower reach is listed in full, since what is missing is the
+	// point.
+	scopes := []string{"*"}
+	for s := range a.allScopes() {
+		if !reach[s] {
+			scopes = sortedKeys(reach)
+			break
+		}
 	}
 	return 200, M{
 		"a2app": true, "credentialId": c.ctx["credentialId"], "agentName": c.ctx["agentName"],
@@ -5254,8 +5563,8 @@ func (a *Adapter) handleRecords(method string, headers map[string]string, entity
 
 // paramFields is an operation's parameters in the shape the guard validates.
 // An operation IS a write, often a destructive one, so its arguments meet the
-// same rules as a record write — before anything acts on them, and before an
-// approval key is minted for a call that could never run.
+// same rules as a record write: before anything acts on them, and before a
+// person is asked to approve a call that could never run.
 func paramFields(decl M) []M {
 	params, _ := decl["params"].(M)
 	names := make([]string, 0, len(params))
@@ -5308,7 +5617,251 @@ func (a *Adapter) blockedHere(decl, args, ctx M, headers map[string]string) (rec
 	return id, explainPredicate(when, record, fields)
 }
 
-func (a *Adapter) handleOperation(headers map[string]string, name string, body bodyView) (int, M) {
+// opCall is one call an operation request makes: its arguments, and their keys
+// in the order Object.keys lists them (the order violations are reported in).
+type opCall struct {
+	args M
+	keys []string
+}
+
+// itemKeysOf is each item's keys as written in a request body's `items`, by
+// position, or nil when the body's text is not at hand.
+func itemKeysOf(raw []byte) [][]string {
+	member := rawMember(raw, "items")
+	if member == nil {
+		return nil
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(member, &items) != nil {
+		return nil
+	}
+	out := make([][]string, len(items))
+	for i, item := range items {
+		out[i] = writtenKeys(string(item))
+	}
+	return out
+}
+
+// callsOf is the calls one request makes: the arguments as given, or, when the
+// operation does not declare its own `items` and the caller passed it, one set
+// of arguments per item, each item over the call's other arguments. Any
+// operation runs for many in one call this way, with no code of the app's.
+// batch says which; a non-nil refusal is the 400 for an `items` that is not a
+// non-empty list of objects. Parity oracle: server.ts `callsOf`.
+func callsOf(decl M, body bodyView, raw []byte) (calls []opCall, batch bool, status int, refusal M) {
+	params, _ := decl["params"].(M)
+	given, passed := body.fields["items"]
+	if hasKey(params, "items") || !passed {
+		return []opCall{{args: body.fields, keys: body.keys}}, false, 0, nil
+	}
+	var items []any
+	switch t := given.(type) {
+	case []any:
+		items = t
+	case []M:
+		items = toAnyList(t)
+	}
+	objects := len(items) > 0
+	for _, item := range items {
+		if object, ok := item.(M); !ok || object == nil {
+			objects = false
+		}
+	}
+	if !objects {
+		status, refusal = errEnv(400, codeInvalidString, "`items` is a non-empty list of argument objects, one per call: [{...}, {...}].",
+			M{"field": "items", "expected": "a list of objects"})
+		return nil, true, status, refusal
+	}
+	shared, sharedKeys := M{}, []string{}
+	for _, k := range body.keys {
+		if k != "items" {
+			shared[k] = body.fields[k]
+			sharedKeys = append(sharedKeys, k)
+		}
+	}
+	written := itemKeysOf(raw)
+	for i, item := range items {
+		object := item.(M)
+		var keys []string
+		if i < len(written) && len(written[i]) == len(object) {
+			keys = written[i]
+		} else {
+			keys = viewBody(object, nil).keys
+		}
+		// {...shared, ...item}: a key of both keeps its place, and the item's value.
+		args := M{}
+		for k, v := range shared {
+			args[k] = v
+		}
+		order := append([]string{}, sharedKeys...)
+		for _, k := range keys {
+			if !hasKey(shared, k) {
+				order = append(order, k)
+			}
+			args[k] = object[k]
+		}
+		calls = append(calls, opCall{args: args, keys: jsKeyOrder(order)})
+	}
+	return calls, true, 0, nil
+}
+
+// guardCalls is every violation of every call, each naming its item in a
+// batch, as the 400 to answer; a nil body when all pass.
+func (a *Adapter) guardCalls(decl M, calls []opCall, batch bool) (int, M) {
+	type found struct {
+		item int
+		v    M
+	}
+	all := []found{}
+	for i, c := range calls {
+		for _, v := range validate(paramFields(decl), c.keys, c.args, nil, true) {
+			all = append(all, found{i, v})
+		}
+	}
+	if len(all) == 0 {
+		return 0, nil
+	}
+	violations := make([]M, len(all))
+	for i, f := range all {
+		violations[i] = f.v
+	}
+	status, body := guardEnvelope(violations, isoOf(a.now()))
+	if batch {
+		body["item"] = all[0].item
+		body["message"] = fmt.Sprintf("Item %d: %s", all[0].item, getStr(body, "message"))
+		listed := make([]M, len(all))
+		for i, f := range all {
+			listed[i] = M{"item": f.item, "code": f.v["code"], "field": f.v["field"], "expected": f.v["expected"], "got": f.v["got"]}
+		}
+		body["violations"] = listed
+	}
+	return status, body
+}
+
+// isAgent is whether this caller is an issued agent credential: its destructive
+// calls wait for a person. A person's own call (their session, the app's View,
+// the admin credential the host's tools use) is the person acting, and runs.
+func (a *Adapter) isAgent(ctx M) bool {
+	switch getStr(ctx, "credentialId") {
+	case "ui", "session", "anonymous":
+		return false
+	}
+	grant := a.store.grantByID(getStr(ctx, "credentialId"))
+	return grant == nil || !grant.Admin
+}
+
+// previewOf is what the operation's preview says these calls would do, as the
+// caller, or nil when it names none. Read-only and run with the caller's own
+// reach, so it shows what this caller's call would do. It takes no approval
+// and is not audited. A non-nil refusal is the answer instead: what cannot be
+// previewed is not run, as the person would be approving blind.
+func (a *Adapter) previewOf(decl M, calls []opCall, batch bool, ctx M) (*approvalPreview, int, M) {
+	named := getStr(decl, "preview")
+	if named == "" {
+		return nil, 0, nil
+	}
+	previewer := a.opByName[named]
+	takes, _ := previewer["params"].(M)
+	results := []any{}
+	for _, c := range calls {
+		taken, keys := M{}, []string{}
+		for _, k := range c.keys {
+			if hasKey(takes, k) {
+				taken[k] = c.args[k]
+				keys = append(keys, k)
+			}
+		}
+		// Held to its own declaration, as a call of it is.
+		if violations := validate(paramFields(previewer), keys, taken, nil, true); len(violations) > 0 {
+			status, refusal := guardEnvelope(violations, isoOf(a.now()))
+			return nil, status, refusal
+		}
+		result, err := a.runPreview(named, taken, ctx)
+		if err != nil {
+			var refused *OperationError
+			if errors.As(err, &refused) {
+				status, refusal := refused.reply()
+				return nil, status, refusal
+			}
+			status, refusal := errEnv(500, "operation_failed", `The preview of "`+getStr(decl, "name")+`" threw: `+err.Error(), nil)
+			return nil, status, refusal
+		}
+		results = append(results, result)
+	}
+	shown := any(results)
+	if !batch {
+		shown = results[0]
+	}
+	return &approvalPreview{Operation: named, Result: shown}, 0, nil
+}
+
+// runOne is one call of the operation's runner: its result, or the refusal.
+func (a *Adapter) runOne(name string, args M, ctx M) (any, int, M) {
+	runner := a.runners[name]
+	if runner == nil {
+		status, refusal := errEnv(500, "operation_failed", `Operation "`+name+`" threw: no runner for operation "`+name+`"`, nil)
+		return nil, status, refusal
+	}
+	result, err := a.runOperation(runner, args, ctx)
+	if err != nil {
+		var refused *OperationError
+		if errors.As(err, &refused) {
+			status, refusal := refused.reply()
+			return nil, status, refusal
+		}
+		status, refusal := errEnv(500, "operation_failed", `Operation "`+name+`" threw: `+err.Error(), nil)
+		return nil, status, refusal
+	}
+	return result, 0, nil
+}
+
+// runCalls runs the calls in order, after every check has passed. One call
+// answers its result; a batch answers every result in order, or stops at the
+// first that fails and says which item and what ran before it. idem is the
+// Idempotency-Key to record on success, or "".
+func (a *Adapter) runCalls(decl M, calls []opCall, batch bool, ctx M, idem string) (int, M) {
+	name := getStr(decl, "name")
+	target := "op:" + name
+	actor := actorOf(ctx)
+	results := []any{}
+	for i, c := range calls {
+		result, status, refusal := a.runOne(name, c.args, ctx)
+		if refusal != nil {
+			if len(results) > 0 && !getBool(decl, "readOnly") {
+				a.markDataChanged()
+			}
+			a.writeAudit(actor, target, "", "rejected", getStr(refusal, "code"))
+			if !batch {
+				return status, refusal
+			}
+			failed := M{}
+			for k, v := range refusal {
+				failed[k] = v
+			}
+			failed["message"] = fmt.Sprintf("Item %d: %s", i, getStr(refusal, "message"))
+			failed["operation"] = name
+			failed["item"] = i
+			failed["results"] = results
+			return status, failed
+		}
+		results = append(results, result)
+	}
+	if idem != "" {
+		a.store.idempotencyPut(target, idem, name)
+	}
+	// A declared read-only operation promises no side effects; anything else is
+	// assumed to have touched data, since the adapter cannot see inside it.
+	if !getBool(decl, "readOnly") {
+		a.markDataChanged()
+	}
+	a.writeAudit(actor, target, "", "ok", "")
+	if batch {
+		return 200, M{"a2app": true, "ok": true, "operation": name, "results": results}
+	}
+	return 200, M{"a2app": true, "ok": true, "operation": name, "result": results[0]}
+}
+
+func (a *Adapter) handleOperation(headers map[string]string, name string, body bodyView, raw []byte) (int, M) {
 	if status, limited := a.rateGate(headers, "ops"); limited != nil {
 		return status, limited
 	}
@@ -5322,19 +5875,23 @@ func (a *Adapter) handleOperation(headers map[string]string, name string, body b
 	}
 	target := "op:" + name
 	actor := actorOf(ctx)
-	args := body.fields
 
-	// Every parameter is supplied fresh on each call — there is no partial
-	// update here — so a declared `required` is always enforced.
-	if violations := validate(paramFields(decl), body.keys, args, nil, true); len(violations) > 0 {
-		a.writeAudit(actor, target, "", "rejected", getStr(violations[0], "code"))
-		return guardEnvelope(violations, isoOf(a.now()))
+	calls, batch, status, refusal := callsOf(decl, body, raw)
+	if refusal != nil {
+		return status, refusal
+	}
+
+	// Guard every call before anything acts on any, and before a person is
+	// asked: nobody is asked to approve a call that cannot run. Every parameter
+	// is supplied fresh on each call, so a declared `required` is enforced.
+	if status, refused := a.guardCalls(decl, calls, batch); refused != nil {
+		a.writeAudit(actor, target, "", "rejected", getStr(refused, "code"))
+		return status, refused
 	}
 
 	// Idempotency: a retried call carrying the same key must not run twice. Its
-	// scope is `op:<name>`, apart from every record key; it is checked before
-	// approval and recorded only after a success, so a first call that needed
-	// approval or failed leaves the retry free to run.
+	// scope is `op:<name>`, apart from every record key, and it is recorded only
+	// after a success.
 	idem := headers["idempotency-key"]
 	if idem != "" {
 		if _, found := a.store.idempotencyGet(target, idem); found {
@@ -5342,67 +5899,42 @@ func (a *Adapter) handleOperation(headers map[string]string, name string, body b
 		}
 	}
 
-	runner, ok := a.runners[name]
-	if !ok || runner == nil {
+	if runner, ok := a.runners[name]; !ok || runner == nil {
 		return errEnv(501, "not_implemented", `This app declares "`+name+`" but implements no operation runner.`, nil)
 	}
 
-	// Whether it applies to its record now, as the record's screen says: a caller
-	// over any transport gets the one answer. After the replay check, so a
-	// repeated call that already ran is told that; before approval, so nobody is
-	// asked to approve what cannot run.
-	if recordID, why := a.blockedHere(decl, args, ctx, headers); why != "" {
-		a.writeAudit(actor, target, recordID, "rejected", codeOperationBlocked)
-		return errEnv(409, codeOperationBlocked, `"`+name+`" is not available on this record: `+why, M{"operation": name, "record": recordID})
-	}
-
-	// Approval: a destructive op needs the key for this exact call, and for what
-	// the app says the call would do now.
-	if getBool(decl, "destructive") {
-		var shown *shownPreview
-		if named := getStr(decl, "preview"); named != "" {
-			taken, keys := a.previewArgs(named, body)
-			// Held to its own declaration, as a call of it is.
-			if violations := validate(paramFields(a.opByName[named]), keys, taken, nil, true); len(violations) > 0 {
-				return guardEnvelope(violations, isoOf(a.now()))
+	// Whether it applies to its record now, as the record's screen says: a
+	// caller over any transport gets the one answer, before anyone is asked.
+	for i, c := range calls {
+		if recordID, why := a.blockedHere(decl, c.args, ctx, headers); why != "" {
+			a.writeAudit(actor, target, recordID, "rejected", codeOperationBlocked)
+			message := `"` + name + `" is not available on this record: ` + why
+			extra := M{"operation": name, "record": recordID}
+			if batch {
+				message = fmt.Sprintf("Item %d: %s", i, message)
+				extra["item"] = i
 			}
-			result, err := a.runPreview(named, taken, ctx)
-			if err != nil {
-				// What cannot be previewed is not run: the person would be approving blind.
-				var refused *OperationError
-				if errors.As(err, &refused) {
-					return refused.reply()
-				}
-				return errEnv(500, "operation_failed", `The preview of "`+name+`" threw: `+err.Error(), nil)
-			}
-			shown = &shownPreview{operation: named, result: result}
-		}
-		presented := firstHeader(headers, "x-a2app-approval", "x-lui-approval")
-		if status, refusal := a.judgeApproval(name, body.raw, ctx, presented, shown); refusal != nil {
-			return status, refusal
+			return errEnv(409, codeOperationBlocked, message, extra)
 		}
 	}
 
-	result, err := a.runOperation(runner, args, ctx)
-	if err != nil {
-		var refused *OperationError
-		if errors.As(err, &refused) {
-			a.writeAudit(actor, target, "", "rejected", refused.Code)
-			return refused.reply()
+	if getBool(decl, "destructive") && a.isAgent(ctx) {
+		var args any = M{}
+		text := json.RawMessage(nil)
+		if body.raw != nil {
+			args = body.raw
+			if json.Valid(raw) {
+				text = json.RawMessage(raw)
+			}
 		}
-		a.writeAudit(actor, target, "", "rejected", "operation_failed")
-		return errEnv(500, "operation_failed", `Operation "`+name+`" threw: `+err.Error(), nil)
+		if text == nil {
+			data, err := marshalJSON(args)
+			must(err)
+			text = data
+		}
+		return a.viaApproval(headers, decl, args, text, calls, batch, ctx)
 	}
-	if idem != "" {
-		a.store.idempotencyPut(target, idem, name)
-	}
-	// A declared read-only operation promises no side effects; anything else is
-	// assumed to have touched data, since the adapter cannot see inside it.
-	if !getBool(decl, "readOnly") {
-		a.markDataChanged()
-	}
-	a.writeAudit(actor, target, "", "ok", "")
-	return 200, M{"a2app": true, "ok": true, "operation": name, "result": result}
+	return a.runCalls(decl, calls, batch, ctx, idem)
 }
 
 // runOperation shields the surface from a runner that panics: app code failing
@@ -5423,24 +5955,8 @@ func (a *Adapter) runOperation(runner OperationRunner, args M, ctx M) (result an
 	return runner(args, ctx, a.store.forCaller(getStr(ctx, "principal")))
 }
 
-// previewArgs is those of a call's arguments that its preview declares, and
-// their keys in the order they were written.
-func (a *Adapter) previewArgs(name string, body bodyView) (taken M, keys []string) {
-	takes, _ := a.opByName[name]["params"].(M)
-	taken = M{}
-	for _, k := range body.keys {
-		if hasKey(takes, k) {
-			taken[k] = body.fields[k]
-			keys = append(keys, k)
-		}
-	}
-	return taken, keys
-}
-
-// runPreview is what a destructive call would do, as its preview answers it.
-// Read-only and run with the caller's own reach, so it shows what this
-// caller's call would do, given the arguments of the call it declares
-// (previewArgs). It takes no approval and is not audited: it is part of asking.
+// runPreview is what a destructive call would do, as its preview answers it,
+// given those of the call's arguments it declares (previewOf).
 func (a *Adapter) runPreview(name string, args M, ctx M) (any, error) {
 	runner := a.runners[name]
 	if runner == nil {
@@ -5454,21 +5970,64 @@ func (a *Adapter) runPreview(name string, args M, ctx M) (any, error) {
 }
 
 /* -- approval ----------------------------------------------------------------------- */
-// Asking for approval (spec/v0_2/approvals.md). A destructive call is refused
-// once, with a key, and runs when the key comes back. The key says what was
-// approved: the operation, its arguments, and — when the operation names a
-// preview — what the app said the call would do. So an approval ends when the
-// thing it would do changes, and not when anything else does. Parity oracle:
-// adapter-core approval.ts.
+// A person's approval (A2APP-SPEC 7, spec/v0_2/approvals.md). An agent's call
+// to a destructive operation does not run: it opens a request, and a person
+// decides it on the app's account page (or wherever the harness shows that
+// page). Approving runs the call, as the agent that asked, with the arguments
+// the person saw. The agent collects the outcome by making the same call
+// again. Nothing the agent holds can approve anything: there is no key.
+//
+// A request is found again by the caller and the call's fingerprint, so asking
+// twice for the same thing opens one request, and an agent that makes the call
+// again while the person has not decided is told the same link. Parity oracle:
+// adapter-core approval.ts, and `viaApproval` and `handleApprovals` in
+// server.ts.
 
-// shownPreview is what an operation's preview answered, as plain JSON.
-type shownPreview struct {
-	operation string
-	result    any
+// approvalPreview is what an operation's preview answered, as plain JSON.
+type approvalPreview struct {
+	Operation string `json:"operation"`
+	Result    any    `json:"result"`
+}
+
+// approvalError is the refusal a call approved by a person met, kept for the
+// agent to collect.
+type approvalError struct {
+	Status  int    `json:"status"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Extra   M      `json:"extra"`
+}
+
+// approvalRow is one request, as the adapter keeps it. Optional text fields
+// hold "" for null, as a Grant's do.
+type approvalRow struct {
+	ID        string `json:"id"`
+	Operation string `json:"operation"`
+	// the arguments as the agent wrote them, so a re-check reports violations in
+	// the order it would have then
+	Args json.RawMessage `json:"args"`
+	// the call's fingerprint (callFingerprint)
+	Call string `json:"call"`
+	// who asked: the call runs as them
+	CredentialID string           `json:"credentialId"`
+	Principal    string           `json:"principal"`
+	AgentName    any              `json:"agentName"`
+	Role         string           `json:"role"`
+	Preview      *approvalPreview `json:"preview"`
+	// pending · done · failed · declined · changed
+	Status    string         `json:"status"`
+	CreatedAt string         `json:"createdAt"`
+	ExpiresAt string         `json:"expiresAt"`
+	DecidedAt string         `json:"decidedAt"`
+	DecidedBy string         `json:"decidedBy"`
+	Result    any            `json:"result,omitempty"`
+	Error     *approvalError `json:"error,omitempty"`
+	// the agent has been given the outcome
+	Collected bool `json:"collected"`
 }
 
 // plainJSON is a preview's answer with anything JSON does not carry removed,
-// so the key is computed over what a caller is shown.
+// so it compares as what a caller is shown.
 func plainJSON(value any) (any, error) {
 	data, err := marshalJSON(value)
 	if err != nil {
@@ -5479,8 +6038,8 @@ func plainJSON(value any) (any, error) {
 }
 
 // fitPreview is a preview cut to the describe budget, with how many entries
-// were left out. The key always covers the whole of it: what is cut is only
-// what is shown.
+// were left out. The request covers the whole of it: what is cut is only what
+// is shown.
 func fitPreview(result any, budget int) (any, int) {
 	size := func(v any) int { return jsLength(stableJSON(v)) }
 	if size(result) <= budget {
@@ -5534,67 +6093,343 @@ func fitPreview(result any, budget int) (any, int) {
 	return nil, 1
 }
 
-// judgeApproval judges one destructive call: a nil refusal to run it, or the
-// 428 to send. Every refusal carries a key that works, issued to this caller:
-// one that did not would send a caller that retries with it round for ever.
-func (a *Adapter) judgeApproval(operation string, args any, ctx M, presented string, shown *shownPreview) (int, M) {
-	if args == nil {
-		args = M{}
-	}
-	plain := approvalKey(operation, args)
-	key := plain
-	if shown != nil {
-		key = sha256Hex(canonicalize(M{"operation": operation, "args": args, "preview": shown.result}))
-	}
-	// Issued to the caller that asked, for this call: another caller's key, or
-	// the same caller's key for another call, is not in the table under this name.
-	entry := func(k string) string {
-		return getStr(ctx, "credentialId") + "|" + getStr(ctx, "principal") + "|" + plain + "|" + k
-	}
-
-	// asked: no key was presented. changed: what the call would do is not what
-	// was approved. spent: the key expired, was used, or was issued to another
-	// caller. mismatch: it is for another call.
-	reason := "asked"
-	if presented != "" {
-		held := a.store.approvalConsume(entry(presented))
-		switch {
-		case held && presented == key:
-			return 0, nil
-		case held:
-			reason = "changed"
-		case presented == key:
-			reason = "spent"
-		default:
-			reason = "mismatch"
+// pruneApprovals drops requests nobody can use any more: undecided past their
+// time, or decided and kept long enough for the agent to collect.
+func (a *Adapter) pruneApprovals(now time.Time) {
+	for _, kept := range authRows[approvalRow](a.store, tableApprovals) {
+		row := kept.row
+		gone := false
+		if row.Status == "pending" {
+			expires, ok := parseISO(row.ExpiresAt)
+			gone = ok && !expires.After(now)
+		} else {
+			decided := row.DecidedAt
+			if decided == "" {
+				decided = row.CreatedAt
+			}
+			at, ok := parseISO(decided)
+			gone = row.Collected || (ok && !at.Add(approvalKept).After(now))
+		}
+		if gone {
+			a.store.deleteAuthRow(tableApprovals, kept.key)
 		}
 	}
-	a.store.approvalIssue(entry(key))
+}
 
-	message := ""
-	switch reason {
-	case "asked":
-		message = `Operation "` + operation + `" is destructive and requires approval.`
-		if shown != nil {
-			message += " What it would do is in `preview`."
+// openApproval is this caller's request for this call that the agent has not
+// collected yet, or nil.
+func (a *Adapter) openApproval(ctx M, call string) *approvalRow {
+	for _, kept := range authRows[approvalRow](a.store, tableApprovals) {
+		row := kept.row
+		if row.Collected || row.Call != call {
+			continue
 		}
-	case "changed":
-		message = "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again."
-	case "spent":
-		message = "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again."
-	case "mismatch":
-		message = "Approval key does not match this exact call. Nothing was run: ask again."
+		if row.CredentialID == getStr(ctx, "credentialId") && row.Principal == getStr(ctx, "principal") {
+			return &row
+		}
 	}
-	extra := M{"approvalKey": key, "reason": reason}
-	if shown != nil {
-		fitted, omitted := fitPreview(shown.result, describeBudgetChars)
-		extra["preview"] = fitted
-		extra["previewOperation"] = shown.operation
+	return nil
+}
+
+// askApproval opens a request for this call, as this caller.
+func (a *Adapter) askApproval(operation string, args json.RawMessage, call string, ctx M, preview *approvalPreview, now time.Time) approvalRow {
+	row := approvalRow{
+		ID: "apr_" + randomHex(12), Operation: operation, Args: args, Call: call,
+		CredentialID: getStr(ctx, "credentialId"), Principal: getStr(ctx, "principal"), AgentName: ctx["agentName"], Role: getStr(ctx, "role"),
+		Preview: preview, Status: "pending", CreatedAt: isoOf(now), ExpiresAt: isoOf(now.Add(approvalPending)),
+	}
+	a.store.putAuthRow(tableApprovals, row.ID, row)
+	return row
+}
+
+// approvalURL is where a person decides a request.
+func (a *Adapter) approvalURL(headers map[string]string, id string) string {
+	return a.publicOrigin(headers) + accountURL + "#approval=" + encodeURIComponent(id)
+}
+
+// approvalWire is a request as the wire shows it. `url` is where a person
+// decides it. The arguments and the preview are what the person is shown, so
+// they are what is listed; the result and error are there once it ran.
+func approvalWire(row approvalRow, url string) M {
+	args, _ := ParseBody(row.Args)
+	out := M{
+		"id": row.ID, "status": row.Status, "url": url, "operation": row.Operation, "args": args,
+		"agentName": row.AgentName, "principal": row.Principal, "createdAt": row.CreatedAt, "expiresAt": row.ExpiresAt,
+	}
+	if row.Preview != nil {
+		shown, omitted := fitPreview(row.Preview.Result, describeBudgetChars)
+		out["preview"] = shown
+		out["previewOperation"] = row.Preview.Operation
 		if omitted > 0 {
-			extra["previewOmitted"] = omitted
+			out["previewOmitted"] = omitted
 		}
 	}
-	return errEnv(428, codeApprovalRequired, message, extra)
+	if row.DecidedAt != "" {
+		out["decidedAt"] = row.DecidedAt
+	}
+	if row.DecidedBy != "" {
+		out["decidedBy"] = row.DecidedBy
+	}
+	if row.Status == "done" {
+		out["result"] = row.Result
+	}
+	if row.Error != nil {
+		extra := row.Error.Extra
+		if extra == nil {
+			extra = M{}
+		}
+		out["error"] = M{"status": row.Error.Status, "code": row.Error.Code, "message": row.Error.Message, "extra": extra}
+	}
+	return out
+}
+
+// approvalMessage is what an agent is told when its call waits for a person.
+func approvalMessage(operation, url string) string {
+	return `"` + operation + `" needs a person's approval before it runs. ` +
+		"Send the person this link to approve it: " + url + " " +
+		"Once they approve, it runs: make the same call again to get its result."
+}
+
+// viaApproval is a destructive call by an agent: the outcome a person decided,
+// collected once, or the request they decide, opened or found again.
+func (a *Adapter) viaApproval(headers map[string]string, decl M, args any, text json.RawMessage, calls []opCall, batch bool, ctx M) (int, M) {
+	a.approvalMu.Lock()
+	defer a.approvalMu.Unlock()
+	name := getStr(decl, "name")
+	now := a.now()
+	a.pruneApprovals(now)
+	call := callFingerprint(name, args)
+	open := a.openApproval(ctx, call)
+	if open != nil && open.Status != "pending" && open.Status != "changed" {
+		// The person decided: the outcome is the agent's, once.
+		open.Collected = true
+		a.store.putAuthRow(tableApprovals, open.ID, *open)
+		approval := approvalWire(*open, a.approvalURL(headers, open.ID))
+		switch open.Status {
+		case "done":
+			body := M{"a2app": true, "ok": true, "operation": name, "approval": approval}
+			if batch {
+				body["results"] = open.Result
+			} else {
+				body["result"] = open.Result
+			}
+			return 200, body
+		case "declined":
+			by := open.DecidedBy
+			if by == "" {
+				by = "A person"
+			}
+			return errEnv(403, codeApprovalDeclined, by+` declined "`+name+`". It did not run.`, M{"operation": name, "approval": approval})
+		}
+		failure := open.Error
+		if failure == nil {
+			failure = &approvalError{Status: 500, Code: "operation_failed", Message: `"` + name + `" failed.`}
+		}
+		extra := M{}
+		for k, v := range failure.Extra {
+			extra[k] = v
+		}
+		extra["operation"] = name
+		extra["approval"] = approval
+		return errEnv(failure.Status, failure.Code, failure.Message, extra)
+	}
+	if open != nil && open.Status == "changed" {
+		open.Collected = true
+		a.store.putAuthRow(tableApprovals, open.ID, *open)
+	}
+
+	var row approvalRow
+	if open != nil && open.Status == "pending" {
+		row = *open
+	} else {
+		preview, status, refusal := a.previewOf(decl, calls, batch, ctx)
+		if refusal != nil {
+			return status, refusal
+		}
+		row = a.askApproval(name, text, call, ctx, preview, now)
+		a.writeAudit(actorOf(ctx), "op:"+name, "", "rejected", codeApprovalRequired)
+	}
+	url := a.approvalURL(headers, row.ID)
+	wire := approvalWire(row, url)
+	extra := M{"operation": name, "approval": M{"id": row.ID, "status": row.Status, "url": url, "expiresAt": row.ExpiresAt}}
+	for _, k := range []string{"preview", "previewOperation", "previewOmitted"} {
+		if v, shown := wire[k]; shown {
+			extra[k] = v
+		}
+	}
+	return errEnv(428, codeApprovalRequired, approvalMessage(name, url), extra)
+}
+
+// handleApprovals answers the approval requests (spec/v0_2/approvals.md):
+//
+//	GET  /api/_a2app/approvals[?status=]  a person: every request; an agent: its own
+//	GET  /api/_a2app/approvals/{id}       one request
+//	POST /api/_a2app/approvals/{id}       a person decides: {"approve": true|false}
+//
+// Approving runs the call as the agent that asked, with the arguments the
+// person was shown, after the checks it would have met then: the agent's
+// credential still good, the arguments still valid, the record still open to
+// it, and the preview still what the person saw.
+func (a *Adapter) handleApprovals(method string, headers map[string]string, rest []string, body M, q map[string]string) (int, M) {
+	a.approvalMu.Lock()
+	defer a.approvalMu.Unlock()
+	now := a.now()
+	a.pruneApprovals(now)
+	c, status, refusal := a.resolve(headers, method != "GET")
+	if refusal != nil {
+		return status, refusal
+	}
+	agent := c.grant != nil && !c.grant.Admin
+	if getStr(c.ctx, "credentialId") == "anonymous" {
+		return a.unauthenticated(headers, "Approvals are decided by a person, signed in to the app.")
+	}
+	owner := !agent && getStr(c.ctx, "role") == "owner"
+	sees := func(row approvalRow) bool {
+		if agent {
+			return row.CredentialID == getStr(c.ctx, "credentialId")
+		}
+		return owner || row.Principal == getStr(c.ctx, "principal")
+	}
+
+	if len(rest) == 0 {
+		if method != "GET" {
+			return errEnv(405, "method_not_allowed", "GET lists approval requests.", nil)
+		}
+		wanted, filtered := q["status"]
+		rows := []approvalRow{}
+		for _, kept := range authRows[approvalRow](a.store, tableApprovals) {
+			if sees(kept.row) && (!filtered || kept.row.Status == wanted) {
+				rows = append(rows, kept.row)
+			}
+		}
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].CreatedAt > rows[j].CreatedAt })
+		listed := make([]M, len(rows))
+		for i, row := range rows {
+			listed[i] = approvalWire(row, a.approvalURL(headers, row.ID))
+		}
+		return 200, M{"a2app": true, "approvals": listed}
+	}
+
+	id := rest[0]
+	var row approvalRow
+	if len(rest) > 1 || !a.store.authRow(tableApprovals, id, &row) || !sees(row) {
+		return errEnv(404, codeApprovalNotFound, `No approval request "`+id+`".`, nil)
+	}
+	url := a.approvalURL(headers, row.ID)
+	if method == "GET" {
+		return 200, M{"a2app": true, "approval": approvalWire(row, url)}
+	}
+	if method != "POST" {
+		return errEnv(405, "method_not_allowed", "GET reads a request; POST decides it.", nil)
+	}
+	if agent {
+		return errEnv(403, "not_a_person", "A person decides an approval request, on the app's account page. An agent's credential cannot.", M{"url": url})
+	}
+	if row.Status != "pending" {
+		return errEnv(409, codeApprovalDecided, "This request was decided already: "+row.Status+".", M{"approval": approvalWire(row, url)})
+	}
+	approve, isBool := body["approve"].(bool)
+	if !isBool {
+		return errEnv(400, "usage", `Decide with {"approve": true} or {"approve": false}.`, nil)
+	}
+	decided := row
+	decided.DecidedAt = isoOf(now)
+	decided.DecidedBy = getStr(c.ctx, "principal")
+	if info := a.principalInfo(decided.DecidedBy); info != nil {
+		decided.DecidedBy = info.Name
+	}
+	decider := actorOf(c.ctx)
+	finish := func(next approvalRow) (int, M) {
+		a.store.putAuthRow(tableApprovals, next.ID, next)
+		return 200, M{"a2app": true, "approval": approvalWire(next, url)}
+	}
+	failed := func(status int, reply M) (int, M) {
+		extra := M{}
+		for k, v := range reply {
+			switch k {
+			case "a2app", "ok", "code", "message":
+			default:
+				extra[k] = v
+			}
+		}
+		plain, err := plainJSON(extra)
+		must(err)
+		kept, _ := plain.(M)
+		decided.Status = "failed"
+		decided.Error = &approvalError{Status: status, Code: getStr(reply, "code"), Message: getStr(reply, "message"), Extra: kept}
+		return finish(decided)
+	}
+
+	if !approve {
+		a.writeAudit(decider, "approval:"+row.Operation, row.ID, "rejected", codeApprovalDeclined)
+		decided.Status = "declined"
+		return finish(decided)
+	}
+
+	// The call runs as the agent that asked, with what it holds now.
+	grant := a.store.grantByID(row.CredentialID)
+	ended := grant == nil || grant.RevokedAt != ""
+	if grant != nil {
+		if expires, ok := parseISO(grant.ExpiresAt); ok && !expires.After(now) {
+			ended = true
+		}
+	}
+	if ended {
+		return failed(errEnv(401, "credential_revoked", "The agent's credential ended before the approval: nothing ran. The agent can ask again.", nil))
+	}
+	info := a.principalInfo(row.Principal)
+	allowed := a.permissions(info)
+	if info == nil || allowed == nil || !intersect(a.expandScopes(grant.Scopes), allowed)["op:"+row.Operation] {
+		return failed(errEnv(403, codeInsufficientScope, "The agent no longer holds op:"+row.Operation+": nothing ran.", nil))
+	}
+	decl, known := a.opByName[row.Operation]
+	if !known {
+		return failed(errEnv(404, "unknown_operation", `The app no longer has "`+row.Operation+`": nothing ran.`, nil))
+	}
+	ctx := callContext(row.CredentialID, row.AgentName, row.Principal, info.Role)
+	args, keys := ParseBody(row.Args)
+	calls, batch, status, refusal := callsOf(decl, viewBody(args, keys), row.Args)
+	if refusal != nil {
+		return failed(status, refusal)
+	}
+	if status, refused := a.guardCalls(decl, calls, batch); refused != nil {
+		return failed(status, refused)
+	}
+	for _, c := range calls {
+		if recordID, why := a.blockedHere(decl, c.args, ctx, headers); why != "" {
+			return failed(errEnv(409, codeOperationBlocked, `"`+row.Operation+`" is not available on this record: `+why, M{"record": recordID}))
+		}
+	}
+	if row.Preview != nil {
+		current, status, refusal := a.previewOf(decl, calls, batch, ctx)
+		if refusal != nil {
+			return failed(status, refusal)
+		}
+		if current == nil || canonicalize(current.Result) != canonicalize(row.Preview.Result) {
+			a.writeAudit(decider, "approval:"+row.Operation, row.ID, "rejected", codeApprovalChanged)
+			decided.Status = "changed"
+			decided.Preview = current
+			return finish(decided)
+		}
+	}
+	status, reply := a.runCalls(decl, calls, batch, ctx, "")
+	outcome := "ok"
+	if status >= 300 {
+		outcome = "rejected"
+	}
+	a.writeAudit(decider, "approval:"+row.Operation, row.ID, outcome, "")
+	if status >= 300 {
+		return failed(status, reply)
+	}
+	ran := reply["result"]
+	if batch {
+		ran = reply["results"]
+	}
+	result, err := plainJSON(ran)
+	must(err)
+	decided.Status = "done"
+	decided.Result = result
+	return finish(decided)
 }
 
 /* -- tasks / events ---------------------------------------------------------------- */
@@ -6745,8 +7580,9 @@ var mcpTools = func() []mcpTool {
 	return []mcpTool{
 		{
 			name: "describe",
-			description: "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` " +
-				"(what that record allows now). `next` names the moves from here. The other tools take an entity or operation by its own name, without the path.",
+			description: "One level of the app. No path: its modules. `manual`: the app's manual, read first. `module`: entities, and operations with their parameters. " +
+				"`module/operation`: one in full. `module/entity`: fields, operations. `module/entity/id`: what that record allows now. `next` names the moves. " +
+				"Other tools take an entity or operation by its own name.",
 			properties: []mcpProperty{
 				{name: "path", Type: "string"},
 				{name: "find", Type: "string", Description: "Search names instead; answers with paths."},
@@ -6798,12 +7634,11 @@ var mcpTools = func() []mcpTool {
 		},
 		{
 			name: "run_operation",
-			description: "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what it would do " +
-				"in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
+			description: "Run an operation; `args.items`, a list of argument objects, runs it once per item. A destructive one waits for a person: " +
+				"approval_required carries a link to send them (and `preview`, what it would do); once they approve it runs, and the same call again returns its result.",
 			properties: []mcpProperty{
 				{name: "operation", Type: "string"},
-				{name: "args", Type: "object", Description: "Its declared parameters."},
-				{name: "approval", Type: "string", Description: "The approvalKey a person approved."},
+				{name: "args", Type: "object", Description: "Its declared parameters; `items` for many."},
 				idempotency,
 			},
 			required: []string{"operation"},
@@ -6917,13 +7752,12 @@ func (t *mcpTool) argumentProblem(args bodyView) string {
 
 // mcpDroppedHeaders is what a tool call is made without. What a browser adds
 // goes (a session cookie is a person, and an Origin makes the adapter treat a
-// caller as the app's own page), and so do the keys a tool takes as arguments:
-// a header a client sends on every call would otherwise approve, or dedupe,
+// caller as the app's own page), and so does the key a tool takes as an
+// argument: a header a client sends on every call would otherwise dedupe
 // calls nobody meant it for.
 var mcpDroppedHeaders = map[string]bool{
 	"cookie": true, "origin": true, "referer": true, "authorization": true,
-	"idempotency-key": true, "x-a2app-approval": true, "x-lui-approval": true,
-	"content-length": true, "content-type": true,
+	"idempotency-key": true, "content-length": true, "content-type": true,
 }
 
 var mcpBearerRe = regexp.MustCompile(`(?i)^Bearer[ ]+(\S+)[ ]*$`)
@@ -7222,9 +8056,10 @@ type mcpCall struct {
 }
 
 // send is one request through the adapter, as the program that called the
-// tool. A crash inside is that call's answer (Handle says adapter_error), not
-// the whole endpoint failing.
-func (c mcpCall) send(method, path string, query, extra map[string]string, body any, bodyKeys []string) (int, M) {
+// tool, with its body and that body as written (raw, nil when there is none).
+// A crash inside is that call's answer (Handle says adapter_error), not the
+// whole endpoint failing.
+func (c mcpCall) send(method, path string, query, extra map[string]string, body any, raw []byte) (int, M) {
 	headers := map[string]string{}
 	for k, v := range c.headers {
 		headers[k] = v
@@ -7234,7 +8069,11 @@ func (c mcpCall) send(method, path string, query, extra map[string]string, body 
 			headers[k] = v
 		}
 	}
-	status, reply, _, handled := c.adapter.Handle(Request{Method: method, Path: path, Query: query, Headers: headers, Body: body, BodyKeys: bodyKeys})
+	var bodyKeys []string
+	if raw != nil {
+		bodyKeys = writtenKeys(string(raw))
+	}
+	status, reply, _, handled := c.adapter.Handle(Request{Method: method, Path: path, Query: query, Headers: headers, Body: body, BodyKeys: bodyKeys, Raw: raw})
 	if !handled {
 		return errEnv(404, "not_found", "No such route.", nil)
 	}
@@ -7243,11 +8082,11 @@ func (c mcpCall) send(method, path string, query, extra map[string]string, body 
 
 func (c mcpCall) text(name string) string { return getStr(c.args.fields, name) }
 
-// object is an argument passed on unchanged, with its keys as written (the
-// order violations are reported in).
-func (c mcpCall) object(name string) (any, []string) {
+// object is an argument passed on unchanged, with its text as written (the
+// order of its keys is the order violations are reported in).
+func (c mcpCall) object(name string) (any, []byte) {
 	if given, ok := c.args.fields[name].(M); ok {
-		return given, writtenKeys(string(rawMember(c.raw, name)))
+		return given, rawMember(c.raw, name)
 	}
 	return M{}, nil
 }
@@ -7288,11 +8127,11 @@ func (c mcpCall) run(tool string) (int, M) {
 	case "get_record":
 		return c.send("GET", record, nil, nil, nil, nil)
 	case "create_record":
-		fields, keys := c.object("fields")
-		return c.send("POST", records, nil, keyed, fields, keys)
+		fields, raw := c.object("fields")
+		return c.send("POST", records, nil, keyed, fields, raw)
 	case "update_record":
-		fields, keys := c.object("fields")
-		return c.send("PATCH", record, nil, keyed, fields, keys)
+		fields, raw := c.object("fields")
+		return c.send("PATCH", record, nil, keyed, fields, raw)
 	case "delete_record":
 		return c.send("DELETE", record, nil, nil, nil, nil)
 	case "query_operation":
@@ -7301,12 +8140,11 @@ func (c mcpCall) run(tool string) (int, M) {
 		if decl, known := c.adapter.opByName[c.text("operation")]; known && !getBool(decl, "readOnly") {
 			return errEnv(400, "not_read_only", `"`+c.text("operation")+`" is not declared read-only: run_operation runs it.`, nil)
 		}
-		args, keys := c.object("args")
-		return c.send("POST", operation, nil, nil, args, keys)
+		args, raw := c.object("args")
+		return c.send("POST", operation, nil, nil, args, raw)
 	case "run_operation":
-		args, keys := c.object("args")
-		keyed["x-a2app-approval"] = c.text("approval")
-		return c.send("POST", operation, nil, keyed, args, keys)
+		args, raw := c.object("args")
+		return c.send("POST", operation, nil, keyed, args, raw)
 	case "whoami":
 		return c.whoami()
 	case "tasks":
@@ -7395,7 +8233,7 @@ func (c mcpCall) tasks() (int, M) {
 // Rules-parity oracle, run by the toolkit gate (`go run . --selftest`). Its job
 // is to prove this port and adapter-core agree, so a Go app and a Node app
 // reject identical payloads identically, block identical operations for
-// identical stated reasons, compute identical approval keys, and keep what
+// identical stated reasons, compute identical call fingerprints, and keep what
 // they keep across a restart. The fixed vectors below were produced by
 // adapter-core itself.
 //
@@ -7544,8 +8382,8 @@ func selftest() int {
 	}
 	check("RFC 8785 canonical JSON, as adapter-core writes it", canonicalize(jcsArgs),
 		`{"n":[1e+21,1e-7,0.000001,0,123.456,5e-324,100,0.30000000000000004],"nested":{"10":3,"9":4,"Z":2,"a":null,"b":true,"é":1},"title":"Ship \"it\"\n\u0001é😀"}`)
-	check("the approval key is adapter-core's", approvalKey("clear-done", jcsArgs), "050ee01259323efe2d3ab3ea30ff98c09f7d8327bb518fa498f7f2f9b8083845")
-	check("…with no arguments too", approvalKey("clear-done", nil), "7d745c845ebc004f343ea667d5b6e711ae3a8b842858cb0e79e4d3026519c00c")
+	check("the call fingerprint is adapter-core's", callFingerprint("clear-done", jcsArgs), "050ee01259323efe2d3ab3ea30ff98c09f7d8327bb518fa498f7f2f9b8083845")
+	check("…with no arguments too", callFingerprint("clear-done", nil), "7d745c845ebc004f343ea667d5b6e711ae3a8b842858cb0e79e4d3026519c00c")
 	check("an occurrence's dedup key is adapter-core's",
 		"sha256:"+sha256Hex(canonicalize(M{"type": "task.needs_triage", "capability": "triage", "payload": M{"task": "t1"}, "principal": "usr_a"})),
 		"sha256:2d0816034520f2e325a3dc59dc62a9d7716359739eacabb8076d992db9e4ca9e")
@@ -7657,7 +8495,7 @@ func selftest() int {
 			first.idempotencyPut("tasks", "key-1", "t1")
 			first.putGrant(Grant{CredentialID: "cred_a", TokenHash: hashSecret("token-a"), Principal: "owner", Scopes: []string{"*"}})
 			first.putAuthRow(tableUsers, "usr_a", Account{ID: "usr_a", Login: "a", Role: "member", Active: true})
-			first.approvalIssue("approval-1")
+			first.putAuthRow(tableApprovals, "apr_1", approvalRow{ID: "apr_1", Operation: "wipe", Args: json.RawMessage(`{"reason":"spring"}`), Status: "pending"})
 			fired, _ := first.trigger("task.review", M{"task": "t1"}, "review")
 			first.appendAudit(AuditEntry{At: nowISO(), Target: "data:tasks", Outcome: "ok"})
 			check("sqlite get returns what was put", getStr(first.getRecord("tasks", "t1"), "title"), "persisted")
@@ -7684,8 +8522,8 @@ func selftest() int {
 				check("…and so does dedup: the same occurrence is the same task", refired["taskId"], fired["taskId"])
 				newer, next := second.eventsSince(cursor)
 				check("…and the sequence: a saved cursor reads only what is newer", []any{len(newer), next}, []any{1, "2"})
-				check("approval keys survive a restart", second.approvalConsume("approval-1"), true)
-				check("…and are used once", second.approvalConsume("approval-1"), false)
+				var asked approvalRow
+				check("approval requests survive a restart", second.authRow(tableApprovals, "apr_1", &asked) && asked.Status == "pending" && string(asked.Args) == `{"reason":"spring"}`, true)
 				check("the audit log survives a restart", len(second.auditTail(10)), 1)
 				second.putGrant(Grant{CredentialID: "cred_a", TokenHash: hashSecret("token-b"), Principal: "owner", Scopes: []string{"*"}})
 				check("a rotated token replaces the old one", second.grantByTokenHash(hashSecret("token-a")) == nil, true)
@@ -7696,9 +8534,6 @@ func selftest() int {
 
 				clock := time.Now()
 				second.now = func() time.Time { return clock }
-				second.approvalIssue("approval-2")
-				clock = clock.Add(approvalTTL + time.Second)
-				check("an approval key expires after ten minutes", second.approvalConsume("approval-2"), false)
 				second.idempotencyPut("tasks", "key-2", "t2")
 				clock = clock.Add(idempotencyTTL + time.Second)
 				_, found = second.idempotencyGet("tasks", "key-2")
@@ -7876,8 +8711,8 @@ func selftest() int {
 		check("identity speaks 0.2 and says how people sign in",
 			[]any{identity["protocol"], identity["authMode"], identity["accountUrl"]}, []any{"0.2", "multi-user", "/_a2app/account"})
 		_, admin := call(authApp, "GET", "/api/_a2app/whoami", as("admin-token"), nil)
-		check("the admin credential acts as the owner", []any{admin["principal"], admin["role"], admin["scopes"]},
-			[]any{"owner", "owner", []string{"data:notes:read", "data:notes:write", "op:review-note"}})
+		check("the admin credential acts as the owner, and holds everything, written *", []any{admin["principal"], admin["role"], admin["scopes"]},
+			[]any{"owner", "owner", []string{"*"}})
 		_, who := call(authApp, "GET", "/api/_a2app/whoami", as(bobToken), nil)
 		check("a `*` credential is held to its person's permissions",
 			[]any{who["principal"], who["principalName"], who["role"], who["scopes"]},
@@ -8139,11 +8974,11 @@ func selftest() int {
 		check("an operation's required parameter is enforced", codeOf(call(solo, "POST", "/api/ops/touch", adminHeaders, M{})), codeMissingRequired)
 		check("…and an undeclared one refused", codeOf(call(solo, "POST", "/api/ops/touch", adminHeaders, M{"note": "a/b", "extra": 1.0})), codeUnknownField)
 		check("…and one with none takes nothing", codeOf(call(solo, "POST", "/api/ops/wipe", adminHeaders, M{"x": 1.0})), codeUnknownField)
-		asked, askedReply := call(solo, "POST", "/api/ops/wipe", adminHeaders, M{})
-		check("a destructive operation asks for approval with the JCS key",
-			[]any{asked, askedReply["approvalKey"]}, []any{428, sha256Hex(`{"args":{},"operation":"wipe"}`)})
-		approved := with(map[string]string{"x-a2app-approval": getStr(askedReply, "approvalKey")})
-		check("…which runs it once", []any{statusOf(call(solo, "POST", "/api/ops/wipe", approved, M{})), statusOf(call(solo, "POST", "/api/ops/wipe", approved, M{}))}, []any{200, 428})
+		agentToken, _ := solo.mintCredential("owner", "solo agent", []string{"*"}, 3600, "")
+		asked, askedReply := call(solo, "POST", "/api/ops/wipe", map[string]string{"x-a2app-token": agentToken}, M{})
+		check("an agent's destructive operation waits for a person, with no key",
+			[]any{asked, askedReply["code"], hasKey(askedReply, "approvalKey")}, []any{428, codeApprovalRequired, false})
+		check("…while the person's own call runs", statusOf(call(solo, "POST", "/api/ops/wipe", adminHeaders, M{})), 200)
 		_, refused := call(solo, "POST", "/api/ops/refuse", adminHeaders, M{})
 		check("a runner refuses in its own terms", []any{codeOf(call(solo, "POST", "/api/ops/refuse", adminHeaders, M{})), refused["retryAfter"], refused["message"]},
 			[]any{"not_now", 5, "Not now."})
@@ -8234,7 +9069,7 @@ func selftest() int {
 	// 13. The root screen fits its budget: summaries go first, then rows, with
 	//     the count reported and ?all=true returning everything.
 	wide := []M{}
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 100; i++ {
 		wide = append(wide, M{"name": fmt.Sprintf("module-%02d", i), "summary": strings.Repeat("a long summary ", 7)})
 	}
 	if wideApp, err := NewAdapter(AdapterConfig{AppID: "wide", Store: NewStore(nil), Modules: wide}); err != nil {
@@ -8244,13 +9079,13 @@ func selftest() int {
 		_, everything := call(wideApp, "GET", "/api/_a2app/describe?all=true", nil, nil)
 		rows := toMList(trimmed["modules"])
 		check("an overflowing root drops summaries, then rows, and says so",
-			[]any{len(rows)+intOf(trimmed["truncated"]) == 40, hasKey(firstOf(rows), "summary"), levelSize(trimmed) <= describeBudgetChars,
+			[]any{len(rows)+intOf(trimmed["truncated"]) == 100, hasKey(firstOf(rows), "summary"), levelSize(trimmed) <= describeBudgetChars,
 				contains(scopeList(trimmed["next"]), "describe?all=true"), len(toMList(everything["modules"]))},
-			[]any{true, false, true, true, 40})
+			[]any{true, false, true, true, 100})
 	}
 
 	// 14. A restart, end to end: a task and its credential, an event cursor and
-	//     an approval key issued before it all hold after it, and a new task
+	//     an approval request opened before it all hold after it, and a new task
 	//     gets a new id.
 	if restartDir, err := os.MkdirTemp("", "a2app-restart-"); err == nil {
 		defer os.RemoveAll(restartDir)
@@ -8282,7 +9117,10 @@ func selftest() int {
 		taskID := toStr(queued["result"].(M)["taskId"])
 		_, minted := call(before, "POST", "/api/_a2app/tasks/"+taskID+"/credential", admin, M{})
 		_, events := call(before, "GET", "/api/_a2app/events", admin, nil)
-		_, asked := call(before, "POST", "/api/ops/wipe", admin, M{})
+		agentToken, _ := before.mintCredential("owner", "restart agent", []string{"*"}, 3600, "")
+		asAgent := map[string]string{"x-a2app-token": agentToken}
+		_, asked := call(before, "POST", "/api/ops/wipe", asAgent, M{})
+		askedID := getStr(asked["approval"].(M), "id")
 		store.Close()
 
 		after, store := boot()
@@ -8293,8 +9131,12 @@ func selftest() int {
 		check("…a new task gets a fresh id", newID != taskID && newID != "", true)
 		_, newer := call(after, "GET", "/api/_a2app/events?since="+getStr(events, "nextCursor"), admin, nil)
 		check("…a saved cursor reads only newer events", len(toMList(newer["events"])), 1)
-		check("…and the approval key issued before it still runs",
-			statusOf(call(after, "POST", "/api/ops/wipe", map[string]string{"x-a2app-token": "admin-token", "x-a2app-approval": getStr(asked, "approvalKey")}, M{})), 200)
+		_, again := call(after, "POST", "/api/ops/wipe", asAgent, M{})
+		check("…the agent asking again finds the request opened before it", again["approval"].(M)["id"], askedID)
+		_, decided := call(after, "POST", "/api/_a2app/approvals/"+askedID, admin, M{"approve": true})
+		check("…a person decides it after the restart, and it runs", decided["approval"].(M)["status"], "done")
+		_, collected := call(after, "POST", "/api/ops/wipe", asAgent, M{})
+		check("…and the agent collects the result", collected["result"], M{"wiped": true})
 		store.Close()
 	}
 
@@ -8420,7 +9262,7 @@ func selftest() int {
 		// The tool list: the spec's, word for word. An app is standalone, so the
 		// list is pinned; in the framework's own tree it is compared too.
 		check("ten tools", len(mcpTools), 10)
-		check("…the spec's, by the hash of their JSON", sha256Hex(string(mcpToolList)), "f6040a52cbea519561125ec50312a8a5a26fb57dadbda4240b1e719967eb5850")
+		check("…the spec's, by the hash of their JSON", sha256Hex(string(mcpToolList)), "fb81cb7a5a783447d94686677509b2ea716e159638be9fc780e1616277c8f35b")
 		if spec, err := os.ReadFile(filepath.Join("..", "..", "..", "spec", "v0_2", "mcp-tools.json")); err == nil {
 			var compact bytes.Buffer
 			_ = json.Compact(&compact, spec)
@@ -8537,7 +9379,7 @@ func selftest() int {
 		check("a tool call carries nothing a browser adds, and no key its caller sends on every call",
 			mcpCallerHeaders(map[string]string{
 				"host": "127.0.0.1", "x-a2app-app": mcpAppID, "x-a2app-token": "", "authorization": "Bearer t", "cookie": "c", "origin": "o", "referer": "r",
-				"sec-fetch-site": "same-origin", "mcp-name": "n", "idempotency-key": "k", "x-a2app-approval": "a", "x-lui-approval": "a",
+				"sec-fetch-site": "same-origin", "mcp-name": "n", "idempotency-key": "k",
 				"content-type": "application/json", "content-length": "2",
 			}), map[string]string{"host": "127.0.0.1", "x-a2app-app": mcpAppID, "x-a2app-token": "t"})
 		check("the app's own page has no standing here: a credential does",
@@ -8594,23 +9436,51 @@ func selftest() int {
 		check("run_operation", answerOf(tool(app, "run_operation", `{"operation":"stamp-it","args":{"note":"n1"}}`, adminBearer))["ok"], true)
 		check("an operation's parameters are guarded", ofTool(tool(app, "run_operation", `{"operation":"stamp-it"}`, adminBearer)), codeMissingRequired)
 		ranOps = []string{}
-		wants := answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"}}`, adminBearer))
-		key := getStr(wants, "approvalKey")
-		_, httpAsk := call(app, "POST", "/api/ops/wipe", map[string]string{"x-a2app-token": "admin-token"}, M{"reason": "spring"})
-		check("a destructive operation asks first, with the key HTTP gives", []any{wants["code"], wants["reason"], key}, []any{codeApprovalRequired, "asked", httpAsk["approvalKey"]})
-		check("a key for other arguments does not run it", answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"else"},"approval":"`+key+`"}`, adminBearer))["reason"], "mismatch")
-		check("an approval sent as a header is not one",
-			answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"}}`, plus(adminBearer, "x-a2app-approval", key, "x-lui-approval", key)))["reason"], "asked")
-		check("…so nothing has run", ranOps, []string{})
-		check("the approved call runs, as the caller's principal, with the arguments as sent",
-			[]any{answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"},"approval":"`+key+`"}`, adminBearer))["result"], ranOps},
-			[]any{M{"wiped": true}, []string{"wipe spring owner"}})
-		check("…once", answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"spring"},"approval":"`+key+`"}`, adminBearer))["reason"], "spent")
+		fullToken, fullGrant := app.mintCredential("owner", "full", []string{"*"}, 3600, "")
+		full := map[string]string{"authorization": "Bearer " + fullToken}
+		fullHTTP := map[string]string{"x-a2app-token": fullToken}
+		person := map[string]string{"origin": "http://app.test"}
+		const spring = `{"operation":"wipe","args":{"reason":"spring"}}`
+		asked, askedError := tool(app, "run_operation", spring, full)
+		check("a destructive operation waits for a person", []any{askedError, asked["code"], ranOps}, []any{true, codeApprovalRequired, []string{}})
+		request, _ := asked["approval"].(M)
+		requestID := getStr(request, "id")
+		check("…with a link where the person decides it", requestID != "" && strings.HasSuffix(getStr(request, "url"), "/_a2app/account#approval="+requestID), true)
+		check("…and no key: nothing the agent holds approves it", hasKey(asked, "approvalKey"), false)
+		_, again := call(app, "POST", "/api/ops/wipe", fullHTTP, M{"reason": "spring"})
+		againRequest, _ := again["approval"].(M)
+		check("asking again finds the same request", againRequest["id"], requestID)
+		check("an agent cannot decide it", codeOf(call(app, "POST", "/api/_a2app/approvals/"+requestID, fullHTTP, M{"approve": true})), "not_a_person")
+		_, own := call(app, "GET", "/api/_a2app/approvals", fullHTTP, nil)
+		ownIDs := []string{}
+		for _, r := range toMList(own["approvals"]) {
+			ownIDs = append(ownIDs, getStr(r, "id"))
+		}
+		check("…and the agent sees its own requests", ownIDs, []string{requestID})
+		_, decided := call(app, "POST", "/api/_a2app/approvals/"+requestID, person, M{"approve": true})
+		decision, _ := decided["approval"].(M)
+		check("the person approves, and the call runs", []any{decision["status"], decision["result"], len(ranOps)}, []any{"done", M{"wiped": true}, 1})
+		check("…as the agent's principal, with the arguments it sent", ranOps, []string{"wipe spring owner"})
+		check("the agent's same call collects the result", answerOf(tool(app, "run_operation", spring, full))["result"], M{"wiped": true})
+		check("…once: the next one asks anew", []any{ofTool(tool(app, "run_operation", spring, full)), len(ranOps)}, []any{codeApprovalRequired, 1})
+		otherCall, _ := answerOf(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"else"}}`, full))["approval"].(M)
+		check("a call with other arguments is another request", getStr(otherCall, "id") != "" && getStr(otherCall, "id") != requestID, true)
+		call(app, "POST", "/api/_a2app/approvals/"+getStr(otherCall, "id"), person, M{"approve": false})
+		check("a declined call is said to be declined, and did not run",
+			[]any{ofTool(tool(app, "run_operation", `{"operation":"wipe","args":{"reason":"else"}}`, full)), len(ranOps)}, []any{codeApprovalDeclined, 1})
 		audited := false
 		for _, entry := range app.store.auditTail(50) {
-			audited = audited || (entry.Target == "op:wipe" && entry.Outcome == "ok" && entry.CredentialID != nil && *entry.CredentialID == "cred_local")
+			audited = audited || (entry.Target == "op:wipe" && entry.Outcome == "ok" && entry.CredentialID != nil && *entry.CredentialID == fullGrant.CredentialID &&
+				entry.AgentName != nil && *entry.AgentName == "full")
 		}
 		check("a write over MCP is audited as its caller's", audited, true)
+
+		// Many in one call.
+		ranOps = []string{}
+		many := answerOf(tool(app, "run_operation", `{"operation":"stamp-it","args":{"items":[{"note":"n1"},{"note":"n1"}]}}`, full))
+		check("items run an operation once each, in one call", []any{many["ok"], len(toAnyList(many["results"])), len(ranOps)}, []any{true, 2, 2})
+		unchecked := answerOf(tool(app, "run_operation", `{"operation":"stamp-it","args":{"items":[{"note":"n1"},{}]}}`, full))
+		check("…every item is checked before any runs", []any{unchecked["code"], unchecked["item"], len(ranOps)}, []any{codeMissingRequired, 1.0, 2})
 
 		// Tasks.
 		queued, _ := answerOf(tool(app, "run_operation", `{"operation":"queue"}`, adminBearer))["result"].(M)
@@ -8697,10 +9567,14 @@ func selftest() int {
 		check("…falling back to its id", app.mcpServerInfo()["name"], mcpAppID)
 	}
 
-	// 16. Approvals (spec/v0_2/approvals.md): what a key covers, who it works
-	//     for, and when it ends. An approval covers what the person was shown, so
-	//     a call that would now do something else does not run — and it survives
-	//     everything that does not change what the call would do.
+	// 16. Approvals (spec/v0_2/approvals.md): an agent's destructive call waits
+	//     for a person, who decides it; approving runs it as the agent, after
+	//     the checks it would have met then, and the agent collects the outcome
+	//     with the same call. A request covers what the person was shown, so a
+	//     call that would now do something else does not run. And any operation
+	//     runs for many in one call. Parity oracle: the approval and "many in one
+	//     call" sections of adapter-core's mcp.test.mjs and the conformance
+	//     suites.
 	approvalOps := func() []M {
 		return []M{
 			{"name": "wipe", "destructive": true, "module": "desk", "params": M{"reason": M{"type": "string"}}},
@@ -8708,9 +9582,12 @@ func selftest() int {
 			{"name": "list-done", "readOnly": true, "module": "desk", "params": M{"tag": M{"type": "string"}}},
 			{"name": "touch", "entity": "tasks", "module": "desk", "params": M{}},
 			{"name": "drop", "destructive": true, "preview": "list-done", "entity": "tasks", "module": "desk", "params": M{"tag": M{"type": "string"}}},
+			{"name": "burn", "destructive": true, "module": "desk", "params": M{}},
+			{"name": "mark", "module": "desk", "params": M{"n": M{"type": "number", "required": true}, "tag": M{"type": "string"}}},
+			{"name": "bulk", "module": "desk", "params": M{"items": M{"type": "string"}}},
 		}
 	}
-	cleared := []M{}
+	cleared, wiped, marked := []M{}, []M{}, []M{}
 	var previewWith OperationRunner
 	listDone := func(args M, _ M, store *Store) (any, error) {
 		result, err := store.listRecords("tasks", M{"sort": "id"})
@@ -8725,6 +9602,7 @@ func selftest() int {
 	approvalApp := func(change func(*AdapterConfig)) (*Adapter, error) {
 		cfg := AdapterConfig{
 			AppID: "approvals", Token: "T1", Modules: []M{{"name": "desk"}}, Operations: approvalOps(),
+			AllowedOrigins: []string{"http://app.test"},
 			Store: NewStore(map[string][]M{"tasks": {
 				{"id": "a", "title": "A", "done": true, "tag": "x"}, {"id": "b", "title": "B", "done": false, "tag": "x"}, {"id": "c", "title": "C", "done": false, "tag": "y"},
 			}}),
@@ -8732,7 +9610,10 @@ func selftest() int {
 				{"name": "title", "type": "string"}, {"name": "done", "type": "boolean"}, {"name": "tag", "type": "string"},
 			}}},
 			Runners: map[string]OperationRunner{
-				"wipe": func(M, M, *Store) (any, error) { return M{"wiped": true}, nil },
+				"wipe": func(args M, ctx M, _ *Store) (any, error) {
+					wiped = append(wiped, M{"reason": args["reason"], "as": ctx["principal"], "by": ctx["credentialId"]})
+					return M{"wiped": true}, nil
+				},
 				"clear-done": func(args M, ctx M, _ *Store) (any, error) {
 					cleared = append(cleared, M{"args": args, "as": ctx["principal"]})
 					return M{"cleared": true}, nil
@@ -8744,6 +9625,17 @@ func selftest() int {
 					return listDone(args, ctx, store)
 				},
 				"touch": func(M, M, *Store) (any, error) { return M{"ok": true}, nil },
+				"burn": func(M, M, *Store) (any, error) {
+					return nil, &OperationError{Code: "too_hot", Message: "Too hot.", HTTPStatus: 409, Extra: M{"retry": true}}
+				},
+				"mark": func(args M, _ M, _ *Store) (any, error) {
+					if args["n"] == 2.0 {
+						return nil, &OperationError{Code: "no_two", Message: "Two is not allowed.", HTTPStatus: 409}
+					}
+					marked = append(marked, M{"n": args["n"], "tag": args["tag"]})
+					return M{"n": args["n"], "tag": args["tag"]}, nil
+				},
+				"bulk": func(args M, _ M, _ *Store) (any, error) { return M{"items": args["items"]}, nil },
 			},
 		}
 		if change != nil {
@@ -8757,22 +9649,36 @@ func selftest() int {
 		clock := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 		app.now = func() time.Time { return clock }
 		app.store.now = app.now
-		second, _ := app.mintCredential("owner", "two", []string{"*"}, 86400, "")
-		narrow, _ := app.mintCredential("owner", "three", []string{"op:clear-done"}, 86400, "")
-		send := func(token, name string, args M, key string) M {
-			headers := map[string]string{"x-a2app-token": token}
-			if key != "" {
-				headers["x-a2app-approval"] = key
-			}
-			status, reply := call(app, "POST", "/api/ops/"+name, headers, args)
+		app.limiter = newRateLimiter(nil, func() int64 { return 0 })
+		const month = 30 * 24 * 60 * 60
+		agent, agentGrant := app.mintCredential("owner", "one", []string{"*"}, month, "")
+		second, _ := app.mintCredential("owner", "two", []string{"*"}, month, "")
+		narrow, _ := app.mintCredential("owner", "three", []string{"op:clear-done"}, month, "")
+		admin := map[string]string{"x-a2app-token": "T1"}
+		ask := func(token, name string, args M) M {
+			status, reply := call(app, "POST", "/api/ops/"+name, map[string]string{"x-a2app-token": token}, args)
 			reply["status"] = status
 			return reply
 		}
-		op := func(name string, args M, key string) M { return send("T1", name, args, key) }
-		keyOf := func(reply M) string { return getStr(reply, "approvalKey") }
-		set := func(id string, fields M) {
-			call(app, "PATCH", "/api/collections/tasks/records/"+id, map[string]string{"x-a2app-token": "T1"}, fields)
+		op := func(name string, args M) M { return ask(agent, name, args) }
+		idOf := func(reply M) string {
+			approval, _ := reply["approval"].(M)
+			return getStr(approval, "id")
 		}
+		decide := func(id string, body M) M {
+			status, reply := call(app, "POST", "/api/_a2app/approvals/"+id, admin, body)
+			reply["status"] = status
+			return reply
+		}
+		// approve is a person's yes, answered as the request it leaves.
+		approve := func(id string) M {
+			reply := decide(id, M{"approve": true})
+			if approval, ok := reply["approval"].(M); ok {
+				return approval
+			}
+			return reply
+		}
+		set := func(id string, fields M) { call(app, "PATCH", "/api/collections/tasks/records/"+id, admin, fields) }
 		shownIDs := func(reply M) []string {
 			shown, _ := reply["preview"].(M)
 			ids := []string{}
@@ -8781,93 +9687,158 @@ func selftest() int {
 			}
 			return ids
 		}
+		linkTo := func(id string) string { return "http://app.test/_a2app/account#approval=" + id }
+		requests := func() int { return len(authRows[approvalRow](app.store, tableApprovals)) }
 
-		// Without a preview.
-		first := op("wipe", M{"reason": "spring"}, "")
-		check("asking: 428, with why", []any{first["status"], first["code"], first["reason"], first["message"]},
-			[]any{428, codeApprovalRequired, "asked", `Operation "wipe" is destructive and requires approval.`})
-		check("the key is what it always was: sha256 of the call", keyOf(first), sha256Hex(`{"args":{"reason":"spring"},"operation":"wipe"}`))
-		check("nothing is previewed", hasKey(first, "preview") || hasKey(first, "previewOperation"), false)
-		set("b", M{"done": true})
-		check("a change to the data does not end it: there is nothing to hold it to", op("wipe", M{"reason": "spring"}, keyOf(first))["result"], M{"wiped": true})
-		set("b", M{"done": false})
-		spent := op("wipe", M{"reason": "spring"}, keyOf(first))
-		check("…once", []any{spent["reason"], spent["message"]},
-			[]any{"spent", "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again."})
-		other := op("wipe", M{"reason": "else"}, keyOf(first))
-		check("other arguments are another call", []any{other["reason"], other["message"]}, []any{"mismatch", "Approval key does not match this exact call. Nothing was run: ask again."})
-		check("a key that is not one", op("wipe", M{}, "nope")["reason"], "mismatch")
-		check("bad arguments are refused before anyone is asked", op("wipe", M{"nope": 1.0}, "")["code"], codeUnknownField)
-		noRunner := op("drop", M{}, "")
-		check("an operation with no runner is 501 before anyone is asked", []any{noRunner["status"], noRunner["code"]}, []any{501, "not_implemented"})
+		// Asking, without a preview.
+		first := op("wipe", M{"reason": "spring"})
+		firstID := idOf(first)
+		check("an agent's destructive call waits for a person: 428, with the link and when the request ends",
+			[]any{first["status"], first["code"], first["message"], first["operation"], first["approval"]},
+			[]any{428, codeApprovalRequired, approvalMessage("wipe", linkTo(firstID)), "wipe",
+				M{"id": firstID, "status": "pending", "url": linkTo(firstID), "expiresAt": "2026-12-01T10:00:00.000Z"}})
+		check("…with no key, and nothing previewed", []any{hasKey(first, "approvalKey"), hasKey(first, "preview"), hasKey(first, "previewOperation")}, []any{false, false, false})
+		check("…as a request of its own shape", regexp.MustCompile(`^apr_[0-9a-f]{24}$`).MatchString(firstID), true)
+		var firstRow approvalRow
+		app.store.authRow(tableApprovals, firstID, &firstRow)
+		check("the request is found by the call's fingerprint", firstRow.Call, callFingerprint("wipe", M{"reason": "spring"}))
+		check("asking again finds the same request", idOf(op("wipe", M{"reason": "spring"})), firstID)
+		open := requests()
+		check("bad arguments are refused before anyone is asked", []any{op("wipe", M{"nope": 1.0})["code"], requests()}, []any{codeUnknownField, open})
+		noRunner := op("drop", M{})
+		check("an operation with no runner is 501 before anyone is asked", []any{noRunner["status"], noRunner["code"], requests()}, []any{501, "not_implemented", open})
+		clock = clock.Add(time.Second)
+		theirs := ask(second, "wipe", M{"reason": "spring"})
+		check("another agent's same call is a request of its own", idOf(theirs) != "" && idOf(theirs) != firstID, true)
 
-		// For one caller, and never a dead end.
-		ours := op("wipe", M{}, "")
-		theirs := send(second, "wipe", M{}, keyOf(ours))
-		check("another credential's key does not run it", []any{theirs["status"], theirs["reason"]}, []any{428, "spent"})
-		check("…and the one that asked still can", op("wipe", M{}, keyOf(ours))["result"], M{"wiped": true})
-		check("the other was given one of its own", send(second, "wipe", M{}, keyOf(theirs))["result"], M{"wiped": true})
-		late := op("wipe", M{}, "")
-		clock = clock.Add(approvalTTL + time.Millisecond)
-		expired := op("wipe", M{}, keyOf(late))
-		check("a key expires", []any{expired["status"], expired["reason"]}, []any{428, "spent"})
-		check("…and the refusal carries one that works", op("wipe", M{}, keyOf(expired))["result"], M{"wiped": true})
-		again := op("wipe", M{}, "")
-		clock = clock.Add(9 * time.Minute)
-		op("wipe", M{}, "")
-		clock = clock.Add(9 * time.Minute)
-		check("asking again restarts the ten minutes", op("wipe", M{}, keyOf(again))["result"], M{"wiped": true})
+		// Who sees a request, and who decides it.
+		listed := func(headers map[string]string, query string) []string {
+			_, reply := call(app, "GET", "/api/_a2app/approvals"+query, headers, nil)
+			ids := []string{}
+			for _, r := range toMList(reply["approvals"]) {
+				ids = append(ids, getStr(r, "id"))
+			}
+			return ids
+		}
+		asAgent := map[string]string{"x-a2app-token": agent}
+		check("an agent lists its own requests", listed(asAgent, ""), []string{firstID})
+		check("a person lists every request, the newest first", listed(admin, ""), []string{idOf(theirs), firstID})
+		check("…and by status", []any{listed(admin, "?status=pending"), listed(admin, "?status=done")}, []any{[]string{idOf(theirs), firstID}, []string{}})
+		check("another agent does not see it", codeOf(call(app, "GET", "/api/_a2app/approvals/"+firstID, map[string]string{"x-a2app-token": second}, nil)), codeApprovalNotFound)
+		_, seen := call(app, "GET", "/api/_a2app/approvals/"+firstID, asAgent, nil)
+		shown, _ := seen["approval"].(M)
+		check("the agent that asked does: what it asked, for whom, and until when",
+			[]any{shown["status"], shown["operation"], shown["args"], shown["agentName"], shown["principal"], shown["createdAt"], shown["url"]},
+			[]any{"pending", "wipe", M{"reason": "spring"}, "one", "owner", "2026-11-30T10:00:00.000Z", linkTo(firstID)})
+		check("nobody with no credential sees any", codeOf(call(app, "GET", "/api/_a2app/approvals", nil, nil)), codeAgentTokenRequired)
+		notPerson, notPersonReply := call(app, "POST", "/api/_a2app/approvals/"+firstID, asAgent, M{"approve": true})
+		check("an agent cannot decide it, and is given the link", []any{notPerson, notPersonReply["code"], notPersonReply["url"]}, []any{403, "not_a_person", linkTo(firstID)})
+		check("a decision is true or false", decide(firstID, M{"approve": "yes"})["code"], "usage")
+		check("a request that is not there", decide("apr_nope", M{"approve": true})["code"], codeApprovalNotFound)
+		check("…nor below one", codeOf(call(app, "GET", "/api/_a2app/approvals/"+firstID+"/x", admin, nil)), codeApprovalNotFound)
+		check("a list is only read", codeOf(call(app, "POST", "/api/_a2app/approvals", admin, M{})), "method_not_allowed")
+
+		// Deciding, and collecting.
+		done := approve(firstID)
+		check("a person approves, and it runs as the agent, with its arguments",
+			[]any{done["status"], done["result"], done["decidedAt"], done["decidedBy"], wiped},
+			[]any{"done", M{"wiped": true}, isoOf(clock), "Owner", []M{{"reason": "spring", "as": "owner", "by": agentGrant.CredentialID}}})
+		check("a decided request is not decided again", decide(firstID, M{"approve": false})["code"], codeApprovalDecided)
+		collected := op("wipe", M{"reason": "spring"})
+		collectedApproval, _ := collected["approval"].(M)
+		check("the agent's same call collects the result", []any{collected["status"], collected["ok"], collected["result"], collectedApproval["status"]},
+			[]any{200, true, M{"wiped": true}, "done"})
+		again := op("wipe", M{"reason": "spring"})
+		check("…once: the same call after that asks anew", []any{again["status"], idOf(again) != firstID, len(wiped)}, []any{428, true, 1})
+		declined, _ := decide(idOf(again), M{"approve": false})["approval"].(M)
+		check("a person declines", declined["status"], "declined")
+		told := op("wipe", M{"reason": "spring"})
+		check("…and the agent is told so, once", []any{told["status"], told["code"], told["message"], op("wipe", M{"reason": "spring"})["status"], len(wiped)},
+			[]any{403, codeApprovalDeclined, `Owner declined "wipe". It did not run.`, 428, 1})
+		check("a person's own call runs without asking: the admin credential", ask("T1", "wipe", M{})["status"], 200)
+		check("…and the app's own page", statusOf(call(app, "POST", "/api/ops/wipe", map[string]string{"origin": "http://app.test"}, M{})), 200)
+		wiped = []M{}
+
+		burnt := approve(idOf(op("burn", M{})))
+		check("an approved call that fails keeps its error", []any{burnt["status"], burnt["error"]},
+			[]any{"failed", M{"status": 409, "code": "too_hot", "message": "Too hot.", "extra": M{"retry": true}}})
+		burntAgain := op("burn", M{})
+		check("…which the agent collects as the answer", []any{burntAgain["status"], burntAgain["code"], burntAgain["retry"], burntAgain["operation"]},
+			[]any{409, "too_hot", true, "burn"})
+
+		doomed, doomedGrant := app.mintCredential("owner", "doomed", []string{"*"}, month, "")
+		doomedAsk := ask(doomed, "wipe", M{"reason": "doomed"})
+		app.store.updateGrant(doomedGrant.CredentialID, func(g *Grant) { g.RevokedAt = isoOf(clock) })
+		ended := approve(idOf(doomedAsk))
+		endedError, _ := ended["error"].(M)
+		check("a credential revoked before the decision runs nothing", []any{ended["status"], endedError["code"], len(wiped)}, []any{"failed", "credential_revoked", 0})
+		narrowing, narrowingGrant := app.mintCredential("owner", "narrowing", []string{"*"}, month, "")
+		narrowingAsk := ask(narrowing, "wipe", M{"reason": "narrowed"})
+		app.store.updateGrant(narrowingGrant.CredentialID, func(g *Grant) { g.Scopes = []string{"op:touch"} })
+		lost := approve(idOf(narrowingAsk))
+		lostError, _ := lost["error"].(M)
+		check("…nor one that no longer holds the operation", []any{lost["status"], lostError["code"], len(wiped)}, []any{"failed", codeInsufficientScope, 0})
+
+		late := op("wipe", M{"reason": "late"})
+		clock = clock.Add(approvalPending)
+		check("a request nobody decides ends after a day", codeOf(call(app, "GET", "/api/_a2app/approvals/"+idOf(late), admin, nil)), codeApprovalNotFound)
+		check("…and the same call asks anew", idOf(op("wipe", M{"reason": "late"})) != idOf(late), true)
+		kept := op("wipe", M{"reason": "kept"})
+		approve(idOf(kept))
+		clock = clock.Add(approvalKept)
+		check("a decided request waits a day for the agent, then is gone", []any{op("wipe", M{"reason": "kept"})["status"], len(wiped)}, []any{428, 1})
+		wiped = []M{}
 
 		// With a preview.
-		asked := op("clear-done", M{"why": "tidy"}, "")
-		check("the 428 says what it would do", []any{asked["status"], asked["reason"], asked["preview"], asked["previewOperation"], hasKey(asked, "previewOmitted"), asked["message"]},
-			[]any{428, "asked", M{"tasks": []any{M{"id": "a", "title": "A"}}}, "list-done", false, "Operation \"clear-done\" is destructive and requires approval. What it would do is in `preview`."})
-		check("…with a key over the whole of it", keyOf(asked), sha256Hex(`{"args":{"why":"tidy"},"operation":"clear-done","preview":{"tasks":[{"id":"a","title":"A"}]}}`))
+		asked := op("clear-done", M{"why": "tidy"})
+		check("the 428 says what it would do", []any{asked["status"], asked["preview"], asked["previewOperation"], hasKey(asked, "previewOmitted"), asked["message"]},
+			[]any{428, M{"tasks": []any{M{"id": "a", "title": "A"}}}, "list-done", false, approvalMessage("clear-done", linkTo(idOf(asked)))})
 		set("b", M{"done": true})
-		changed := op("clear-done", M{"why": "tidy"}, keyOf(asked))
-		check("one more done: nothing runs, and the new list is shown", []any{changed["status"], changed["code"], changed["reason"], shownIDs(changed), len(cleared)},
-			[]any{428, codeApprovalRequired, "changed", []string{"a", "b"}, 0})
-		check("…saying so", changed["message"], "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.")
-		set("b", M{"done": false})
-		check("the old key is spent, not waiting for the list to change back", op("clear-done", M{"why": "tidy"}, keyOf(asked))["reason"], "spent")
-		set("b", M{"done": true})
-		check("approved again, it runs as the caller, with its own arguments",
-			[]any{op("clear-done", M{"why": "tidy"}, keyOf(op("clear-done", M{"why": "tidy"}, "")))["result"], cleared},
-			[]any{M{"cleared": true}, []M{{"args": M{"why": "tidy"}, "as": "owner"}}})
-		standing := op("clear-done", M{}, "")
+		changed := approve(idOf(asked))
+		check("one more done before the person decides: nothing runs, and what it would do now is shown",
+			[]any{changed["status"], shownIDs(changed), len(cleared)}, []any{"changed", []string{"a", "b"}, 0})
+		renewed := op("clear-done", M{"why": "tidy"})
+		check("…and the agent asking again is shown it, in a new request", []any{renewed["status"], idOf(renewed) != idOf(asked), shownIDs(renewed)},
+			[]any{428, true, []string{"a", "b"}})
 		set("c", M{"title": "renamed, not done"})
-		call(app, "POST", "/api/collections/tasks/records", map[string]string{"x-a2app-token": "T1"}, M{"title": "new, not done"})
-		op("touch", M{}, "")
-		op("wipe", M{}, "")
-		check("unrelated writes do not end an approval", op("clear-done", M{}, keyOf(standing))["result"], M{"cleared": true})
-		named := op("clear-done", M{}, "")
+		call(app, "POST", "/api/collections/tasks/records", admin, M{"title": "new, not done"})
+		op("touch", M{})
+		check("unrelated writes do not end a request; approved, it runs as the agent, with its own arguments",
+			[]any{approve(idOf(renewed))["status"], cleared}, []any{"done", []M{{"args": M{"why": "tidy"}, "as": "owner"}}})
+		named := op("clear-done", M{})
 		set("a", M{"title": "A, edited"})
-		check("a listed record that changes does", op("clear-done", M{}, keyOf(named))["reason"], "changed")
-		tagged := op("clear-done", M{"tag": "x"}, "")
+		check("a listed record that changes does end it", approve(idOf(named))["status"], "changed")
+		tagged := op("clear-done", M{"tag": "x"})
 		set("c", M{"done": true})
 		check("the preview takes the call's arguments, so a change outside them does not end it",
-			[]any{shownIDs(tagged), op("clear-done", M{"tag": "x"}, keyOf(tagged))["result"]}, []any{[]string{"a", "b"}, M{"cleared": true}})
+			[]any{shownIDs(tagged), approve(idOf(tagged))["status"]}, []any{[]string{"a", "b"}, "done"})
 		var asPreviewed []M
 		previewWith = func(args M, ctx M, store *Store) (any, error) {
 			asPreviewed = append(asPreviewed, M{"args": args, "as": ctx["credentialId"]})
 			return listDone(args, ctx, store)
 		}
-		op("clear-done", M{"tag": "x", "why": "tidy"}, "")
+		op("clear-done", M{"tag": "x", "why": "tidy"})
 		previewWith = nil
-		check("…the ones it declares, as the caller", asPreviewed, []M{{"args": M{"tag": "x"}, "as": "cred_local"}})
-		forX := op("clear-done", M{"tag": "x"}, "")
-		check("a key for one set of arguments is not for another", op("clear-done", M{"tag": "y"}, keyOf(forX))["reason"], "mismatch")
-		check("another caller's key is not this one's", send(second, "clear-done", M{"tag": "x"}, keyOf(forX))["reason"], "spent")
-		check("the destructive operation's scope is enough to be shown", shownIDs(send(narrow, "clear-done", M{"tag": "x"}, "")), []string{"a", "b"})
-		check("…though not to run the preview by itself", send(narrow, "list-done", M{}, "")["code"], codeInsufficientScope)
+		check("…the ones it declares, as the caller", asPreviewed, []M{{"args": M{"tag": "x"}, "as": agentGrant.CredentialID}})
+		check("the destructive operation's scope is enough to be shown", shownIDs(ask(narrow, "clear-done", M{"tag": "x"})), []string{"a", "b"})
+		check("…though not to run the preview by itself", ask(narrow, "list-done", M{})["code"], codeInsufficientScope)
 		previewed := false
 		for _, entry := range app.store.auditTail(auditRetention) {
 			previewed = previewed || (entry.Target == "op:list-done" && entry.Outcome == "ok")
 		}
 		check("asking is not an audited run of the preview", previewed, false)
 		app.limiter = newRateLimiter(map[string]int{"ops": 2}, func() int64 { return 0 })
-		check("…nor a second call against the caller's budget", []any{op("clear-done", M{}, "")["status"], op("clear-done", M{}, "")["status"], op("clear-done", M{}, "")["status"]}, []any{428, 428, 429})
+		check("…nor a second call against the caller's budget",
+			[]any{op("clear-done", M{"tag": "y"})["status"], op("clear-done", M{"tag": "y"})["status"], op("clear-done", M{"tag": "y"})["status"]}, []any{428, 428, 429})
 		app.limiter = newRateLimiter(nil, func() int64 { return 0 })
+		stale := op("clear-done", M{"why": "stale"})
+		previewWith = func(M, M, *Store) (any, error) {
+			return nil, &OperationError{Code: "upstream_down", Message: "The list is not available.", HTTPStatus: 503}
+		}
+		unpreviewed := approve(idOf(stale))
+		unpreviewedError, _ := unpreviewed["error"].(M)
+		check("a preview that fails when the person decides runs nothing", []any{unpreviewed["status"], unpreviewedError["code"]}, []any{"failed", "upstream_down"})
+		previewWith = nil
 
 		// What is shown, and what is kept.
 		many := make([]any, 400)
@@ -8875,50 +9846,93 @@ func selftest() int {
 			many[i] = M{"id": fmt.Sprintf("t%03d", i), "title": fmt.Sprintf("Task number %d", i)}
 		}
 		previewWith = func(M, M, *Store) (any, error) { return M{"tasks": many, "total": len(many)}, nil }
-		long := op("clear-done", M{}, "")
+		long := op("clear-done", M{"why": "long"})
 		longShown, _ := long["preview"].(M)
 		check("a long preview is cut to the describe budget, saying how many were left out",
 			[]any{levelSize(longShown) <= describeBudgetChars, longShown["total"], len(toAnyList(longShown["tasks"])) + intOf(long["previewOmitted"])}, []any{true, 400.0, 400})
 		many[399] = M{"id": "t399", "title": "changed past the cut"}
-		check("…and the key covers what was cut too", op("clear-done", M{}, keyOf(long))["reason"], "changed")
+		check("…and the request covers what was cut too", approve(idOf(long))["status"], "changed")
 		cutList, cutOmitted := fitPreview(many, describeBudgetChars)
 		check("fitPreview: an array", []any{len(toAnyList(cutList)) > 0, len(toAnyList(cutList)) + cutOmitted}, []any{true, 400})
-		cutText, textOmitted := fitPreview(M{"text": strings.Repeat("x", 5000)}, describeBudgetChars)
+		cutText, textOmitted := fitPreview(M{"text": strings.Repeat("x", describeBudgetChars)}, describeBudgetChars)
 		check("fitPreview: what can't be cut is left out", []any{cutText, textOmitted}, []any{nil, 1})
 		whole, wholeOmitted := fitPreview(M{"a": []any{1.0}}, describeBudgetChars)
 		check("fitPreview: what fits is as it was", []any{whole, wholeOmitted}, []any{M{"a": []any{1.0}}, 0})
 		previewWith = func(M, M, *Store) (any, error) { return M{"n": math.NaN(), "i": 1, "list": []string{"x"}}, nil }
-		odd := op("clear-done", M{}, "")
+		odd := op("clear-done", M{"why": "odd"})
 		check("a preview is plain JSON, and compares as what it was shown as",
-			[]any{odd["preview"], op("clear-done", M{}, keyOf(odd))["result"]}, []any{M{"n": nil, "i": 1.0, "list": []any{"x"}}, M{"cleared": true}})
+			[]any{odd["preview"], approve(idOf(odd))["status"]}, []any{M{"n": nil, "i": 1.0, "list": []any{"x"}}, "done"})
 		previewWith = func(M, M, *Store) (any, error) { return nil, nil }
-		nothing := op("clear-done", M{}, "")
+		nothing := op("clear-done", M{"why": "nothing"})
 		check("a preview that answers nothing is still shown", []any{hasKey(nothing, "preview"), nothing["preview"]}, []any{true, nil})
 		moves := 0
 		previewWith = func(M, M, *Store) (any, error) { moves++; return M{"now": moves}, nil }
-		check("a preview that moves by itself never matches, and never runs", op("clear-done", M{}, keyOf(op("clear-done", M{}, "")))["reason"], "changed")
+		check("a preview that moves by itself never matches, and never runs", approve(idOf(op("clear-done", M{"why": "moves"})))["status"], "changed")
 
-		// A preview that fails refuses the call.
+		// A preview that fails refuses the call, and nobody is asked.
 		ran := len(cleared)
 		previewWith = func(M, M, *Store) (any, error) {
 			return nil, &OperationError{Code: "upstream_down", Message: "The list is not available.", HTTPStatus: 503, Extra: M{"retry": true}}
 		}
-		down := op("clear-done", M{}, "")
-		check("a preview's own error is the answer", []any{down["status"], down["code"], down["retry"], hasKey(down, "approvalKey")}, []any{503, "upstream_down", true, false})
+		down := op("clear-done", M{"why": "down"})
+		check("a preview's own error is the answer", []any{down["status"], down["code"], down["retry"], hasKey(down, "approval")}, []any{503, "upstream_down", true, false})
 		previewWith = func(M, M, *Store) (any, error) { panic("boom") }
-		crash := op("clear-done", M{}, "")
+		crash := op("clear-done", M{"why": "crash"})
 		check("a crash refuses it too", []any{crash["status"], crash["code"], crash["message"], len(cleared)}, []any{500, "operation_failed", `The preview of "clear-done" threw: boom`, ran})
 		previewWith = nil
+		listDoneRunner := app.runners["list-done"]
 		delete(app.runners, "list-done")
-		check("…as does a preview with no runner", op("clear-done", M{}, "")["message"], `The preview of "clear-done" threw: no runner for operation "list-done"`)
+		check("…as does a preview with no runner", op("clear-done", M{"why": "no runner"})["message"], `The preview of "clear-done" threw: no runner for operation "list-done"`)
+		app.runners["list-done"] = listDoneRunner
 
 		// The declaration.
-		_, entityLevel := call(app, "GET", "/api/_a2app/describe/desk/tasks", map[string]string{"x-a2app-token": "T1"}, nil)
+		_, entityLevel := call(app, "GET", "/api/_a2app/describe/desk/tasks", admin, nil)
 		published := map[string]any{}
 		for _, o := range toMList(entityLevel["operations"]) {
 			published[getStr(o, "name")] = o["preview"]
 		}
 		check("describe publishes a preview on its operation", published, map[string]any{"touch": nil, "drop": "list-done"})
+
+		// Many in one call.
+		mark := func(args M) M { return ask("T1", "mark", args) }
+		both := mark(M{"tag": "x", "items": []any{M{"n": 1.0}, M{"n": 3.0, "tag": "z"}}})
+		check("items run an operation once per item, in order, each over the call's other arguments",
+			[]any{both["status"], both["ok"], both["operation"], both["results"], hasKey(both, "result"), marked},
+			[]any{200, true, "mark", []any{M{"n": 1.0, "tag": "x"}, M{"n": 3.0, "tag": "z"}}, false, []M{{"n": 1.0, "tag": "x"}, {"n": 3.0, "tag": "z"}}})
+		guarded := mark(M{"items": []any{M{"n": 1.0}, M{"n": "x", "nope": 1.0}}})
+		guardedFirst := firstOf(toMList(guarded["violations"]))
+		check("every item is checked before any runs, each violation naming its item",
+			[]any{guarded["status"], guarded["code"], guarded["item"], strings.HasPrefix(getStr(guarded, "message"), "Item 1: "), len(toMList(guarded["violations"])), guardedFirst["item"], len(marked)},
+			[]any{400, codeInvalidNumber, 1, true, 2, 1, 2})
+		_, written, _ := over(app, "POST", "/api/ops/mark", admin, `{"items":[{"zeta":1,"n":"x","alpha":2}]}`)
+		inItemOrder := []string{}
+		for _, v := range toMList(written["violations"]) {
+			inItemOrder = append(inItemOrder, getStr(v, "field"))
+		}
+		check("…in the order each item was written", inItemOrder, []string{"zeta", "n", "alpha"})
+		stopped := mark(M{"items": []any{M{"n": 1.0}, M{"n": 2.0}, M{"n": 4.0}}})
+		check("a batch stops at the first item that fails, saying which and what ran before it",
+			[]any{stopped["status"], stopped["code"], stopped["message"], stopped["item"], stopped["operation"], stopped["results"], len(marked)},
+			[]any{409, "no_two", "Item 1: Two is not allowed.", 1, "mark", []any{M{"n": 1.0, "tag": nil}}, 3})
+		for _, bad := range []any{"two", []any{}, []any{1.0}, []any{nil}, []any{[]any{}}, nil} {
+			refused := mark(M{"items": bad})
+			check("items that are not a non-empty list of objects are refused: "+stableJSON(bad),
+				[]any{refused["status"], refused["code"], refused["field"], refused["expected"]}, []any{400, codeInvalidString, "items", "a list of objects"})
+		}
+		check("an operation that declares its own items takes them as they are", ask("T1", "bulk", M{"items": "x"})["result"], M{"items": "x"})
+		batchItems := []any{M{"reason": "a"}, M{"reason": "b"}}
+		batchAsk := op("wipe", M{"items": batchItems})
+		var batchRow approvalRow
+		app.store.authRow(tableApprovals, idOf(batchAsk), &batchRow)
+		batchArgs, _ := ParseBody(batchRow.Args)
+		check("a destructive batch is one request, its arguments with the items", []any{batchAsk["status"], batchArgs, len(wiped)},
+			[]any{428, M{"items": []any{M{"reason": "a"}, M{"reason": "b"}}}, 0})
+		batchDone := approve(idOf(batchAsk))
+		check("…and approving it runs the batch", []any{batchDone["status"], batchDone["result"], len(wiped)},
+			[]any{"done", []any{M{"wiped": true}, M{"wiped": true}}, 2})
+		batchCollected := op("wipe", M{"items": batchItems})
+		check("…whose results the agent collects", []any{batchCollected["status"], batchCollected["results"]},
+			[]any{200, []any{M{"wiped": true}, M{"wiped": true}}})
 	}
 	without := approvalOps()
 	for _, o := range without {
@@ -8961,23 +9975,248 @@ func selftest() int {
 			must(err)
 			return app
 		}
-		admin := map[string]string{"x-a2app-token": "T1"}
 		before := boot()
-		_, asked := call(before, "POST", "/api/ops/clear-done", admin, M{})
+		agentToken, _ := before.mintCredential("owner", "agent", []string{"*"}, 3600, "")
+		_, asked := call(before, "POST", "/api/ops/clear-done", map[string]string{"x-a2app-token": agentToken}, M{})
+		askedApproval, _ := asked["approval"].(M)
 		before.store.Close()
 		after := boot()
-		check("an approval of a preview outlives a restart, for the same data",
-			statusOf(call(after, "POST", "/api/ops/clear-done", plus(admin, "x-a2app-approval", getStr(asked, "approvalKey")), M{})), 200)
+		_, decided := call(after, "POST", "/api/_a2app/approvals/"+getStr(askedApproval, "id"), map[string]string{"x-a2app-token": "T1"}, M{"approve": true})
+		decidedApproval, _ := decided["approval"].(M)
+		check("a request with a preview outlives a restart, and runs for the same data", decidedApproval["status"], "done")
 		after.store.Close()
+	}
+
+	// 17. What an agent reads before it acts (A2APP-SPEC 3): each operation's
+	//     parameters where it is found, one operation in full, the app's manual,
+	//     an operation outside the caller's grant shown with the reason, and a
+	//     whoami that does not list every scope of an app the caller holds
+	//     whole. Parity oracle: adapter-core's describe-surface.test.mjs.
+	if manualDir, err := os.MkdirTemp("", "a2app-manual-"); err != nil {
+		failures = append(failures, "could not create a temp dir: "+err.Error())
+	} else {
+		defer os.RemoveAll(manualDir)
+		manualFile := filepath.Join(manualDir, "AGENT_APP.md")
+		const manualText = "# Desk\n\nWhat this app is for, and how to do the common jobs.\n"
+		must(os.WriteFile(manualFile, []byte(manualText), 0o644))
+		deskApp := func(change func(*AdapterConfig)) (*Adapter, error) {
+			cfg := AdapterConfig{
+				AppID: "desk_app", AppName: "Desk", Store: NewStore(map[string][]M{"notes": {{"id": "n1", "title": "First"}}}), Token: "admin-token",
+				Modules: []M{{"name": "desk", "summary": "notes"}},
+				Entities: []M{{"name": "notes", "module": "desk", "summary": "what people wrote", "fields": []M{
+					{"name": "title", "type": "string", "required": true},
+				}}},
+				Operations: []M{
+					{"name": "tidy", "description": "Tidy the desk.", "destructive": false, "module": "desk", "params": M{
+						"mode": M{"type": "enum", "values": []string{"quick", "deep"}, "required": true, "description": "How hard to tidy."},
+						"note": M{"type": "ref", "entity": "notes", "description": "Only this note."},
+					}},
+					{"name": "file", "description": "File a note away.", "destructive": false, "module": "desk", "params": M{"label": M{"type": "string"}}},
+					{"name": "archive", "description": "Archive a note.", "destructive": true, "module": "desk", "entity": "notes",
+						"params": M{"note": M{"type": "ref", "entity": "notes", "required": true}}},
+				},
+				Runners: map[string]OperationRunner{
+					"tidy":    func(M, M, *Store) (any, error) { return M{"tidied": 1}, nil },
+					"file":    func(M, M, *Store) (any, error) { return M{"filed": true}, nil },
+					"archive": func(M, M, *Store) (any, error) { return M{"archived": true}, nil },
+				},
+				ManualPath: manualFile,
+			}
+			if change != nil {
+				change(&cfg)
+			}
+			return NewAdapter(cfg)
+		}
+		if desk, err := deskApp(nil); err != nil {
+			failures = append(failures, "could not build an adapter for the describe checks: "+err.Error())
+		} else {
+			fullToken, _ := desk.mintCredential("owner", "full", []string{"*"}, 3600, "")
+			narrowToken, _ := desk.mintCredential("owner", "narrow", []string{"op:tidy", "data:notes:read"}, 3600, "")
+			get := func(path, token string) M {
+				_, reply := call(desk, "GET", path, map[string]string{"x-a2app-token": token}, nil)
+				return reply
+			}
+			opNamed := func(level M, name string) M {
+				for _, o := range toMList(level["operations"]) {
+					if getStr(o, "name") == name {
+						return o
+					}
+				}
+				return M{}
+			}
+			const notInYourGrant = "not in your grant (op:file): ask the person for it"
+
+			// The module screen.
+			module := get("/api/_a2app/describe/desk", fullToken)
+			check("a module shows each operation as the line that calls it", opNamed(module, "tidy")["signature"], "--mode <quick|deep> [--note <ref:notes>]")
+			check("…an optional parameter in brackets", opNamed(module, "file")["signature"], "[--label <string>]")
+			check("…each with its summary and flags", []any{opNamed(module, "tidy")["summary"], opNamed(module, "tidy")["destructive"]}, []any{"Tidy the desk.", false})
+			check("…and moves to an entity, and to one operation in full", scopeList(module["next"]), []string{"describe/desk/{entity}", "describe/desk/{operation}"})
+			narrowModule := get("/api/_a2app/describe/desk", narrowToken)
+			check("an operation outside the grant stays, with the reason", opNamed(narrowModule, "file")["blocked"], notInYourGrant)
+			check("…and one inside it carries no reason", hasKey(opNamed(narrowModule, "tidy"), "blocked"), false)
+			allNames := get("/api/_a2app/describe/desk?all=true", fullToken)
+			shapes := [][]string{}
+			for _, o := range toMList(allNames["operations"]) {
+				keys := []string{}
+				for k := range o {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				shapes = append(shapes, keys)
+			}
+			check("?all=true is names only", shapes, [][]string{{"destructive", "name"}, {"destructive", "name"}})
+
+			// One operation.
+			op := get("/api/_a2app/describe/desk/tidy", fullToken)
+			check("an operation opens as its own level", []any{op["level"], op["path"], op["name"], op["description"]}, []any{"operation", "desk/tidy", "tidy", "Tidy the desk."})
+			params, _ := op["params"].(M)
+			check("…with every parameter in full", params["mode"], M{"type": "enum", "values": []string{"quick", "deep"}, "required": true, "description": "How hard to tidy."})
+			check("…its signature, and where it runs", []any{op["signature"], scopeList(op["next"])}, []any{"--mode <quick|deep> [--note <ref:notes>]", []string{"desk tidy", "describe/desk"}})
+			entityOp := get("/api/_a2app/describe/desk/archive", fullToken)
+			check("an entity's operation opens too, and points to its record", []any{entityOp["level"], entityOp["entity"], entityOp["destructive"], scopeList(entityOp["next"])[0]},
+				[]any{"operation", "notes", true, "describe/desk/notes/{id}"})
+			check("an entity is still an entity", get("/api/_a2app/describe/desk/notes", fullToken)["level"], "entity")
+			neither := get("/api/_a2app/describe/desk/nope", fullToken)
+			check("a name that is neither says so", []any{neither["code"], neither["message"]}, []any{"unknown_entity", `No entity or operation "nope" in module "desk".`})
+			check("an operation outside the grant opens, with the reason", get("/api/_a2app/describe/desk/file", narrowToken)["blocked"], notInYourGrant)
+			check("…as it stays on its entity's screen", opNamed(get("/api/_a2app/describe/desk/notes", narrowToken), "archive")["blocked"],
+				"not in your grant (op:archive): ask the person for it")
+			onRecord := opNamed(get("/api/_a2app/describe/desk/notes/n1", narrowToken), "archive")
+			check("…and on a record's, as not available", []any{onRecord["available"], onRecord["blocked"]}, []any{false, "not in your grant (op:archive): ask the person for it"})
+			check("…while the record's next moves leave it out", contains(scopeList(get("/api/_a2app/describe/desk/notes/n1", narrowToken)["next"]), "desk/notes/n1 archive"), false)
+
+			// The manual.
+			root := get("/api/_a2app/describe", fullToken)
+			check("the root names the manual first", scopeList(root["next"]), []string{"describe/manual", "describe/{module}", "describe?find={term}"})
+			manual := get("/api/_a2app/describe/manual", fullToken)
+			check("the manual is the app's AGENT_APP.md, whole", []any{manual["level"], manual["app"], manual["text"], manual["chars"], scopeList(manual["next"])},
+				[]any{"manual", M{"id": "desk_app", "name": "Desk"}, manualText, jsLength(manualText), []string{"describe"}})
+			must(os.WriteFile(manualFile, []byte("# Desk, edited\n"), 0o644))
+			check("…read fresh on each request", get("/api/_a2app/describe/manual", fullToken)["text"], "# Desk, edited\n")
+			// A manual past its bound is cut at the last section heading inside it.
+			opening := "# Long\n\n" + strings.Repeat("Some words about the app. ", 300)
+			longManual := opening + "\n## Second section\n\n" + strings.Repeat("More words. ", 500)
+			must(os.WriteFile(manualFile, []byte(longManual), 0o644))
+			cut := get("/api/_a2app/describe/manual", fullToken)
+			kept := strings.TrimRightFunc(opening, isJSSpace)
+			check("a manual past 12000 characters is cut at its last heading inside them, saying how much was left out",
+				[]any{jsLength(longManual) > 13000, cut["text"], cut["chars"], cut["truncated"], scopeList(cut["next"])},
+				[]any{true, kept, jsLength(longManual), jsLength(longManual) - jsLength(kept), []string{"describe/manual?all=true", "describe"}})
+			uncut := get("/api/_a2app/describe/manual?all=true", fullToken)
+			check("…and ?all=true returns it whole", []any{uncut["text"], uncut["chars"], hasKey(uncut, "truncated"), scopeList(uncut["next"])},
+				[]any{longManual, jsLength(longManual), false, []string{"describe"}})
+			must(os.WriteFile(manualFile, []byte(strings.Repeat("x", 13000)), 0o644))
+			headless := get("/api/_a2app/describe/manual", fullToken)
+			check("…and one with no heading inside the bound keeps all 12000", []any{jsLength(getStr(headless, "text")), headless["truncated"]}, []any{12000, 1000})
+			conventions, _ := root["conventions"].(M)
+			check("the conventions say how to do many in one call", conventions["many"],
+				"Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.")
+
+			// whoami.
+			check("whoami writes everything as *", get("/api/_a2app/whoami", fullToken)["scopes"], []string{"*"})
+			check("…and lists a narrower grant", get("/api/_a2app/whoami", narrowToken)["scopes"], []string{"data:notes:read", "op:tidy"})
+		}
+
+		// No manual, and a module that would hide it.
+		for _, missing := range []string{filepath.Join(manualDir, "missing.md"), ""} {
+			bare, err := deskApp(func(cfg *AdapterConfig) { cfg.ManualPath = missing })
+			if err != nil {
+				failures = append(failures, "could not build an adapter with no manual: "+err.Error())
+				continue
+			}
+			_, bareRoot := call(bare, "GET", "/api/_a2app/describe", nil, nil)
+			_, bareManual := call(bare, "GET", "/api/_a2app/describe/manual", nil, nil)
+			check("an app with no manual names none, and answers for none", []any{contains(scopeList(bareRoot["next"]), "describe/manual"), bareManual["text"], bareManual["chars"]},
+				[]any{false, nil, 0})
+		}
+		blankFile := filepath.Join(manualDir, "blank.md")
+		must(os.WriteFile(blankFile, []byte(" \n\t\n"), 0o644))
+		if blank, err := deskApp(func(cfg *AdapterConfig) { cfg.ManualPath = blankFile }); err == nil {
+			_, blankManual := call(blank, "GET", "/api/_a2app/describe/manual", nil, nil)
+			check("…nor does a blank one", blankManual["text"], nil)
+		}
+		_, err = deskApp(func(cfg *AdapterConfig) { cfg.Modules = []M{{"name": "desk"}, {"name": "manual"}} })
+		check("a module may not be named manual", err != nil && strings.Contains(err.Error(), `a module may not be named "manual": describe/manual is the app's manual`), true)
+	}
+
+	// A module that overflows sheds operation summaries, then every summary,
+	// then trailing operations and entities, counting what it cut.
+	wideModule := func(ops int, summary string) (*Adapter, error) {
+		entities := []M{}
+		for i := 0; i < 5; i++ {
+			entities = append(entities, M{"name": fmt.Sprintf("thing%d", i), "module": "big", "summary": "a thing of the big module",
+				"fields": []M{{"name": "title", "type": "string"}}})
+		}
+		operations := []M{}
+		for i := 0; i < ops; i++ {
+			operations = append(operations, M{"name": fmt.Sprintf("op-%03d", i), "description": summary, "module": "big",
+				"params": M{"a": M{"type": "string"}}})
+		}
+		return NewAdapter(AdapterConfig{AppID: "big", Store: NewStore(nil), Token: "admin-token", Modules: []M{{"name": "big"}},
+			Entities: entities, Operations: operations})
+	}
+	bigAdmin := map[string]string{"x-a2app-token": "admin-token"}
+	summaries := func(rows []M) int {
+		n := 0
+		for _, row := range rows {
+			if hasKey(row, "summary") {
+				n++
+			}
+		}
+		return n
+	}
+	if big, err := wideModule(30, strings.Repeat("does one thing well ", 8)); err != nil {
+		failures = append(failures, "could not build a wide module: "+err.Error())
+	} else {
+		_, level := call(big, "GET", "/api/_a2app/describe/big", bigAdmin, nil)
+		ops := toMList(level["operations"])
+		check("an overflowing module drops operation summaries first, and keeps everything else",
+			[]any{len(ops), summaries(ops), summaries(toMList(level["entities"])), hasKey(level, "truncated"), levelSize(level) <= describeBudgetChars},
+			[]any{30, 0, 5, false, true})
+	}
+	if big, err := wideModule(100, "short"); err != nil {
+		failures = append(failures, "could not build a wide module: "+err.Error())
+	} else {
+		_, level := call(big, "GET", "/api/_a2app/describe/big", bigAdmin, nil)
+		_, everything := call(big, "GET", "/api/_a2app/describe/big?all=true", bigAdmin, nil)
+		ops := toMList(level["operations"])
+		check("…then every summary, then trailing operations, in the order declared, saying so",
+			[]any{len(toMList(level["entities"])), summaries(toMList(level["entities"])), summaries(ops), len(ops) + intOf(level["truncated"]), getStr(firstOf(ops), "name"),
+				levelSize(level) <= describeBudgetChars, contains(scopeList(level["next"]), "describe/big?all=true"), len(toMList(everything["operations"]))},
+			[]any{5, 0, 0, 100, "op-000", true, true, 100})
+	}
+
+	// One operation that overflows sheds its parameters' descriptions, then
+	// cuts its own.
+	wordy := M{}
+	for i := 0; i < 20; i++ {
+		wordy[fmt.Sprintf("p%02d", i)] = M{"type": "string", "description": strings.Repeat("what this parameter means ", 12)}
+	}
+	if wordyApp, err := NewAdapter(AdapterConfig{AppID: "wordy", Store: NewStore(nil), Token: "admin-token", Modules: []M{{"name": "core"}},
+		Operations: []M{
+			{"name": "short", "description": "Says little.", "module": "core", "params": wordy},
+			{"name": "long", "description": strings.Repeat("It says a great deal. ", 300), "module": "core", "params": wordy},
+		}}); err != nil {
+		failures = append(failures, "could not build a wordy adapter: "+err.Error())
+	} else {
+		_, short := call(wordyApp, "GET", "/api/_a2app/describe/core/short", bigAdmin, nil)
+		shortParams, _ := short["params"].(M)
+		check("an overflowing operation drops its parameters' descriptions, and keeps its own",
+			[]any{shortParams["p00"], short["description"], levelSize(short) <= describeBudgetChars}, []any{M{"type": "string"}, "Says little.", true})
+		_, long := call(wordyApp, "GET", "/api/_a2app/describe/core/long", bigAdmin, nil)
+		check("…then cuts its own to what fits",
+			[]any{strings.HasSuffix(getStr(long, "description"), "…"), strings.HasPrefix(getStr(long, "description"), "It says a great deal."), levelSize(long) <= describeBudgetChars, levelSize(long) > describeBudgetChars-10},
+			[]any{true, true, true, true})
 	}
 
 	if len(failures) > 0 {
 		fmt.Println("a2app_adapter selftest FAILED:\n  - " + strings.Join(failures, "\n  - "))
 		return 1
 	}
-	fmt.Println("a2app_adapter selftest ok (guard, predicates, fingerprint, JavaScript semantics and the approval key, " +
+	fmt.Println("a2app_adapter selftest ok (guard, predicates, fingerprint, JavaScript semantics and the call fingerprint, " +
 		"referential deletes, listing, sqlite store and persistence, host and network policy, auth primitives, " +
 		"resolution order and ceiling, device confirmation, operations, records, tasks, events, viewers, describe, restart, " +
-		"transports and MCP, approvals and previews)")
+		"transports and MCP, approvals, previews and batches, the describe surface and the manual)")
 	return 0
 }

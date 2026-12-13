@@ -38,7 +38,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 | `public/tokens.css` | **YOURS** | design tokens (the kit sheet): foundation `--agent-app-*` + semantic bridge, light + dark + style packs. Re-point values; keep the NAMES stable. |
 | `public/ui.css` | **YOURS** | component styles (buttons, cards, list rows, dialog, toasts). Consumes semantic tokens only. |
 | `vite.config.js` | **YOURS** | the View build: React plugin, `dist/` output, dev-server proxy to the running app. |
-| `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
+| `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
 | `reference/tasks.md` | **YOURS** | the build ledger — one task per feature/quality item, ticked as you complete it. |
 | `reference/blueprint.md` | reference | this file — the stack map. |
@@ -144,8 +144,9 @@ var OPERATION_RUNNERS = map[string]OperationRunner{
 		}
 		return M{"removed": removed}, nil
 	},
-	// clear-done's preview: shown to whoever approves, and the approval ends if
-	// it changes. Only what decides the call, in a stable order.
+	// clear-done's preview: shown to the person who approves the call. If it
+	// changes before they decide, nothing runs. Only what decides the call, in
+	// a stable order.
 	"list-done": func(_ M, _ M, store *Store) (any, error) {
 		tasks := []M{}
 		result, _ := store.listRecords("tasks", M{})
@@ -186,8 +187,10 @@ var OPERATION_RUNNERS = map[string]OperationRunner{
   availability on a given record and the adapter derives the blocked reason from
   it. Comparisons only — `eq`, `ne`, `in`, `notIn`, `isBlank`, composed with
   `all`/`any`/`not`. Never a natural-language rule.
-- **Flags:** `destructive: true` (requires human approval), `readOnly: true`
-  (no side effects), `idempotent: true` (safe to repeat).
+- **Flags:** `destructive: true` (requires human approval: an agent's call
+  waits until a person approves it on the app's account page, then runs, and
+  the agent's same call again returns the result), `readOnly: true` (no side
+  effects), `idempotent: true` (safe to repeat).
 - The gate step **"operations resolve"** (`go run . --check-ops`) fails the
   build if any declared operation has no runner function.
 

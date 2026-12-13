@@ -1,6 +1,6 @@
 /**
  * Adapter-owned state: idempotency keys, the task queue, the event log,
- * grants/credentials, approval keys, and the audit log. Invisible to app code,
+ * grants/credentials, approval requests, and the audit log. Invisible to app code,
  * uniform across every adapter, so IAM and the queue behave identically on any
  * backend.
  *
@@ -80,9 +80,10 @@ export interface StoredEvent {
 }
 
 /** The keyed tables the auth layer owns (spec/v0_2/auth.md): accounts,
- *  sessions, invites and device codes. Rows are keyed by id or by the hash of
+ *  sessions, invites and device codes; and the approval requests a person
+ *  decides (spec/v0_2/approvals.md). Rows are keyed by id or by the hash of
  *  the secret that finds them; no secret is ever a key or a value. */
-export type AuthTable = "users" | "sessions" | "invites" | "devices";
+export type AuthTable = "users" | "sessions" | "invites" | "devices" | "approvals";
 
 /** The pluggable state contract. */
 export interface StateStore {
@@ -99,9 +100,6 @@ export interface StateStore {
 
   idempotencyGet(entity: string, key: string): IdempotencyRecord | null;
   idempotencyPut(entity: string, key: string, recordId: string): void;
-
-  approvalIssue(key: string): void;
-  approvalConsume(key: string): boolean;
 
   appendEvent(type: string, payload: Record<string, unknown>): StoredEvent;
   eventsSince(cursor: string | null): { events: StoredEvent[]; nextCursor: string };
@@ -123,7 +121,6 @@ export interface StateStore {
 }
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // at least 24h
-const APPROVAL_TTL_MS = 10 * 60 * 1000; // keys expire
 /** Bound the retained tables so memory and the on-disk snapshot cannot grow
  *  without limit (an event log is otherwise append-forever). Both are rings:
  *  oldest rows fall off the back. `seq` stays monotonic so event cursors keep
@@ -141,7 +138,6 @@ function id(prefix: string): string {
 interface Snapshot {
   grants: Grant[];
   idem: Array<[string, IdempotencyRecord]>;
-  approvals: Array<[string, number]>;
   events: StoredEvent[];
   seq: number;
   tasks: StoredTask[];
@@ -155,7 +151,6 @@ export class InMemoryStateStore implements StateStore {
   /** tokenHash → credentialId */
   protected grantTokens = new Map<string, string>();
   protected idem = new Map<string, IdempotencyRecord>();
-  protected approvals = new Map<string, number>();
   protected events: StoredEvent[] = [];
   protected seq = 0;
   protected tasks = new Map<string, StoredTask>();
@@ -178,7 +173,6 @@ export class InMemoryStateStore implements StateStore {
     return {
       grants: [...this.grantsById.values()],
       idem: [...this.idem.entries()],
-      approvals: [...this.approvals.entries()],
       events: this.events,
       seq: this.seq,
       tasks: [...this.tasks.values()],
@@ -198,7 +192,6 @@ export class InMemoryStateStore implements StateStore {
       this.grantTokens.set(g.tokenHash, g.credentialId);
     }
     this.idem = new Map(s.idem ?? []);
-    this.approvals = new Map(s.approvals ?? []);
     this.events = s.events ?? [];
     this.seq = s.seq ?? 0;
     for (const t of s.tasks ?? []) this.tasks.set(t.id, t);
@@ -278,23 +271,6 @@ export class InMemoryStateStore implements StateStore {
   idempotencyPut(entity: string, key: string, recordId: string): void {
     this.idem.set(this.idemKey(entity, key), { recordId, at: this.clock() });
     this.onChange();
-  }
-
-  /* ------------------------------------------------------------ approvals */
-
-  approvalIssue(key: string): void {
-    const now = this.clock();
-    // An expired key can never be consumed: drop those as new ones come.
-    for (const [old, expires] of this.approvals) if (expires < now) this.approvals.delete(old);
-    this.approvals.set(key, now + APPROVAL_TTL_MS);
-    this.onChange();
-  }
-  approvalConsume(key: string): boolean {
-    const exp = this.approvals.get(key);
-    if (exp === undefined) return false;
-    this.approvals.delete(key);
-    this.onChange();
-    return exp >= this.clock();
   }
 
   /* ------------------------------------------------------------- events */

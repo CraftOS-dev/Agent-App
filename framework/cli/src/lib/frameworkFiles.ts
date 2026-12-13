@@ -182,10 +182,11 @@ export function validateOperations(projectDir: string): FrameworkFileProblem[] {
   return problems;
 }
 
-/** Required top-level markdown sections. `Modules` precedes `Entities` because
- *  modules are decided first — an entity cannot be declared until there is a
- *  module to put it in. */
-const AGENT_APP_SECTIONS = ["Plan", "Modules", "Entities", "Operations", "Conventions", "Checklist"];
+/** Required top-level sections of the app's manual, which every agent reads
+ *  first (`describe/manual`): what each module is for, and the recipes and rules
+ *  for working the app. Entities and operations are not listed there: the
+ *  screens show them, and a copy would only go stale. */
+const AGENT_APP_SECTIONS = ["Modules", "Conventions"];
 
 /** The two-part spec: Part A (SRS — what must exist, walk-verify drives it) then
  *  Part B (Technical Specification — how it is built, with the Quality

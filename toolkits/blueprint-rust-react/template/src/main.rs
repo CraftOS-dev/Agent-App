@@ -605,6 +605,9 @@ fn serve() -> Result<(), String> {
         credential_hint: None,
         env: Some(env),
         app_version: Some(version_fn),
+        // The app's manual, served at describe/manual: AGENT_APP.md, read fresh
+        // on each request, so an edit to it is what the next agent reads.
+        manual_path: Some(PathBuf::from("AGENT_APP.md")),
     })?;
 
     // Bind the address network_policy resolved (loopback unless the owner
@@ -673,11 +676,11 @@ struct StaticView<'a> {
 
 /// Route ownership, in order: (1) the A2App adapter sees every request first —
 /// it refuses a foreign Host on any path, the View's included, and answers
-/// every path it owns (identity, describe, records, operations, tasks/events,
-/// accounts and credentials, the MCP endpoint); (2) anything else falls through
-/// to the static View, with `/_a2app/update.js` and `/_a2app/account` aliased to
-/// the project-root watcher and account page. Returns the status responded with,
-/// for the log.
+/// every path it owns (identity, describe, records, operations, approval
+/// requests, tasks/events, accounts and credentials, the MCP endpoint); (2)
+/// anything else falls through to the static View, with `/_a2app/update.js` and
+/// `/_a2app/account` aliased to the project-root watcher and account page.
+/// Returns the status responded with, for the log.
 fn handle_request(
     adapter: &mut Adapter,
     mut request: tiny_http::Request,

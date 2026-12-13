@@ -27,9 +27,25 @@ exports. The Python SDK speaks 0.2. `@craftos/agent-app-host` and
 - **A call names the app it means**, and another app refuses it
   (`app_mismatch`). `A2APP_APP` ties `A2APP_TOKEN` to one app, and no
   redirect carries it.
-- **Approvals cover what the person saw.** A destructive operation may name a
-  read-only `preview`, and the approval ends when its answer changes. Every
-  `428` says why (`reason`).
+- **The person approves on the app's page.** An agent's destructive call
+  answers `428` with a link to the app's account page, where the person sees
+  the call and its `preview` and approves or declines it. Approving runs the
+  call as the agent; the agent's same call again collects the result. There
+  is no key. The person's own calls, the View and the app's admin credential
+  run at once (`/api/_a2app/approvals`, `approvals.md`).
+- **A manual at `describe/manual`.** The app's `AGENT_APP.md` up to 12,000
+  characters, cut at a section, with `truncated` and `?all=true`. The root's
+  `next` starts with it; `a2app <app> manual` reads it.
+- **Each operation shows how it is called.** A module's screen lists every
+  operation with its parameters (`signature`), and `describe/{module}/{op}`
+  (`<op> --help` in the CLI) explains each one. The CLI turns arguments into
+  their declared types.
+- **Many records in one call.** Every operation takes `items`, a list of
+  argument sets, on every stack and transport. Every item is checked first,
+  then they run in order, stopping at the first failure.
+- **Operations outside a grant stay on the screen**, with the reason
+  (`blocked`), instead of disappearing.
+- **`whoami` answers `*`** when the caller holds everything.
 - **Module access may be `partial`**, so an agent that can write some of a
   module is no longer told it is read-only.
 - **Any app, any agent.** Names in any script, specs in any language, and
@@ -40,8 +56,14 @@ exports. The Python SDK speaks 0.2. `@craftos/agent-app-host` and
 
 ### Changed
 
-- **Approvals waiting when an app updates are asked for again.** An approval
-  key now belongs to the caller that asked.
+- **A screen holds 5,000 characters**, up from 2,000. A screen that would be
+  cut fails the gate, and a root that is cut says so and offers `--all`.
+- **The PocketBase kit's protocol core is built from `adapter-core`**
+  (`adapters/adapter-core/scripts/build-pocketbase-core.mjs`), so a fix here
+  reaches apps on the kit.
+- **The `AGENT_APP.md` templates keep the intro, Modules and Conventions.**
+  The screens list entities and operations, so the templates no longer copy
+  them.
 - **Blocked operations are refused by the app itself on every transport**
   (`409 operation_blocked`). Before, only the CLI checked. The app's own page
   is not held to it.

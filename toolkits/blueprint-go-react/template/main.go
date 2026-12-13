@@ -657,13 +657,17 @@ func serveApp() {
 		// for a server whose files changed under it — the same "derive, do not
 		// declare" rule schemaVersion follows.
 		AppVersion: view.version,
+		// The app's manual (describe/manual): AGENT_APP.md, read fresh on each
+		// request, so an edit to it is what the next agent reads.
+		ManualPath: "AGENT_APP.md",
 	})
 	if err != nil {
 		fatal(err.Error())
 	}
 
 	// Route ownership, in order: (1) the A2App adapter answers every path it
-	// owns (identity, describe, records, operations, tasks/events, accounts, MCP);
+	// owns (identity, describe, records, operations, approvals, tasks/events,
+	// accounts, MCP);
 	// (2) anything else falls through to the static View. Every request meets
 	// the adapter first, so its Host check covers the View too. The adapter is
 	// the only agent surface; the View is the human one.

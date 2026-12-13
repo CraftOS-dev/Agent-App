@@ -231,30 +231,45 @@ checks:
       status: 200
       match: { isError: true, answer.code: operation_blocked, answer.record: "${mcpFinished}" }
 
-  - name: a destructive operation answers with the key for that call
+  - name: a destructive operation waits for a person, with the link they decide it at
+    mcp: { tool: run_operation, args: { operation: archive-board }, token: full }
+    expect:
+      status: 200
+      match: { isError: true, answer.code: approval_required, answer.approval.status: pending }
+      has: [answer.approval.url]
+      absent: [answer.approvalKey]
+      save: { mcpApproval: answer.approval.id }
+
+  - name: asking again over MCP finds the request HTTP sees
+    request: { method: GET, path: "/api/_a2app/approvals/${mcpApproval}", token: full }
+    expect:
+      status: 200
+      match: { approval.status: pending, approval.operation: archive-board }
+
+  - name: a person approves it
+    request: { method: POST, path: "/api/_a2app/approvals/${mcpApproval}", token: a2app_conformance_admin, body: { approve: true } }
+    expect:
+      status: 200
+      match: { approval.status: done }
+
+  - name: the same call collects the result
+    mcp: { tool: run_operation, args: { operation: archive-board }, token: full }
+    expect:
+      status: 200
+      match: { isError: false, answer.result.archived: true, answer.approval.status: done }
+
+  - name: and the next one asks anew
     mcp: { tool: run_operation, args: { operation: archive-board }, token: full }
     expect:
       status: 200
       match: { isError: true, answer.code: approval_required }
-      save: { mcpApproval: answer.approvalKey }
 
-  - name: an approval sent as a header is not an approval
-    mcp: { tool: run_operation, args: { operation: archive-board }, token: full, headers: { x-a2app-approval: "${mcpApproval}" } }
+  - name: many in one call over MCP
+    mcp: { tool: run_operation, args: { operation: count-cards, args: { items: [{}, {}, {}] } }, token: full }
     expect:
       status: 200
-      match: { isError: true, answer.code: approval_required }
-
-  - name: the approved call runs
-    mcp: { tool: run_operation, args: { operation: archive-board, approval: "${mcpApproval}" }, token: full }
-    expect:
-      status: 200
-      match: { isError: false, answer.result.archived: true }
-
-  - name: and the key is spent
-    mcp: { tool: run_operation, args: { operation: archive-board, approval: "${mcpApproval}" }, token: full }
-    expect:
-      status: 200
-      match: { isError: true, answer.code: approval_required }
+      match: { isError: false }
+      len: { answer.results: 3 }
 
   - name: a list, for it
     request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: To clear over MCP } }
@@ -270,26 +285,14 @@ checks:
     mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" } }, token: full }
     expect:
       status: 200
-      match: { isError: true, answer.reason: asked, answer.previewOperation: list-done, answer.preview.cards.0.title: Done over MCP }
-      save: { mcpCleared: answer.approvalKey }
+      match: { isError: true, answer.previewOperation: list-done, answer.preview.cards.0.title: Done over MCP }
+      save: { mcpCleared: answer.approval.id }
 
-  - name: another done card
-    request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done since, done: true, list: "${mcpClearList}" } }
-    expect: { status: 200 }
-
-  - name: an approval ends when what it covers changes
-    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" }, approval: "${mcpCleared}" }, token: full }
+  - name: approved, it runs
+    request: { method: POST, path: "/api/_a2app/approvals/${mcpCleared}", token: a2app_conformance_admin, body: { approve: true } }
     expect:
       status: 200
-      match: { isError: true, answer.code: approval_required, answer.reason: changed }
-      len: { answer.preview.cards: 2 }
-      save: { mcpCleared: answer.approvalKey }
-
-  - name: and the new one runs
-    mcp: { tool: run_operation, args: { operation: clear-done, args: { list: "${mcpClearList}" }, approval: "${mcpCleared}" }, token: full }
-    expect:
-      status: 200
-      match: { isError: false, answer.result.removed: 2 }
+      match: { approval.status: done, approval.result.removed: 1 }
 
   # --- Tasks ------------------------------------------------------------------
   - name: tasks lists what the app queued

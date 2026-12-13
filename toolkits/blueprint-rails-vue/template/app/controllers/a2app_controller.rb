@@ -1,7 +1,9 @@
 # Rails wiring (SYSTEM-OWNED — hash-locked in the ownership canon).
 #
 # Every request the app serves comes here (config/routes.rb): the adapter
-# answers its own routes — `dispatch(method, path, headers, body, query)` —
+# answers its own routes through `dispatch(method, path, headers, body,
+# query)` (identity, describe and the app's manual, records, operations,
+# approval requests, tasks and events, accounts, credentials and MCP),
 # and everything else is the built View, served from public/ by the
 # adapter's StaticView with the framework's two pages beside it. The adapter
 # owns the protocol; this controller only moves bytes. An agent evolves the
@@ -167,7 +169,10 @@ class A2appController < ActionController::Base
         # lib/a2app_schema.rb.
         events: A2appSchema::EVENTS,
         env: ENV["A2APP_ENV"],
-        app_version: -> { view.version }
+        app_version: -> { view.version },
+        # The app's manual (describe/manual): AGENT_APP.md, read fresh on each
+        # request, so an edit to it is what the next agent reads.
+        manual_path: Rails.root.join("AGENT_APP.md").to_s
       )
     end
 

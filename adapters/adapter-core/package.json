@@ -1,6 +1,6 @@
 {
   "name": "@a2app/adapter-core",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Stack-agnostic A2App served surface: identity, describe, guard+read-back, operations, tasks/events, context, whoami, IAM \u2014 driven by a pluggable backend binding",
   "license": "MIT",
   "repository": {

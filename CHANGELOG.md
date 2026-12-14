@@ -1,15 +1,16 @@
 # Changelog
 
-## Unreleased — protocol 0.2
+## 0.2.6 — protocol 0.2
 
 Agents reach an app by CLI, MCP or HTTP, and what they may do is the same on
 each. The CLI stays first unless the app asks otherwise. New fields are
 optional (`spec/v0_2/transports.md`, `approvals.md`, `mcp-tools.json`).
 
-`@a2app/rules`, `@a2app/sdk`, `@a2app/adapter-core` and `@a2app/reverse-proxy`
-change, and are published before `agent-app-framework`: its CLI uses their new
-exports. The Python SDK speaks 0.2. `@craftos/agent-app-host` and
-`@craftos/agent-app-kit` are unchanged.
+`agent-app-framework` is released at 0.2.6, and `@a2app/rules`, `@a2app/sdk`,
+`@a2app/adapter-core` and `@a2app/reverse-proxy` at 0.2.2, published before it:
+its CLI uses their new exports. The react-node and sidecar blueprints depend
+on `^0.2.2`, so a new app gets the adapter with MCP. The Python SDK speaks
+0.2. `@craftos/agent-app-host` and `@craftos/agent-app-kit` are unchanged.
 
 ### Added
 

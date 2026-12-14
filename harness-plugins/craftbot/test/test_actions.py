@@ -129,6 +129,13 @@ class Actions(unittest.TestCase):
         self.assertEqual((refused["status"], refused["exit_code"]), ("error", 1))
         self.assertIn("importer skill to convert", refused["message"], "a source that is not a package is sent where it belongs")
 
+    def test_an_operation_sends_no_key_and_many_go_as_json(self) -> None:
+        self.assertNotIn("approve", self.actions["agent_app_run_operation"]["input_schema"], "no key exists to pass")
+        self.assertEqual(
+            self.ran(self.run_action("agent_app_run_operation", dir="crm", path="sales", operation="close", fields={"items": [{"n": 1}, {"n": 2}], "ok": False, "s": "x y"})),
+            ("a2app", ["crm", "sales", "close", "--items", '[{"n":1},{"n":2}]', "--ok", "false", "--s", "x y"]),
+        )
+
     def test_a_missing_cli_names_the_package_to_install(self) -> None:
         os.environ["AGENT_APP_CLI"] = "definitely-not-agent-app-xyz"
         module, actions = load_actions()
@@ -136,6 +143,40 @@ class Actions(unittest.TestCase):
         self.assertEqual(out["status"], "error")
         self.assertIn("npm i -g agent-app-framework", out["message"])
         self.assertIn("over its MCP server or HTTP", out["message"], "a running app is still reachable")
+
+
+class Wire(unittest.TestCase):
+    """Operating an app without the CLI: what an operation call sends, and how an
+    answer that waits for a person reaches the agent."""
+
+    def setUp(self) -> None:
+        self.module, _ = load_actions()
+
+    def test_an_operation_call_sends_no_key(self) -> None:
+        sent: list = []
+
+        def send(method, path, tool, args, **http):
+            sent.append((method, path, tool, args, http))
+            return (200, {"operations": [{"name": "void", "targetParam": "invoice"}]}) if method == "GET" else (428, {})
+
+        self.module._run_operation(send, ["sales", "invoices", "INV 1"], "void", {"reason": "dup"})
+        args = {"reason": "dup", "invoice": "INV 1"}
+        self.assertEqual(sent[-1], ("POST", "/api/ops/void", "run_operation", {"operation": "void", "args": args}, {"body": args}),
+                         "the record's place fills its parameter, and nothing carries a key, over HTTP or MCP")
+
+    def test_a_call_that_waits_for_a_person_says_where_and_what_next(self) -> None:
+        url = "http://127.0.0.1:8090/_a2app/account#approval=apr_1"
+        # What the app answers (the adapter's approval message, word for word).
+        message = (f"\"clear-done\" needs a person's approval before it runs. Send the person this link to approve it: {url} "
+                   "Once they approve, it runs: make the same call again to get its result.")
+        asked = {"a2app": True, "ok": False, "code": "approval_required", "message": message, "operation": "clear-done",
+                 "approval": {"id": "apr_1", "status": "pending", "url": url, "expiresAt": "2026-12-14T09:00:00.000Z"}}
+        out = self.module._result(*self.module._answer(428, asked))
+        self.assertEqual((out["status"], out["exit_code"]), ("error", 1))
+        self.assertEqual(json.loads(out["output"].split("\n")[0]), asked, "the app's answer, whole")
+        self.assertTrue(out["output"].endswith(message), "and what it says to do: send the link, then make the same call again")
+        collected = {"a2app": True, "ok": True, "operation": "clear-done", "result": {"removed": 1}, "approval": {**asked["approval"], "status": "done"}}
+        self.assertEqual(self.module._result(*self.module._answer(200, collected))["status"], "success", "the same call collects the result")
 
 
 if __name__ == "__main__":

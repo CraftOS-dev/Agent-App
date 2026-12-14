@@ -61,7 +61,14 @@ export async function run(args: string[], app: string): Promise<number> {
   if (collection === "schema") {
     const index = await fetchEntityIndex(client);
     if (index.size === 0) {
-      log.error("No readable entities — is the app running, and does your credential hold any data scope?");
+      // Two different answers: the app did not answer at all, or it answered and
+      // offers this caller no records to read. Only the first is a question of
+      // whether it is running.
+      if ((await client.describeRoot()) === null) {
+        log.error(`${labelFor(target)} did not answer. Is it running? Start it, then try again.`);
+      } else {
+        log.error(`${labelFor(target)} has no records this credential can read. Its operations do its work: a2app ${app}`);
+      }
       return 1;
     }
     log.raw(`${labelFor(target)} — entities by module:\n${renderEntityIndex(index)}`);

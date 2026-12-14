@@ -150,7 +150,7 @@ const TOOLS = [
   {
     name: "describe",
     description:
-      "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here. The other tools take an entity or operation by its own name, without the path.",
+      "One level of the app. No path: its modules. `manual`: the app's manual, read first. `module`: entities, and operations with their parameters. `module/operation`: one in full. `module/entity`: fields, operations. `module/entity/id`: what that record allows now. `next` names the moves. Other tools take an entity or operation by its own name.",
     properties: {
       path: { type: "string" },
       find: { type: "string", description: "Search names instead; answers with paths." },
@@ -203,11 +203,10 @@ const TOOLS = [
   {
     name: "run_operation",
     description:
-      "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what it would do in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
+      "Run an operation; `args.items`, a list of argument objects, runs it once per item. A destructive one waits for a person: approval_required carries a link to send them (and `preview`, what it would do); once they approve it runs, and the same call again returns its result.",
     properties: {
       operation: { type: "string" },
-      args: { type: "object", description: "Its declared parameters." },
-      approval: { type: "string", description: "The approvalKey a person approved." },
+      args: { type: "object", description: "Its declared parameters; `items` for many." },
       idempotencyKey: IDEMPOTENCY,
     },
     required: ["operation"],
@@ -256,7 +255,7 @@ function toolNamed(name) {
 }
 
 /** Arguments that travel as a header, and so can hold no control character. */
-const KEY_ARGUMENTS = ["idempotencyKey", "approval"];
+const KEY_ARGUMENTS = ["idempotencyKey"];
 const NOT_IN_A_HEADER = /[\u0000-\u0008\u000a-\u001f\u007f]/;
 
 /** Why these arguments do not fit the tool, or null. The app's own guard still
@@ -290,13 +289,13 @@ function argumentProblem(tool, args) {
 /**
  * The caller as a program. What a browser adds is dropped (a session cookie is a
  * person, and an Origin makes the adapter treat a caller as the app's own page),
- * and so are the keys a tool takes as arguments: a header a client sends on
- * every call would otherwise approve, or dedupe, calls nobody meant it for.
+ * and so is the key a tool takes as an argument: a header a client sends on
+ * every call would otherwise dedupe calls nobody meant it for.
  * The second line is what belongs to the connection the caller made rather than
  * to the request: the one this makes has its own.
  */
 const DROPPED_HEADERS = [
-  "cookie", "origin", "referer", "authorization", "idempotency-key", "x-a2app-approval", "x-lui-approval",
+  "cookie", "origin", "referer", "authorization", "idempotency-key",
   "host", "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "expect", "accept-encoding",
 ];
 const DROPPED_PREFIXES = ["sec-fetch-", "mcp-", "content-", "proxy-"];
@@ -509,7 +508,7 @@ function answer(deps, req) {
       case "run_operation":
         return send(headers, "POST", `/api/ops/${segment(String(args.operation))}`, {
           body: args.args || {},
-          extra: { "idempotency-key": str(args.idempotencyKey), "x-a2app-approval": str(args.approval) },
+          extra: { "idempotency-key": str(args.idempotencyKey) },
         });
       case "whoami": {
         const caller = send(headers, "GET", "/api/_a2app/whoami");
@@ -739,7 +738,7 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   // The tools: the spec's. By hash, since this file is alone in an app; the
   // blueprint's own e2e compares them with the file.
   check("ten tools", MCP_TOOLS.length, 10);
-  check("the spec's, word for word (by hash)", require("crypto").createHash("sha256").update(stable(MCP_TOOLS), "utf8").digest("hex"), "4f846570d6836788dbc800eb7e7523aea59be68efe33214ca09e919639431a41");
+  check("the spec's, word for word (by hash)", require("crypto").createHash("sha256").update(stable(MCP_TOOLS), "utf8").digest("hex"), "dc9823f7f7266e68b25d52caf9bbd489dec746cfa2b8f9bc2f2e5bd7634564f9");
 
   // The stateless revision.
   const found = rpc("server/discover", {}).json.result;
@@ -805,7 +804,7 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   const through = tool("run_operation", { operation: "count" }, {
     headers: {
       authorization: "Bearer good", cookie: "a2app_session_app1=s", origin: "http://x", referer: "http://x", "sec-fetch-site": "same-origin",
-      "idempotency-key": "stuck", "x-a2app-approval": "k", "x-lui-approval": "k", "content-type": "text/plain", "content-length": "9", host: "evil", "accept-encoding": "gzip",
+      "idempotency-key": "stuck", "content-type": "text/plain", "content-length": "9", host: "evil", "accept-encoding": "gzip",
       "transfer-encoding": "chunked", "x-tenant": "t", "user-agent": "ua",
     },
   }).sent[0].headers;
@@ -836,8 +835,12 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   check("…an escaped name being another one", at("query_operation", { operation: "w%69pe" }), "POST /api/ops/w%2569pe");
   check("…and one that does not decode the name it is", at("query_operation", { operation: "w%6" }), "POST /api/ops/w%256");
   check("…the app says what it does not declare", at("query_operation", { operation: "nope" }), "POST /api/ops/nope");
-  const ran = tool("run_operation", { operation: "wipe", args: { why: "x" }, approval: "key", idempotencyKey: "k" }).sent[0];
-  check("run_operation", [ran.path, ran.body, ran.headers["x-a2app-approval"], ran.headers["idempotency-key"]], ["/api/ops/wipe", '{"why":"x"}', "key", "k"]);
+  const ran = tool("run_operation", { operation: "wipe", args: { why: "x" }, idempotencyKey: "k" }).sent[0];
+  check("run_operation", [ran.path, ran.body, ran.headers["idempotency-key"]], ["/api/ops/wipe", '{"why":"x"}', "k"]);
+  const batched = tool("run_operation", { operation: "wipe", args: { items: [{ why: "a" }, { why: "b" }] } }).sent[0];
+  check("run_operation: many in one call goes to the app as written", [batched.path, batched.body], ["/api/ops/wipe", '{"items":[{"why":"a"},{"why":"b"}]}']);
+  check("describe: the manual", at("describe", { path: "manual" }), "GET /api/_a2app/describe/manual");
+  check("describe: one operation", at("describe", { path: "describe/planning/clear-done" }), "GET /api/_a2app/describe/planning/clear-done");
   check("tasks: list is what is waiting", at("tasks", { action: "list" }), "GET /api/_a2app/tasks?status=submitted");
   check("tasks: get", at("tasks", { action: "get", id: "t/credential" }), "GET /api/_a2app/tasks/t%2Fcredential");
   check("tasks: complete", (({ path, body }) => [path, body])(tool("tasks", { action: "complete", id: "t1", status: "failed", reason: "r", step: "s" }).sent[0]), ["/api/_a2app/tasks/t1/complete", '{"status":"failed","reason":"r"}']);
@@ -861,7 +864,8 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
     ["describe", { constructor: "x" }, 'describe takes no "constructor" (it takes: path, find, all).'],
     ["whoami", { x: 1 }, 'whoami takes no "x" (it takes: nothing).'],
     ["tasks", { action: "credential", id: "t" }, 'tasks: "action" is one of list, get, claim, progress, complete, cancel.'],
-    ["run_operation", { operation: "wipe", approval: "a\r\nx-a2app-token: b" }, 'run_operation: "approval" holds a control character.'],
+    ["run_operation", { operation: "wipe", approval: "k" }, 'run_operation takes no "approval" (it takes: operation, args, idempotencyKey).'],
+    ["run_operation", { operation: "wipe", idempotencyKey: "a\r\nx-a2app-token: b" }, 'run_operation: "idempotencyKey" holds a control character.'],
   ].forEach((c) => {
     const r = tool(c[0], c[1]);
     check(`${c[0]} ${JSON.stringify(c[1])}`, [r.isError, r.answer.code, r.answer.message, r.sent.length], [true, "usage", c[2], 0]);

@@ -157,17 +157,25 @@ try {
   check("args are guarded before the app is called", [missing.status, missing.json.code], [400, "missing_required"]);
   check("…so nothing reached it", seen.length, before);
 
-  /* ------------------------------------------- destructive needs approval */
+  /* ------------------------------- destructive waits for a person (approvals.md) */
 
+  const cleaner = { "x-a2app-token": (await call("POST", "/api/_a2app/credentials", { headers: admin, body: { agentName: "cleaner", scopes: ["op:delete-note"] } })).json.token };
   before = seen.length;
-  const asked = await op(call, "delete-note", { id: "n1" });
-  check("a destructive operation needs approval first", [asked.status, asked.json.code], [428, "approval_required"]);
+  const asked = await op(call, "delete-note", { id: "n1" }, cleaner);
+  check("an agent's destructive operation waits for a person", [asked.status, asked.json.code], [428, "approval_required"]);
   check("…and nothing reached the app", seen.length, before);
-  const approved = await op(call, "delete-note", { id: "n1" }, { ...admin, "x-a2app-approval": asked.json.approvalKey });
-  check("with the approval key it runs", [approved.status, approved.json.result], [200, { deleted: true }]);
+  const request = asked.json.approval;
+  ok("…with the link where the person decides it", typeof request?.id === "string" && request.url.endsWith(`/_a2app/account#approval=${request.id}`));
+  check("an agent cannot decide it", (await call("POST", `/api/_a2app/approvals/${request.id}`, { headers: cleaner, body: { approve: true } })).json.code, "not_a_person");
+  const decided = await call("POST", `/api/_a2app/approvals/${request.id}`, { headers: { origin: ORIGIN }, body: { approve: true } });
+  check("the person approves on the app's page, and it runs", [decided.json?.approval?.status, decided.json?.approval?.result], ["done", { deleted: true }]);
   check("…as a DELETE on the note", [seen.at(-1).method, seen.at(-1).url], ["DELETE", "/notes/n1"]);
-  const replayed = await op(call, "delete-note", { id: "n1" }, { ...admin, "x-a2app-approval": asked.json.approvalKey });
-  check("an approval key is spent once", replayed.status, 428);
+  const collected = await op(call, "delete-note", { id: "n1" }, cleaner);
+  check("the agent's same call collects the result", [collected.status, collected.json.result], [200, { deleted: true }]);
+  check("…once: the next one asks anew", (await op(call, "delete-note", { id: "n1" }, cleaner)).status, 428);
+  before = seen.length;
+  const byHost = await op(call, "delete-note", { id: "n1" });
+  check("the admin credential is the person's own tools: it runs at once", [byHost.status, seen.length - before], [200, 1]);
 
   /* ------------------------------------------------ unknown and failures */
 
@@ -243,7 +251,7 @@ try {
   const overMcp = await rpc(call, "proxy_none", "run_operation", { operation: "add-note", args: { text: "over mcp" } }, ADMIN);
   check("an operation runs over MCP", [overMcp.isError, overMcp.answer.result?.text ?? overMcp.answer.ok], [false, "over mcp"]);
   ok("…and nothing of the caller's travels upstream", seen.length === 1 && !("authorization" in seen[0].headers) && !("x-a2app-token" in seen[0].headers));
-  check("a destructive one asks first", (await rpc(call, "proxy_none", "run_operation", { operation: "delete-note", args: { id: "n1" } }, ADMIN)).answer.code, "approval_required");
+  check("an agent's destructive one waits for a person", (await rpc(call, "proxy_none", "run_operation", { operation: "delete-note", args: { id: "n9" } }, cleaner["x-a2app-token"])).answer.code, "approval_required");
   check("without a credential an adopted app with accounts refuses MCP", (await rpc(mcall, "proxy_multi_user", "describe", {})).status, 401);
 } finally {
   for (const res of stalled) res.destroy();

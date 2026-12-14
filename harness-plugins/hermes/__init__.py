@@ -210,10 +210,12 @@ def approval_reason(tool: str, args: dict, cwd: str | None) -> str | None:
       - installing or inspecting anything but an app from the default
         marketplace, since the CLI downloads it, installs its dependencies
         and starts it;
-      - re-running an operation the app said needs approval, with its key;
       - writing, or running an app's code, outside the apps folder and the
         working directory: export's `out`, install's `into`, a new app's
-        folder, and the app a serve or validate runs."""
+        folder, and the app a serve or validate runs.
+    An operation the app holds for approval is not one of them: the app asks
+    the person itself, on its own page, and runs the call only when they
+    approve it there."""
     base = cwd or os.getcwd()
     roots = _confining_roots(base)
     where = " and ".join(f"`{root}`" for root in roots)
@@ -240,10 +242,6 @@ def approval_reason(tool: str, args: dict, cwd: str | None) -> str | None:
                            f"not the default one: {effect}")
         if installs:
             outside("into", "install into")
-    elif tool == "agent_app_run_operation" and args.get("approve") is not None:
-        fields = engine._json(args["fields"]) if isinstance(args.get("fields"), dict) and args["fields"] else ""
-        reasons.append(f"run `{text('operation')}` at `{text('path') or ''}` in the app `{text('dir')}`, an operation the app "
-                       f"holds for approval{f', with {fields[:300]}' if fields else ''}")
     elif tool == "agent_app_export":
         outside("out", "write the package to")
     elif tool == "agent_app_build":

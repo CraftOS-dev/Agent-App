@@ -28,7 +28,7 @@ export { InMemoryStateStore, FileStateStore, newCredentialId } from "./store.js"
 export type { StateStore, StoredTask, StoredEvent } from "./store.js";
 export { RateLimiter, DEFAULT_RATE_LIMITS } from "./rate.js";
 export type { RateLimits, RouteClass, RateDecision } from "./rate.js";
-export { approvalKey, canonicalize, sha256Prefixed } from "./canon.js";
+export { callFingerprint, canonicalize, sha256Prefixed } from "./canon.js";
 /** Where the app listens and the address it is reached at (A2APP_HOST,
  *  A2APP_PUBLIC_URL), and the loopback rule the Host check uses. */
 export { networkPolicy, isLoopbackName, hostnameOf, frameAncestorsOf, DEFAULT_FRAME_ANCESTORS } from "./network.js";
@@ -36,9 +36,9 @@ export { networkPolicy, isLoopbackName, hostnameOf, frameAncestorsOf, DEFAULT_FR
 export { mintCredential, credentialWire, DEFAULT_EXPIRES_SECONDS, MAX_EXPIRES_SECONDS } from "./credentials.js";
 export type { NetworkPolicy } from "./network.js";
 
-/** Asking for approval of a destructive call, and what it would do. */
-export { fitPreview } from "./approval.js";
-export type { ApprovalReason } from "./approval.js";
+/** A person's approval of a destructive call, and what it would do. */
+export { fitPreview, approvalWire, APPROVAL_PENDING_MS, APPROVAL_KEPT_MS } from "./approval.js";
+export type { ApprovalRow, ApprovalStatus } from "./approval.js";
 /** The MCP binding: its tools, and where an app serves it. */
 export { TRANSPORTS, transportsProblem, previewProblems } from "@a2app/rules";
 export type { Transport } from "@a2app/rules";

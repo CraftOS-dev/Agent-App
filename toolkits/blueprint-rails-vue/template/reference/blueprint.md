@@ -41,7 +41,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 | `ui/public/ui.css` | **YOURS** | component styles (buttons, cards, list rows, dialog, toasts). Consumes semantic tokens only. |
 | `ui/vite.config.js` | **YOURS** | the View build: Vue plugin, `../public` output, dev-server proxy to the running app. |
 | `ui/package.json` | build | the View's dependencies (vue, vite, @vitejs/plugin-vue) + scripts (`build`, `dev`). Referenced by the pipeline as `npm --prefix ui …`. |
-| `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
+| `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
 | `reference/tasks.md` | **YOURS** | the build ledger — one task per feature/quality item, ticked as you complete it. |
 | `reference/blueprint.md` | reference | this file — the stack map. |
@@ -81,10 +81,10 @@ never edit the locked original.
   `ui/index.html` + `ui/src/` into `public/`; the app serves `public/` with
   `Cache-Control: no-cache` and an ETag. A source edit does nothing until the
   next build.
-- **The adapter's state is durable too.** Tasks, events, approval and
+- **The adapter's state is durable too.** Tasks, events, approval requests,
   idempotency keys, credentials, accounts and the audit log live in the same
   SQLite file, in tables of their own: a restart loses no queued work, no
-  event cursor and no pending approval.
+  event cursor and no request waiting for a person.
 
 ## Schema — entities & fields
 
@@ -149,8 +149,9 @@ OPERATION_RUNNERS = {
     end
     { "removed" => removed }
   end,
-  # clear-done's preview: shown to whoever approves, and the approval ends if
-  # it changes. Only what decides the call, in a stable order.
+  # clear-done's preview: shown to the person who approves the call. If it
+  # changes before they decide, nothing runs. Only what decides the call, in
+  # a stable order.
   "list-done" => lambda do |_args, _ctx, store|
     done = store.list_records("tasks", {})["items"].select { |r| r["status"] == "done" }
     { "tasks" => done.map { |r| r.slice("id", "title") }.sort_by { |t| t["id"] } }
@@ -179,8 +180,15 @@ OPERATION_RUNNERS = {
   availability on a given record and the adapter derives the blocked reason
   from it. Comparisons only — `eq`, `ne`, `in`, `notIn`, `isBlank`, composed
   with `all`/`any`/`not`. Never a natural-language rule.
-- **Flags:** `destructive => true` (requires human approval), `readOnly =>
-  true` (no side effects), `idempotent => true` (safe to repeat).
+- **Flags:** `destructive => true` (a person approves it: an agent's call
+  answers `428 approval_required` with `approval.url`, the link where the
+  person approves or declines it on the account page; once they approve, it
+  runs, and the agent's same call again returns its result. A person's own
+  call, and the app's admin credential, run it at once), `readOnly => true`
+  (no side effects), `idempotent => true` (safe to repeat).
+- **Many in one call:** any operation that does not declare its own `items`
+  parameter takes `items`, a list of argument objects; the call's other
+  arguments apply to every item. Every item is checked before any runs.
 - **Arguments are guarded like a record write:** a missing required
   parameter, an undeclared one or an ill-typed value is refused `400` before
   the runner runs (and before a person is asked to approve anything).
@@ -403,9 +411,11 @@ self-test"** (`ruby -c` on the adapter, the schema and the controller, then
 the SQLite store (durability across a reopen, seed-once, the filter grammar,
 paging), the auth layer (password hashes interchangeable with adapter-core's,
 codes and cookies, the credential ceiling and its refusals, record ownership,
-device sign-in's confirmation code), JavaScript's reading of values and RFC
-8785 approval keys, operations and the task lifecycle, a restart that keeps
-tasks, events, approval and idempotency keys, and the View's static serving) and **"operations resolve"** (`ruby scripts/check_ops.rb`).
+device sign-in's confirmation code), JavaScript's reading of values and the
+RFC 8785 call fingerprint, operations and the task lifecycle, person
+approvals, previews and batches, the describe surface and the manual, a
+restart that keeps tasks, events, approval requests and idempotency keys, and
+the View's static serving) and **"operations resolve"** (`ruby scripts/check_ops.rb`).
 `lifecycle.dataDir` is `data/`; `lifecycle.promote` is
 `bundle exec ruby scripts/promote_check.rb`.
 

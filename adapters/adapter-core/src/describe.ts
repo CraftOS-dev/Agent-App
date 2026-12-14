@@ -20,12 +20,15 @@
  */
 import {
   DESCRIBE_BUDGET_CHARS,
+  MANUAL_BUDGET_CHARS,
+  MANUAL_PATH,
   evaluatePredicate,
   explainPredicate,
   indexFields,
   labelFieldOf,
   predicateFields,
   previewProblems,
+  signatureOf,
   type NormalizedField,
 } from "@a2app/rules";
 import type { Binding, EntityDef, ModuleDecl, OperationDecl, StoredRecord } from "./types.js";
@@ -68,6 +71,8 @@ export interface DescribeDeps {
   operations: readonly OperationDecl[];
   modules: readonly ModuleDecl[];
   conventions(): Record<string, unknown>;
+  /** The app's manual (its `AGENT_APP.md`), or null when it has none. */
+  manual?(): string | null;
 }
 
 /** Every level carries this. */
@@ -144,14 +149,26 @@ function operationDoc(o: OperationDecl): Record<string, unknown> {
   return decl;
 }
 
-/** Operations attached to one entity, that this caller may invoke. */
-function entityOperations(deps: DescribeDeps, entity: string, access: Access): OperationDecl[] {
-  return deps.operations.filter((o) => o.entity === entity && access.canRun(o.name));
+/**
+ * Why this caller cannot run an operation it can see, or null when it can.
+ *
+ * An operation outside the caller's grant stays on its screen with this reason,
+ * as a blocked operation does on a record: an agent that cannot see why it may
+ * not run something retries it or invents a worse route, and a hidden operation
+ * is indistinguishable from one the app does not have.
+ */
+export function notInGrant(o: OperationDecl, access: Access): string | null {
+  return access.canRun(o.name) ? null : `not in your grant (op:${o.name}): ask the person for it`;
+}
+
+/** Operations attached to one entity, every one, in declaration order. */
+function entityOperations(deps: DescribeDeps, entity: string): OperationDecl[] {
+  return deps.operations.filter((o) => o.entity === entity);
 }
 
 /** Operations that belong to a module but no entity — the module's own screen. */
-function moduleOperations(deps: DescribeDeps, module: string, access: Access): OperationDecl[] {
-  return deps.operations.filter((o) => o.module === module && o.entity === undefined && access.canRun(o.name));
+function moduleOperations(deps: DescribeDeps, module: string): OperationDecl[] {
+  return deps.operations.filter((o) => o.module === module && o.entity === undefined);
 }
 
 /* ----------------------------------------------------------------- indexes */
@@ -208,13 +225,16 @@ export function buildRoot(
     return row;
   });
 
+  // The manual comes first: read once, it answers what a walk would take many
+  // screens to piece together.
+  const first = deps.manual?.() ? [`describe/${MANUAL_PATH}`] : [];
   const build = (rows: Record<string, unknown>[], truncated: number, summaries: boolean): Level => {
     const level: Level = {
       level: "root",
       app: { id: deps.binding.appId, name: deps.binding.appName },
       modules: summaries ? rows : rows.map(({ summary, ...rest }) => (void summary, rest)),
       conventions: deps.conventions(),
-      next: truncated > 0 ? [...ROOT_NEXT, "describe?all=true"] : ROOT_NEXT,
+      next: truncated > 0 ? [...first, ...ROOT_NEXT, "describe?all=true"] : [...first, ...ROOT_NEXT],
     };
     if (truncated > 0) level.truncated = truncated;
     return level;
@@ -243,7 +263,16 @@ const ROOT_NEXT = ["describe/{module}", "describe?find={term}"];
 
 /* ------------------------------------------------------------------ module */
 
-/** A module's contents by name and one-line summary, never by schema. */
+/**
+ * A module's contents: its entities by name and summary, and its operations as
+ * the line that calls each (A2APP-SPEC 3.2).
+ *
+ * An operation's parameters are what an agent needs to call it, and a module is
+ * where a module-level operation is found, so its signature is shown here: an
+ * agent reads a module once and can call anything on it. Detail goes before
+ * existence when the screen would overflow: operation summaries, then every
+ * summary, then trailing operations and entities, counted in `truncated`.
+ */
 export function buildModule(
   deps: DescribeDeps,
   module: ModuleDecl,
@@ -259,23 +288,31 @@ export function buildModule(
       if (def.summary) row.summary = def.summary;
       return row;
     });
-  const ops = moduleOperations(deps, module.name, access).map((o) => {
-    const row: Record<string, unknown> = { name: o.name, destructive: o.destructive };
+  const declared = moduleOperations(deps, module.name);
+  const ops = declared.map((o) => {
+    const row: Record<string, unknown> = { name: o.name };
     if (o.description) row.summary = o.description;
+    row.destructive = o.destructive;
+    if (o.readOnly) row.readOnly = true;
+    row.signature = signatureOf(o.params);
+    const blocked = notInGrant(o, access);
+    if (blocked !== null) row.blocked = blocked;
     return row;
   });
 
   const next = [
-    `describe/${module.name}/{entity}`,
-    ...(ops.length > 0 ? [`${module.name} <operation> [--params]`] : []),
+    ...(owned.length > 0 ? [`describe/${module.name}/{entity}`] : []),
+    // Each operation's own row is the line that calls it; the move here is to
+    // open one in full.
+    ...(ops.length > 0 ? [`describe/${module.name}/{operation}`] : []),
   ];
 
-  const build = (entityRows: Record<string, unknown>[], truncated: number): Level => {
+  const build = (entityRows: Record<string, unknown>[], opRows: Record<string, unknown>[], truncated: number): Level => {
     const level: Level = {
       level: "module",
       path: module.name,
       entities: entityRows,
-      operations: ops,
+      operations: opRows,
       next: truncated > 0 ? [...next, `describe/${module.name}?all=true`] : next,
     };
     if (module.summary) level.summary = module.summary;
@@ -283,11 +320,110 @@ export function buildModule(
     return level;
   };
 
-  // `?all=true` returns every name — still without schemas, so it stays far
-  // cheaper than the flat document it replaces, and it is the escape hatch that
-  // keeps truncation honest rather than lossy.
-  if (opts.all) return build(owned, 0);
-  return fitList(build, owned, budget);
+  // `?all=true` returns every name, without signatures or summaries: the escape
+  // hatch that keeps a cut honest, bounded by being names only.
+  if (opts.all) {
+    return build(
+      owned.map(({ name }) => ({ name })),
+      ops.map(({ name, destructive }) => ({ name, destructive })),
+      0,
+    );
+  }
+
+  const fits = (level: Level): boolean => levelSize(level) <= budget;
+  const whole = build(owned, ops, 0);
+  if (fits(whole)) return whole;
+  const bare = (rows: Record<string, unknown>[]): Record<string, unknown>[] =>
+    rows.map(({ summary, ...rest }) => (void summary, rest));
+  const opsBare = bare(ops);
+  const withoutOpSummaries = build(owned, opsBare, 0);
+  if (fits(withoutOpSummaries)) return withoutOpSummaries;
+  const entitiesBare = bare(owned);
+  if (fits(build(entitiesBare, opsBare, 0))) return build(entitiesBare, opsBare, 0);
+  // Still too wide: drop trailing operations, then trailing entities. The order
+  // the app declared decides what stays.
+  const withEveryEntity = fitList((kept, cut) => build(entitiesBare, kept, cut), opsBare, budget);
+  if (fits(withEveryEntity) && (withEveryEntity.operations as unknown[]).length > 0) return withEveryEntity;
+  return fitList((kept, cut) => build(kept, [], cut + opsBare.length), entitiesBare, budget);
+}
+
+/**
+ * One operation in full (A2APP-SPEC 3.3): what it does, and each parameter with
+ * its description, values and target. Reached at `describe/{module}/{operation}`
+ * and by `--help` after an operation, so the meaning of an argument is one call
+ * from the line that names it.
+ */
+export function buildOperation(
+  deps: DescribeDeps,
+  module: string,
+  o: OperationDecl,
+  access: Access,
+  budget = DESCRIBE_BUDGET_CHARS,
+): Level {
+  // Where it runs: an entity's operation at one of its records, a module's at
+  // the module. The parameters are on this screen, in `signature`.
+  const call = o.entity ? `describe/${module}/${o.entity}/{id}` : `${module} ${o.name}`;
+  const build = (params: Record<string, unknown>, description: string | undefined): Level => {
+    // `next` is set last, so it reads last.
+    const level = { level: "operation", path: `${module}/${o.name}`, name: o.name } as Record<string, unknown> as Level;
+    if (description) level.description = description;
+    level.destructive = o.destructive;
+    if (o.readOnly) level.readOnly = true;
+    if (o.idempotent) level.idempotent = true;
+    if (o.entity) level.entity = o.entity;
+    if (o.appliesWhen) level.appliesWhen = o.appliesWhen;
+    if (o.preview) level.preview = o.preview;
+    level.params = params;
+    level.signature = signatureOf(o.params);
+    const blocked = notInGrant(o, access);
+    if (blocked !== null) level.blocked = blocked;
+    level.next = [call, `describe/${module}`];
+    return level;
+  };
+  const whole = build((o.params ?? {}) as Record<string, unknown>, o.description);
+  if (levelSize(whole) <= budget) return whole;
+  // Too long: parameter descriptions go first, then the operation's own words
+  // are cut to what fits. Types, values and targets always stay.
+  const bareParams = Object.fromEntries(
+    Object.entries(o.params ?? {}).map(([name, p]) => {
+      const { description, ...rest } = p as Record<string, unknown>;
+      void description;
+      return [name, rest];
+    }),
+  );
+  const shorter = build(bareParams, o.description);
+  if (levelSize(shorter) <= budget || !o.description) return shorter;
+  const room = Math.max(0, o.description.length - (levelSize(shorter) - budget) - 1);
+  return build(bareParams, `${o.description.slice(0, room)}…`);
+}
+
+/**
+ * The app's manual (A2APP-SPEC 3.7): its `AGENT_APP.md`. It is read once, at the
+ * start, in place of the walk it saves, so it has its own budget,
+ * {@link MANUAL_BUDGET_CHARS}, which the gate holds every app to. A manual
+ * written before that budget is cut at the last section heading that fits, the
+ * rest counted in `truncated` (characters) and returned by `?all=true`, as on
+ * every other level: an agent reads what fits, and knows there is more.
+ */
+export function buildManual(deps: DescribeDeps, opts: { all?: boolean } = {}): Level {
+  const whole = deps.manual?.() ?? null;
+  let text = whole;
+  let truncated = 0;
+  if (whole !== null && opts.all !== true && whole.length > MANUAL_BUDGET_CHARS) {
+    const head = whole.slice(0, MANUAL_BUDGET_CHARS);
+    const section = head.lastIndexOf("\n## ");
+    text = (section > 0 ? head.slice(0, section) : head).trimEnd();
+    truncated = whole.length - text.length;
+  }
+  const level: Level = {
+    level: "manual",
+    app: { id: deps.binding.appId, name: deps.binding.appName },
+    chars: whole === null ? 0 : whole.length,
+    text,
+    next: truncated > 0 ? [`describe/${MANUAL_PATH}?all=true`, "describe"] : ["describe"],
+  };
+  if (truncated > 0) level.truncated = truncated;
+  return level;
 }
 
 /* ------------------------------------------------------------------ entity */
@@ -307,7 +443,12 @@ export function buildEntity(
 
   const path = `${module}/${entity}`;
   const next = [`describe/${path}/{id}`, `data ${entity} list`];
-  const ops = entityOperations(deps, entity, access).map(operationDoc);
+  const ops = entityOperations(deps, entity).map((o) => {
+    const row = operationDoc(o);
+    const blocked = notInGrant(o, access);
+    if (blocked !== null) row.blocked = blocked;
+    return row;
+  });
 
   const build = (operations: Record<string, unknown>[], truncated: number): Level => {
     const level: Level = {
@@ -398,12 +539,12 @@ export function buildRecord(
   const labelField = labelFieldOf(def.fields);
   const labelValue = labelField === null ? null : record[labelField];
 
-  const operations = entityOperations(deps, entity, access).map((o) => {
+  const operations = entityOperations(deps, entity).map((o) => {
     const row: Record<string, unknown> = { name: o.name, available: true };
     if (o.destructive) row.destructive = true;
     const target = targetParamOf(o, entity);
     if (target !== null) row.targetParam = target;
-    const blocked = blockedReason(o, index, record);
+    const blocked = notInGrant(o, access) ?? blockedReason(o, index, record);
     if (blocked !== null) {
       row.available = false;
       row.blocked = blocked;
@@ -552,6 +693,7 @@ export function modelProblems(deps: DescribeDeps): string[] {
   const seen = new Set<string>();
   for (const m of deps.modules) {
     if (seen.has(m.name)) problems.push(`duplicate module "${m.name}"`);
+    if (m.name === MANUAL_PATH) problems.push(`a module may not be named "${MANUAL_PATH}": describe/${MANUAL_PATH} is the app's manual`);
     seen.add(m.name);
   }
 

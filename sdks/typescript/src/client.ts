@@ -393,15 +393,29 @@ export class A2AppClient {
 
   /* ------------------------------------------------------------ operations */
 
-  /** Invoke a declared operation. Pass `approvalKey` to execute a destructive op
-   *  that previously returned `approval_required`. */
-  callOperation(
-    name: string,
-    args?: Record<string, unknown>,
-    approvalKey?: string,
-  ): Promise<A2AppResponse> {
-    const headers = approvalKey ? { "X-A2App-Approval": approvalKey } : undefined;
-    return this.request("POST", `/api/ops/${segment(name)}`, args ?? {}, headers);
+  /**
+   * Invoke a declared operation. `args.items` (a list of argument objects) runs
+   * it once per item. A destructive one, called by an agent, answers
+   * `approval_required` with `approval.url` for a person; once they approve, the
+   * same call again returns its result.
+   */
+  callOperation(name: string, args?: Record<string, unknown>): Promise<A2AppResponse> {
+    return this.request("POST", `/api/ops/${segment(name)}`, args ?? {});
+  }
+
+  /** Approval requests: a person's, every one; an agent's, its own. */
+  listApprovals(status?: string): Promise<A2AppResponse> {
+    const suffix = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.request("GET", `/api/_a2app/approvals${suffix}`);
+  }
+
+  getApproval(id: string): Promise<A2AppResponse> {
+    return this.request("GET", `/api/_a2app/approvals/${segment(id)}`);
+  }
+
+  /** A person's decision. An agent's credential is refused. */
+  decideApproval(id: string, approve: boolean): Promise<A2AppResponse> {
+    return this.request("POST", `/api/_a2app/approvals/${segment(id)}`, { approve });
   }
 
   /* ------------------------------------------------------------ app→agent */

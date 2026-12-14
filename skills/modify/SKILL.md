@@ -85,15 +85,22 @@ modification: use the **operator** skill directly, no rebuild. A **code change**
   signed-in person, nothing is readable without signing in, and never a public
   (`""`) rule. Switching an app to `multi-user` means deciding whose every
   existing record is first. The gate fails an entity a stranger can read.
-- Record the delta in `AGENT_APP.md` (what changed, new modules/entities/operations).
+- Keep the manual, `AGENT_APP.md`, true to the app: update the module lines and
+  the recipes and rules the change affects, so the next agent works the app from
+  it without probing. It lists no entities, fields or operation parameters (the
+  screens show those), and its intro, Modules and Conventions fit the first
+  12,000 characters (work playbooks go after them). An app's older
+  `AGENT_APP.md` that still lists them, or carries a plan or checklist, is cut to
+  that shape in the same change: the plan lives in `reference/requirements.md`,
+  the checklist in `reference/tasks.md`.
 - **Adding an entity or operation? Name its module first.** Every one belongs to
   exactly one declared module (`manifest.json`), and an operation also needs
   typed `params` — plus `entity` and optionally `appliesWhen` when it acts on a
   record. The gate rejects a declaration that names no module or an undeclared one.
 - **When a module outgrows its screen, split it.** Every describe level is capped
-  at 2,000 characters and the gate walks the running app to check it. Growth means
-  adding and splitting modules; lengthening a flat list is not an option the gate
-  will accept. Record the split in `## Modules` in `AGENT_APP.md`, in the spec's
+  at 5,000 characters, a module's screen lists each operation with its parameters,
+  and the gate fails any screen it had to cut. Growth means splitting a module into
+  areas that each still mean something to a person. Record the split in `## Modules` in `AGENT_APP.md`, in the spec's
   `## System Overview` map, and regroup the affected Features under the new
   `### Module:` headings.
 

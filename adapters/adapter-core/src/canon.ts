@@ -1,11 +1,11 @@
 /**
- * Canonicalization + content-addressed approval keys.
+ * Canonicalization + content-addressed call fingerprints.
  *
- * The approval key for a destructive operation is the SHA-256 (hex) of the
- * RFC 8785 (JSON Canonicalization Scheme) serialization of
+ * The fingerprint of an operation call is the SHA-256 (hex) of the RFC 8785
+ * (JSON Canonicalization Scheme) serialization of
  * `{ "operation": <name>, "args": <args> }`. Two implementations that both
- * follow RFC 8785 compute the same key, so "approve this exact call" is portable
- * across adapters.
+ * follow RFC 8785 compute the same fingerprint, so "this exact call" means the
+ * same thing on every adapter.
  *
  * The JCS serializer below covers the JSON value subset A2App args use
  * (object · array · string · number · boolean · null):
@@ -81,11 +81,13 @@ function encodeString(s: string): string {
 }
 
 /**
- * The deterministic, content-addressed approval key for one exact operation
- * call. Same operation + same canonicalized args ⇒ same key; approving one call
- * approves no argument variant.
+ * The fingerprint of one exact operation call: same operation + same
+ * canonicalized args ⇒ same fingerprint. An approval request is found by it, so
+ * asking again for the same call finds the request already open, and approving
+ * one call approves no argument variant. It is never a credential: a person's
+ * decision is what runs the call.
  */
-export function approvalKey(operation: string, args: unknown): string {
+export function callFingerprint(operation: string, args: unknown): string {
   const canonical = canonicalize({ operation, args: args ?? {} });
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }

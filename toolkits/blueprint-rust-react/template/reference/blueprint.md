@@ -37,7 +37,7 @@ Every file that ships on a fresh scaffold, in the order you meet them:
 | `public/tokens.css` | **YOURS** | design tokens (the kit sheet): foundation `--agent-app-*` + semantic bridge, light + dark + style packs. Re-point values; keep the NAMES stable. |
 | `public/ui.css` | **YOURS** | component styles (buttons, cards, list rows, dialog, toasts). Consumes semantic tokens only. |
 | `vite.config.js` | **YOURS** | the View build: React plugin, `dist/` output, dev-server proxy to the running app. |
-| `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
+| `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
 | `reference/tasks.md` | **YOURS** | the build ledger — one task per feature/quality item, ticked as you complete it. |
 | `reference/blueprint.md` | reference | this file — the stack map. |
@@ -131,8 +131,8 @@ pub fn operation_runner(name: &str) -> Option<Runner> {
 }
 
 // clear-done's preview ("preview": "list-done" in its declaration): shown to
-// whoever approves, and the approval ends if it changes. Only what decides the
-// call, in a stable order.
+// the person who approves the call. If it changes before they decide, nothing
+// runs. Only what decides the call, in a stable order.
 fn run_list_done(_args: &Value, _ctx: &Value, store: &mut Store) -> Result<Value, String> {
     let listed = store.list_records("tasks", &json!({ "sort": "id" })).map_err(|e| e.to_string())?;
     let items = listed["items"].as_array().cloned().unwrap_or_default();
@@ -180,8 +180,12 @@ fn run_complete_task(args: &Value, _ctx: &Value, store: &mut Store) -> Result<Va
   availability on a given record and the adapter derives the blocked reason from
   it. Comparisons only — `eq`, `ne`, `in`, `notIn`, `isBlank`, composed with
   `all`/`any`/`not`. Never a natural-language rule.
-- **Flags:** `destructive: true` (requires human approval), `readOnly: true`
-  (no side effects), `idempotent: true` (safe to repeat).
+- **Flags:** `destructive: true` (a person approves it: an agent's call
+  answers `428 approval_required` with `approval.url`, the link where the
+  person approves or declines it on the account page; once they approve, it
+  runs, and the agent's same call again returns its result. A person's own
+  call, and the app's admin credential, run it at once), `readOnly: true` (no
+  side effects), `idempotent: true` (safe to repeat).
 - **`preview`** on a destructive operation names the read-only operation that
   says what it would do; its parameters are a subset of the destructive one's.
 - The gate step **"operations resolve"** fails the build if any declared

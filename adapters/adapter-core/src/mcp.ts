@@ -117,7 +117,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "describe",
     description:
-      "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and `module/entity/id` (what that record allows now). `next` names the moves from here. The other tools take an entity or operation by its own name, without the path.",
+      "One level of the app. No path: its modules. `manual`: the app's manual, read first. `module`: entities, and operations with their parameters. `module/operation`: one in full. `module/entity`: fields, operations. `module/entity/id`: what that record allows now. `next` names the moves. Other tools take an entity or operation by its own name.",
     properties: {
       path: { type: "string" },
       find: { type: "string", description: "Search names instead; answers with paths." },
@@ -170,11 +170,10 @@ const TOOLS: readonly Tool[] = [
   {
     name: "run_operation",
     description:
-      "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and what it would do in `preview` where the app says: a person approves it, and the same call is made again with `approval`.",
+      "Run an operation; `args.items`, a list of argument objects, runs it once per item. A destructive one waits for a person: approval_required carries a link to send them (and `preview`, what it would do); once they approve it runs, and the same call again returns its result.",
     properties: {
       operation: { type: "string" },
-      args: { type: "object", description: "Its declared parameters." },
-      approval: { type: "string", description: "The approvalKey a person approved." },
+      args: { type: "object", description: "Its declared parameters; `items` for many." },
       idempotencyKey: IDEMPOTENCY,
     },
     required: ["operation"],
@@ -252,7 +251,7 @@ function argumentProblem(tool: Tool, args: Json): string | null {
  */
 const DROPPED_HEADERS = new Set([
   "cookie", "origin", "referer", "authorization",
-  "idempotency-key", "x-a2app-approval", "x-lui-approval",
+  "idempotency-key",
   "content-length", "content-type",
 ]);
 
@@ -378,7 +377,7 @@ export function createMcpRoute(deps: McpDeps): (req: A2AppRequest, path: string)
       case "run_operation":
         return send(headers, "POST", `/api/ops/${segment(String(args["operation"]))}`, {
           body: args["args"] ?? {},
-          extra: { "idempotency-key": str(args["idempotencyKey"]), "x-a2app-approval": str(args["approval"]) },
+          extra: { "idempotency-key": str(args["idempotencyKey"]) },
         });
       case "whoami": {
         const caller = await send(headers, "GET", "/api/_a2app/whoami");

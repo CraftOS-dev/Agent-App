@@ -324,14 +324,29 @@ const http = (base, method, path, { token, body, headers = {} } = {}) =>
   check("an operation's parameters are guarded", (await tool(base, "run_operation", { operation: "stamp", args: {} }, { token: FULL })).answer.code, "missing_required");
   calls.length = 0;
   const asked = await tool(base, "run_operation", { operation: "wipe", args: { reason: "spring" } }, { token: FULL });
-  check("a destructive operation asks first", [asked.isError, asked.answer.code, calls.length], [true, "approval_required", 0]);
-  const key = asked.answer.approvalKey;
-  check("…with the key HTTP gives for that call", key, (await http(base, "POST", "/api/ops/wipe", { token: FULL, body: { reason: "spring" } })).json.approvalKey);
-  check("a key for other arguments does not run it", [(await tool(base, "run_operation", { operation: "wipe", args: { reason: "else" }, approval: key }, { token: FULL })).answer.code, calls.length], ["approval_required", 0]);
-  check("an approval sent as a header does not run it", [(await tool(base, "run_operation", { operation: "wipe", args: { reason: "spring" } }, { token: FULL, headers: { "x-a2app-approval": key } })).answer.code, calls.length], ["approval_required", 0]);
-  check("the approved call runs", [(await tool(base, "run_operation", { operation: "wipe", args: { reason: "spring" }, approval: key }, { token: FULL })).answer.result, calls.length], [{ wiped: true }, 1]);
-  check("…as the caller's principal, with the arguments as sent", calls[0], ["wipe", { reason: "spring" }, "owner"]);
-  check("…once", (await tool(base, "run_operation", { operation: "wipe", args: { reason: "spring" }, approval: key }, { token: FULL })).answer.code, "approval_required");
+  check("a destructive operation waits for a person", [asked.isError, asked.answer.code, calls.length], [true, "approval_required", 0]);
+  const request = asked.answer.approval;
+  ok("…with a link where the person decides it", typeof request?.id === "string" && request.url.endsWith(`/_a2app/account#approval=${request.id}`));
+  check("…and no key: nothing the agent holds approves it", asked.answer.approvalKey, undefined);
+  check("asking again finds the same request", (await http(base, "POST", "/api/ops/wipe", { token: FULL, body: { reason: "spring" } })).json.approval.id, request.id);
+  check("an agent cannot decide it", (await http(base, "POST", `/api/_a2app/approvals/${request.id}`, { token: FULL, body: { approve: true } })).json.code, "not_a_person");
+  check("…and the agent sees its own requests", (await http(base, "GET", "/api/_a2app/approvals", { token: FULL })).json.approvals.map((a) => a.id), [request.id]);
+  const decided = await http(base, "POST", `/api/_a2app/approvals/${request.id}`, { headers: { origin: "http://app.test" }, body: { approve: true } });
+  check("the person approves, and the call runs", [decided.json?.approval?.status, decided.json?.approval?.result, calls.length], ["done", { wiped: true }, 1]);
+  check("…as the agent's principal, with the arguments it sent", calls[0], ["wipe", { reason: "spring" }, "owner"]);
+  check("the agent's same call collects the result", (await tool(base, "run_operation", { operation: "wipe", args: { reason: "spring" } }, { token: FULL })).answer.result, { wiped: true });
+  check("…once: the next one asks anew", [(await tool(base, "run_operation", { operation: "wipe", args: { reason: "spring" } }, { token: FULL })).answer.code, calls.length], ["approval_required", 1]);
+  const declined = (await tool(base, "run_operation", { operation: "wipe", args: { reason: "else" } }, { token: FULL })).answer.approval;
+  ok("a call with other arguments is another request", declined && declined.id !== request.id);
+  await http(base, "POST", `/api/_a2app/approvals/${declined.id}`, { headers: { origin: "http://app.test" }, body: { approve: false } });
+  check("a declined call is said to be declined, and did not run", [(await tool(base, "run_operation", { operation: "wipe", args: { reason: "else" } }, { token: FULL })).answer.code, calls.length], ["approval_declined", 1]);
+
+  /* many in one call */
+  calls.length = 0;
+  const many = await tool(base, "run_operation", { operation: "stamp", args: { items: [{ note: "n1" }, { note: "n1" }] } }, { token: FULL });
+  check("items run an operation once each, in one call", [many.answer.ok, many.answer.results?.length, calls.length], [true, 2, 2]);
+  const unchecked = await tool(base, "run_operation", { operation: "stamp", args: { items: [{ note: "n1" }, {}] } }, { token: FULL });
+  check("…every item is checked before any runs", [unchecked.answer.code, unchecked.answer.item, calls.length], ["missing_required", 1, 2]);
 
   /* tasks */
   app.trigger({ type: "note.due", payload: { note: "n1" }, capability: "summarize" });

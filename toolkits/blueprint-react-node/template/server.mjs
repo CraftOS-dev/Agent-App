@@ -373,6 +373,9 @@ const a2app = createA2App(binding, {
   // retried write arrives, so an in-memory table would return a duplicate
   // record instead of the 409 the protocol promises.
   storePath: join(DATA_DIR, "a2app-state.json"),
+  // The app's manual (spec: describe/manual): AGENT_APP.md, read fresh on each
+  // request, so an edit to it is what the next agent reads.
+  manualPath: join(HERE, "AGENT_APP.md"),
 });
 
 /* ------------------------------------------------------- structured log */

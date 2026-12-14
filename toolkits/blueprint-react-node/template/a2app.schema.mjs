@@ -83,8 +83,8 @@ export const schema = {
   // "blocked" reason from it. Comparisons only — never a natural-language rule.
   operations: [
     // Its arguments don't say which tasks go, so it names a `preview`: a read-only
-    // operation that does. The person approves that list, and the approval ends
-    // if the list changes.
+    // operation that does. The person approves that list, and if it changes
+    // before they do, nothing runs.
     { name: "clear-done", description: "Delete every task whose status is done.", destructive: true, preview: "list-done", module: "planning", params: {} },
     { name: "list-done", description: "The tasks whose status is done.", destructive: false, readOnly: true, idempotent: true, module: "planning", params: {} },
     { name: "count-tasks", description: "Count the tasks.", destructive: false, readOnly: true, idempotent: true, module: "planning", params: {} },
@@ -141,7 +141,7 @@ export const schema = {
       return { removed };
     },
     // Only what decides clear-done, in a stable order: a preview that moved by
-    // itself would end every approval.
+    // itself would stop every approved call from running.
     "list-done": (_args, ctx, { store }) => ({
       tasks: store
         .list("tasks")

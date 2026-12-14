@@ -63,8 +63,8 @@ module A2appSchema
   # fails a mismatch.
   OPERATIONS = [
     # Its arguments don't say which tasks go, so it names a `preview`: a
-    # read-only operation that does. The person approves that list, and the
-    # approval ends if the list changes.
+    # read-only operation that does. The person approves that list, and if it
+    # changes before they do, nothing runs.
     {
       "name" => "clear-done",
       "description" => "Delete every task whose status is done.",
@@ -153,7 +153,7 @@ module A2appSchema
       { "removed" => removed }
     end,
     # Only what decides clear-done, in a stable order: a preview that moved by
-    # itself would end every approval.
+    # itself would stop every approved call from running.
     "list-done" => lambda do |_args, ctx, store|
       done = store.list_records("tasks", {})["items"].select { |r| r["status"] == "done" && mine(ctx, r) }
       { "tasks" => done.map { |r| { "id" => r["id"], "title" => r["title"] } }.sort_by { |t| t["id"] } }

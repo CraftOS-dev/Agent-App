@@ -33,6 +33,7 @@ const cardFields: NormalizedField[] = [
 export const FULL_TOKEN = "a2app_conformance_full";
 export const READONLY_TOKEN = "a2app_conformance_readonly";
 export const SECOND_TOKEN = "a2app_conformance_second";
+export const ADMIN_TOKEN = "a2app_conformance_admin";
 
 const grants: SeedCredential[] = [
   { token: FULL_TOKEN, credentialId: "cred_full", agentName: "conformance", principal: "owner", scopes: ["*"] },
@@ -50,9 +51,12 @@ const grants: SeedCredential[] = [
     principal: "owner",
     scopes: ["data:cards:read", "data:lists:read"],
   },
-  // A second caller with the destructive operation's scope: an approval key is
-  // for the credential that asked, and this is the one that did not.
+  // A second caller with the destructive operation's scope: an approval request
+  // is the asking credential's, and this is the one that did not ask.
   { token: SECOND_TOKEN, credentialId: "cred_second", agentName: "second", principal: "owner", scopes: ["op:archive-board"] },
+  // The admin credential: the host's own tools, acting for the person. It is
+  // what decides an approval request here (spec/v0_2/approvals.md).
+  { token: ADMIN_TOKEN, credentialId: "cred_local", agentName: "host", principal: "owner", scopes: ["*"], admin: true },
 ];
 
 export interface ReferenceApp {

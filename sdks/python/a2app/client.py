@@ -243,11 +243,24 @@ class A2AppClient:
 
     # ---------------------------------------------------------- operations
 
-    def call_operation(
-        self, name: str, args: Optional[Dict[str, Any]] = None, approval_key: Optional[str] = None
-    ) -> A2AppResponse:
-        headers = {"X-A2App-Approval": approval_key} if approval_key else None
-        return self.request("POST", f"/api/ops/{_segment(name)}", args or {}, headers)
+    def call_operation(self, name: str, args: Optional[Dict[str, Any]] = None) -> A2AppResponse:
+        """Invoke a declared operation. ``args["items"]`` (a list of argument
+        objects) runs it once per item. A destructive one, called by an agent,
+        answers ``approval_required`` with ``approval.url`` for a person; once
+        they approve, the same call again returns its result."""
+        return self.request("POST", f"/api/ops/{_segment(name)}", args or {})
+
+    def list_approvals(self, status: Optional[str] = None) -> A2AppResponse:
+        """Approval requests: a person's, every one; an agent's, its own."""
+        suffix = f"?status={urllib.parse.quote(status, safe=_URI_COMPONENT_SAFE)}" if status else ""
+        return self.request("GET", f"/api/_a2app/approvals{suffix}")
+
+    def get_approval(self, approval_id: str) -> A2AppResponse:
+        return self.request("GET", f"/api/_a2app/approvals/{_segment(approval_id)}")
+
+    def decide_approval(self, approval_id: str, approve: bool) -> A2AppResponse:
+        """A person's decision. An agent's credential is refused."""
+        return self.request("POST", f"/api/_a2app/approvals/{_segment(approval_id)}", {"approve": approve})
 
     # ------------------------------------------------------------ app->agent
 
@@ -300,6 +313,10 @@ def _idem(key: Optional[str]) -> Optional[Dict[str, str]]:
     return {"Idempotency-Key": key} if key else None
 
 
+# What encodeURIComponent leaves as it is.
+_URI_COMPONENT_SAFE = "!~*'()"
+
+
 def _segment(value: Any) -> str:
     """One path segment: an entity, an id or an operation is the app's text, and
     ``?``, ``#`` or ``/`` in it would make the URL name something else. ``.`` and
@@ -309,4 +326,4 @@ def _segment(value: Any) -> str:
     text = str(value)
     if text in ("", ".", ".."):
         raise ValueError(f'"{text}" cannot be addressed over HTTP')
-    return urllib.parse.quote(text, safe="!~*'()")  # what encodeURIComponent leaves
+    return urllib.parse.quote(text, safe=_URI_COMPONENT_SAFE)

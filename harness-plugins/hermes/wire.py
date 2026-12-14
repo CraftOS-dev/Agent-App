@@ -351,10 +351,14 @@ def run_operate(cli: Callable[[], Result], directory: str, call: Callable[[Send]
     return _unreachable(missing)
 
 
-def run_operation(send: Send, path: list[str], operation: str, fields: dict, approve: str | None) -> Answer:
+def run_operation(send: Send, path: list[str], operation: str, fields: dict) -> Answer:
     """Invoke an operation found at `path`. At a record's place the CLI fills in
     the parameter that takes the record, so this does too: the record's own
-    screen names it (`targetParam`)."""
+    screen names it (`targetParam`). `fields.items`, a list of argument
+    objects, runs it once per item. A destructive one called by an agent
+    answers `approval_required` with `approval.url`, the link a person approves
+    it at, and a message that says to send it and make the same call again;
+    that call collects the result. No key is sent: there is none."""
     args = fields
     if len(path) == 3:
         # Encoded over MCP too, where a path may also carry a query.
@@ -367,9 +371,7 @@ def run_operation(send: Send, path: list[str], operation: str, fields: dict, app
         target = found[0].get("targetParam") if found else None
         if isinstance(target, str) and target not in args:
             args = {**args, target: path[2]}
-    return send("POST", f"/api/ops/{segment(operation)}", "run_operation",
-                {"operation": operation, "args": args, **({"approval": approve} if approve is not None else {})},
-                body=args, headers={"X-A2App-Approval": approve} if approve is not None else None)
+    return send("POST", f"/api/ops/{segment(operation)}", "run_operation", {"operation": operation, "args": args}, body=args)
 
 
 def next_task(send: Send, wait_ms: float, capability: str | None) -> Answer:

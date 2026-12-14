@@ -5,6 +5,7 @@
  * plane, context, whoami, and the IAM checks — enforcing the fixed validation
  * chain: origin → credential → scope → guard → backend → read-back.
  */
+import { readFileSync } from "node:fs";
 import {
   validate,
   divergences,
@@ -14,6 +15,7 @@ import {
   onDeleteOf,
   schemaFingerprint,
   ERROR_CODES,
+  MANUAL_PATH,
   transportsOf,
   transportsProblem,
   type EntityPrint,
@@ -23,7 +25,9 @@ import {
 import {
   buildEntity,
   buildFind,
+  buildManual,
   buildModule,
+  buildOperation,
   buildRecord,
   buildRelation,
   buildRoot,
@@ -36,8 +40,17 @@ import {
   type DescribeDeps,
 } from "./describe.js";
 import { AGENT_TEXT, boundAppText, transportOrderText } from "./agentText.js";
-import { judgeApproval, plainJson, type Preview } from "./approval.js";
-import { canonicalize, sha256Prefixed } from "./canon.js";
+import {
+  approvalMessage,
+  approvalWire,
+  askApproval,
+  openApproval,
+  plainJson,
+  pruneApprovals,
+  type ApprovalRow,
+  type Preview,
+} from "./approval.js";
+import { callFingerprint, canonicalize, sha256Prefixed } from "./canon.js";
 import { FileStateStore, InMemoryStateStore, knownEventTypes, type StateStore, type StoredTask } from "./store.js";
 import { RateLimiter, DEFAULT_RATE_LIMITS, type RouteClass } from "./rate.js";
 import { hostnameOf, isLoopbackName } from "./network.js";
@@ -345,11 +358,23 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     return schemaFingerprint(entityPrints(), operations);
   }
 
+  /** The app's manual, read fresh: an edit to it is what the next agent reads. */
+  function manual(): string | null {
+    if (!config.manualPath) return null;
+    try {
+      const text = readFileSync(config.manualPath, "utf8");
+      return text.trim() === "" ? null : text;
+    } catch {
+      return null;
+    }
+  }
+
   const describeDeps: DescribeDeps = {
     binding,
     operations,
     modules: config.modules,
     conventions,
+    manual,
   };
 
   /**
@@ -378,6 +403,7 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       const deps = { ...describeDeps, conventions: () => conventions(isLimited(req)) };
       return ok(buildRoot(deps, access, { all: req.query["all"] === "true" }));
     }
+    if (segments.length === 1 && segments[0] === MANUAL_PATH) return ok(buildManual(describeDeps, { all: req.query["all"] === "true" }));
 
     const [moduleName, entityName, recordId, relationName] = segments;
     const module = describeDeps.modules.find((m) => m.name === moduleName);
@@ -392,7 +418,12 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
 
     const defs = binding.entities();
     const def = defs[entityName];
-    if (!def) return err(404, "unknown_entity", `No such entity "${entityName}".`);
+    // Not an entity here: an operation of this module opens as its own level.
+    if ((!def || def.module !== moduleName) && recordId === undefined) {
+      const op = opByName.get(entityName);
+      if (op && op.module === moduleName) return ok(buildOperation(describeDeps, moduleName!, op, access));
+    }
+    if (!def) return err(404, "unknown_entity", `No entity or operation "${entityName}" in module "${moduleName}".`);
     if (def.module !== moduleName) {
       return err(404, "unknown_entity", `Entity "${entityName}" is in module "${def.module}", not "${moduleName}".`);
     }
@@ -455,6 +486,8 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
       dates: "Relative words (\"tomorrow\") are rejected by the app; resolve them to ISO 8601 client-side.",
       honesty:
         "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
+      many:
+        "Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.",
       ...(config.conventions ?? {}),
       // Last, so it is the order the app declares and publishes, whatever else
       // its conventions say.
@@ -1187,6 +1220,188 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     return { record: id, message: `"${decl.name}" is not available on this record: ${why}` };
   }
 
+  /**
+   * The calls one request makes: the arguments as given, or, when the operation
+   * does not declare its own `items` and the caller passed a list there, one set
+   * of arguments per item, each item over the call's other arguments. Any
+   * operation runs for many in one call this way, with no code of the app's.
+   */
+  function callsOf(decl: OperationDecl, args: Record<string, unknown>): Record<string, unknown>[] | A2AppReply | null {
+    if (Object.hasOwn(decl.params ?? {}, "items") || !Object.hasOwn(args, "items")) return null;
+    const list = args["items"];
+    const shared = Object.fromEntries(Object.entries(args).filter(([k]) => k !== "items"));
+    const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+    if (!Array.isArray(list) || list.length === 0 || !list.every(isObject)) {
+      return err(400, ERROR_CODES.INVALID_STRING, "`items` is a non-empty list of argument objects, one per call: [{...}, {...}].", {
+        field: "items",
+        expected: "a list of objects",
+      });
+    }
+    return list.map((item) => ({ ...shared, ...item }));
+  }
+
+  /** Every violation of every call, each naming its item; empty when all pass. */
+  function guardCalls(decl: OperationDecl, calls: Record<string, unknown>[], batch: boolean): A2AppReply | null {
+    const all: (Violation & { item?: number })[] = [];
+    calls.forEach((args, i) => {
+      for (const v of validate(paramFields(decl), args, { requireRequired: true })) all.push(batch ? { ...v, item: i } : v);
+    });
+    if (all.length === 0) return null;
+    const reply = guardEnvelope(all, now().toISOString());
+    if (batch) {
+      const body = reply.json as Record<string, unknown>;
+      body["item"] = all[0]!.item;
+      body["message"] = `Item ${all[0]!.item}: ${String(body["message"])}`;
+      body["violations"] = all.map((v) => ({ item: v.item, code: v.code, field: v.field, expected: v.expected, got: v.got }));
+    }
+    return reply;
+  }
+
+  /** An issued agent credential: its destructive calls wait for a person. A
+   *  person's own call (their session, the app's View, the admin credential the
+   *  host's tools use) is the person acting, and runs. */
+  function isAgent(ctx: CallContext): boolean {
+    if (ctx.credentialId === "ui" || ctx.credentialId === "session" || ctx.credentialId === "anonymous") return false;
+    return store.grantById(ctx.credentialId)?.admin !== true;
+  }
+
+  /** What the operation's preview says these calls would do, as the caller. */
+  async function previewOf(
+    decl: OperationDecl,
+    calls: Record<string, unknown>[],
+    batch: boolean,
+    ctx: CallContext,
+  ): Promise<Preview | null | A2AppReply> {
+    if (decl.preview === undefined || !binding.runOperation) return null;
+    // Read-only and run with the caller's own reach, so it shows what this
+    // caller's call would do. It takes no approval and is not audited.
+    const previewer = opByName.get(decl.preview)!;
+    const taken = previewer.params ?? {};
+    const results: unknown[] = [];
+    for (const args of calls) {
+      const previewArgs = Object.fromEntries(Object.entries(args).filter(([k]) => Object.hasOwn(taken, k)));
+      const refused = validate(paramFields(previewer), previewArgs, { requireRequired: true });
+      if (refused.length) return guardEnvelope(refused, now().toISOString());
+      try {
+        results.push(plainJson(await binding.runOperation(decl.preview, previewArgs, ctx)));
+      } catch (e) {
+        // What cannot be previewed is not run: the person would be approving blind.
+        if (e instanceof OperationError) return err(e.httpStatus, e.code, e.message, e.extra ?? {});
+        return err(500, "operation_failed", `The preview of "${decl.name}" threw: ${(e as Error).message}`);
+      }
+    }
+    return { operation: decl.preview, result: batch ? results : results[0] };
+  }
+
+  /** One call of the runner, as a reply: the result, or the refusal. */
+  async function runOne(name: string, args: Record<string, unknown>, ctx: CallContext): Promise<{ ok: true; result: unknown } | { ok: false; reply: A2AppReply }> {
+    try {
+      return { ok: true, result: await binding.runOperation!(name, args, ctx) };
+    } catch (e) {
+      if (e instanceof OperationError) return { ok: false, reply: err(e.httpStatus, e.code, e.message, e.extra ?? {}) };
+      return { ok: false, reply: err(500, "operation_failed", `Operation "${name}" threw: ${(e as Error).message}`) };
+    }
+  }
+
+  /**
+   * Run the calls in order, after every check has passed. One call answers its
+   * result; a batch answers every result in order, or stops at the first that
+   * fails and says which item and what ran before it.
+   */
+  async function runCalls(
+    decl: OperationDecl,
+    calls: Record<string, unknown>[],
+    batch: boolean,
+    ctx: CallContext,
+    idem: { scope: string; key: string } | null,
+  ): Promise<A2AppReply> {
+    const name = decl.name;
+    const results: unknown[] = [];
+    for (let i = 0; i < calls.length; i++) {
+      const ran = await runOne(name, calls[i]!, ctx);
+      if (!ran.ok) {
+        if (results.length > 0 && decl.readOnly !== true) markDataChanged();
+        const body = ran.reply.json as Record<string, unknown>;
+        writeAudit(ctx, `op:${name}`, null, "rejected", String(body["code"]));
+        if (!batch) return ran.reply;
+        return {
+          status: ran.reply.status,
+          json: { ...body, message: `Item ${i}: ${String(body["message"])}`, operation: name, item: i, results },
+        };
+      }
+      results.push(ran.result);
+    }
+    if (idem) store.idempotencyPut(idem.scope, idem.key, name);
+    // A declared read-only operation promises no side effects; everything else
+    // is assumed to have touched data, because the adapter cannot see into the
+    // binding to check. Erring towards "changed" costs an open tab one refetch;
+    // erring the other way leaves it silently stale, which is the bug.
+    if (decl.readOnly !== true) markDataChanged();
+    writeAudit(ctx, `op:${name}`, null, "ok");
+    return ok(batch ? { a2app: true, ok: true, operation: name, results } : { a2app: true, ok: true, operation: name, result: results[0] });
+  }
+
+  /** Where a person decides a request. */
+  function approvalUrl(req: A2AppRequest, id: string): string {
+    return `${publicOrigin(req)}${ACCOUNT_URL}#approval=${encodeURIComponent(id)}`;
+  }
+
+  /**
+   * A destructive call by an agent: collect what a person decided, or open (or
+   * find) the request they decide. Null when there is nothing to tell the agent
+   * yet and the call should be asked for, which never happens: every path ends
+   * in a reply.
+   */
+  async function viaApproval(
+    req: A2AppRequest,
+    decl: OperationDecl,
+    args: Record<string, unknown>,
+    calls: Record<string, unknown>[],
+    batch: boolean,
+    ctx: CallContext,
+  ): Promise<A2AppReply> {
+    const t = now().getTime();
+    pruneApprovals(store, t);
+    const call = callFingerprint(decl.name, args);
+    const open = openApproval(store, ctx, call);
+    if (open && open.status !== "pending" && open.status !== "changed") {
+      // The person decided: the outcome is the agent's, once.
+      store.putRow<ApprovalRow>("approvals", open.id, { ...open, collected: true });
+      const approval = approvalWire(open, approvalUrl(req, open.id));
+      if (open.status === "done") {
+        const body: Record<string, unknown> = { a2app: true, ok: true, operation: decl.name, approval };
+        if (batch) body["results"] = open.result;
+        else body["result"] = open.result;
+        return ok(body);
+      }
+      if (open.status === "declined") {
+        return err(403, ERROR_CODES.APPROVAL_DECLINED, `${open.decidedBy ?? "A person"} declined "${decl.name}". It did not run.`, {
+          operation: decl.name,
+          approval,
+        });
+      }
+      const failure = open.error ?? { status: 500, code: "operation_failed", message: `"${decl.name}" failed.` };
+      return err(failure.status, failure.code, failure.message, { ...(failure.extra ?? {}), operation: decl.name, approval });
+    }
+    if (open && open.status === "changed") store.putRow<ApprovalRow>("approvals", open.id, { ...open, collected: true });
+
+    let row = open && open.status === "pending" ? open : null;
+    if (row === null) {
+      const preview = await previewOf(decl, calls, batch, ctx);
+      if (preview !== null && "status" in preview && "json" in preview) return preview as A2AppReply;
+      row = askApproval(store, { operation: decl.name, args, call, ctx, preview: preview as Preview | null }, t);
+      writeAudit(ctx, `op:${decl.name}`, null, "rejected", ERROR_CODES.APPROVAL_REQUIRED);
+    }
+    const url = approvalUrl(req, row.id);
+    const wire = approvalWire(row, url);
+    const extra: Record<string, unknown> = {
+      operation: decl.name,
+      approval: { id: row.id, status: row.status, url, expiresAt: row.expiresAt },
+    };
+    for (const k of ["preview", "previewOperation", "previewOmitted"]) if (wire[k] !== undefined) extra[k] = wire[k];
+    return err(428, ERROR_CODES.APPROVAL_REQUIRED, approvalMessage(decl.name, url), extra);
+  }
+
   async function handleOperation(req: A2AppRequest, name: string): Promise<A2AppReply> {
     const limited = rateGate(req, "ops");
     if (limited) return limited;
@@ -1197,30 +1412,27 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     const ctx = authz.ctx;
     const args = (req.body ?? {}) as Record<string, unknown>;
 
-    // Guard the RAW args before anything acts on them, and before an approval
-    // key is minted: a human must never be asked to approve a call that cannot
-    // run. Every parameter is supplied fresh on each invocation — there is no
-    // partial-update case here — so a declared `required` is always enforced.
-    const argViolations = validate(paramFields(decl), args, { requireRequired: true });
-    if (argViolations.length) {
-      writeAudit(ctx, `op:${name}`, null, "rejected", argViolations[0]!.code);
-      return guardEnvelope(argViolations, now().toISOString());
+    const many = callsOf(decl, args);
+    if (many !== null && !Array.isArray(many)) return many;
+    const batch = many !== null;
+    const calls = many ?? [args];
+
+    // Guard every call before anything acts on any, and before a person is asked:
+    // nobody is asked to approve a call that cannot run. Every parameter is
+    // supplied fresh on each invocation, so a declared `required` is enforced.
+    const refused = guardCalls(decl, calls, batch);
+    if (refused) {
+      writeAudit(ctx, `op:${name}`, null, "rejected", String((refused.json as Record<string, unknown>)["code"]));
+      return refused;
     }
 
-    // Idempotency: a non-idempotent operation carrying an Idempotency-Key must not
-    // double-execute on a retry. A replayed key is a 409 (reject-duplicate), same
-    // as records. Namespaced under `op:<name>` so keys never collide with record
-    // keys. Checked before approval/run; the key is only recorded after a success,
-    // so a first call that 428s (approval) or throws leaves the retry free to run.
+    // Idempotency: a call carrying an Idempotency-Key must not run twice. A
+    // replayed key is a 409, namespaced under `op:<name>` so keys never collide
+    // with record keys, and recorded only after a success.
     const idemKey = req.headers["idempotency-key"];
-    const idemScope = `op:${name}`;
-    if (idemKey) {
-      const prior = store.idempotencyGet(idemScope, idemKey);
-      if (prior) {
-        return err(409, ERROR_CODES.DUPLICATE_REQUEST, "This idempotency key already ran this operation.", {
-          operation: name,
-        });
-      }
+    const idem = idemKey ? { scope: `op:${name}`, key: idemKey } : null;
+    if (idem && store.idempotencyGet(idem.scope, idem.key)) {
+      return err(409, ERROR_CODES.DUPLICATE_REQUEST, "This idempotency key already ran this operation.", { operation: name });
     }
 
     if (!binding.runOperation) {
@@ -1228,60 +1440,142 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     }
 
     // Whether it applies to its record now, as the record's screen says: a
-    // caller over any transport gets the one answer. After the replay check, so
-    // a repeated call that already ran is told that and not that it is blocked;
-    // before approval, so nobody is asked to approve what cannot run.
-    const blocked = await blockedHere(decl, args, ctx, req);
-    if (blocked) {
-      writeAudit(ctx, `op:${name}`, blocked.record, "rejected", ERROR_CODES.OPERATION_BLOCKED);
-      return err(409, ERROR_CODES.OPERATION_BLOCKED, blocked.message, { operation: name, record: blocked.record });
+    // caller over any transport gets the one answer, before anyone is asked.
+    for (let i = 0; i < calls.length; i++) {
+      const blocked = await blockedHere(decl, calls[i]!, ctx, req);
+      if (blocked) {
+        writeAudit(ctx, `op:${name}`, blocked.record, "rejected", ERROR_CODES.OPERATION_BLOCKED);
+        return err(409, ERROR_CODES.OPERATION_BLOCKED, batch ? `Item ${i}: ${blocked.message}` : blocked.message, {
+          operation: name,
+          record: blocked.record,
+          ...(batch ? { item: i } : {}),
+        });
+      }
     }
 
-    // Approval: a destructive op needs the key for this exact call, and for what
-    // the app says the call would do now.
-    if (decl.destructive) {
-      let preview: Preview | null = null;
-      if (decl.preview !== undefined) {
-        // Read-only and run with the caller's own reach, so it shows what this
-        // caller's call would do. It takes no approval and is not audited: it is
-        // part of asking.
-        const previewer = opByName.get(decl.preview)!;
-        const taken = previewer.params ?? {};
-        const previewArgs = Object.fromEntries(Object.entries(args).filter(([k]) => Object.hasOwn(taken, k)));
-        // Held to its own declaration, as a call of it is.
-        const refused = validate(paramFields(previewer), previewArgs, { requireRequired: true });
-        if (refused.length) return guardEnvelope(refused, now().toISOString());
-        try {
-          preview = { operation: decl.preview, result: plainJson(await binding.runOperation(decl.preview, previewArgs, ctx)) };
-        } catch (e) {
-          // What cannot be previewed is not run: the person would be approving blind.
-          if (e instanceof OperationError) return err(e.httpStatus, e.code, e.message, e.extra ?? {});
-          return err(500, "operation_failed", `The preview of "${name}" threw: ${(e as Error).message}`);
-        }
-      }
-      const presented = req.headers["x-a2app-approval"] ?? req.headers["x-lui-approval"];
-      const refusal = judgeApproval(store, { operation: name, args, ctx, presented, preview });
-      if (refusal) return err(428, ERROR_CODES.APPROVAL_REQUIRED, refusal.message, refusal.extra);
+    if (decl.destructive && isAgent(ctx)) return viaApproval(req, decl, args, calls, batch, ctx);
+    return runCalls(decl, calls, batch, ctx, idem);
+  }
+
+  /**
+   * Approval requests (spec/v0_2/approvals.md).
+   *
+   *   GET  /api/_a2app/approvals            a person: every request; an agent: its own
+   *   GET  /api/_a2app/approvals/{id}       one request
+   *   POST /api/_a2app/approvals/{id}       a person decides: {"approve": true|false}
+   *
+   * Approving runs the call as the agent that asked, with the arguments the
+   * person was shown, after the checks it would have met then: the agent's
+   * credential still good, the arguments still valid, the record still open to
+   * it, and the preview still what the person saw.
+   */
+  async function handleApprovals(req: A2AppRequest, rest: string[]): Promise<A2AppReply> {
+    pruneApprovals(store, now().getTime());
+    const caller = resolve(req, { isWrite: req.method !== "GET" });
+    if ("reply" in caller) return caller.reply;
+    const agent = caller.grant !== null && caller.grant.admin !== true;
+    if (caller.ctx.credentialId === "anonymous") {
+      return unauthenticated(req, "Approvals are decided by a person, signed in to the app.");
+    }
+    const owner = !agent && caller.ctx.role === "owner";
+    const sees = (row: ApprovalRow): boolean =>
+      agent ? row.credentialId === caller.ctx.credentialId : owner || row.principal === caller.ctx.principal;
+
+    if (rest.length === 0) {
+      if (req.method !== "GET") return err(405, "method_not_allowed", "GET lists approval requests.");
+      const status = req.query["status"];
+      const rows = store
+        .rows<ApprovalRow>("approvals")
+        .map(([, row]) => row)
+        .filter((row) => sees(row) && (status === undefined || row.status === status))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return ok({ a2app: true, approvals: rows.map((row) => approvalWire(row, approvalUrl(req, row.id))) });
     }
 
-    try {
-      const result = await binding.runOperation(name, args, ctx);
-      if (idemKey) store.idempotencyPut(idemScope, idemKey, name);
-      // A declared read-only operation promises no side effects; everything else
-      // is assumed to have touched data, because the adapter cannot see into the
-      // binding to check. Erring towards "changed" costs an open tab one refetch;
-      // erring the other way leaves it silently stale, which is the bug.
-      if (decl.readOnly !== true) markDataChanged();
-      writeAudit(ctx, `op:${name}`, null, "ok");
-      return ok({ a2app: true, ok: true, operation: name, result });
-    } catch (e) {
-      if (e instanceof OperationError) {
-        writeAudit(ctx, `op:${name}`, null, "rejected", e.code);
-        return err(e.httpStatus, e.code, e.message, e.extra ?? {});
-      }
-      writeAudit(ctx, `op:${name}`, null, "rejected", "operation_failed");
-      return err(500, "operation_failed", `Operation "${name}" threw: ${(e as Error).message}`);
+    const id = rest[0]!;
+    const row = store.row<ApprovalRow>("approvals", id);
+    if (rest.length > 1 || !row || !sees(row)) {
+      return err(404, ERROR_CODES.APPROVAL_NOT_FOUND, `No approval request "${id}".`);
     }
+    if (req.method === "GET") return ok({ a2app: true, approval: approvalWire(row, approvalUrl(req, row.id)) });
+    if (req.method !== "POST") return err(405, "method_not_allowed", "GET reads a request; POST decides it.");
+
+    if (agent) {
+      return err(403, "not_a_person", "A person decides an approval request, on the app's account page. An agent's credential cannot.", {
+        url: approvalUrl(req, row.id),
+      });
+    }
+    if (row.status !== "pending") {
+      return err(409, ERROR_CODES.APPROVAL_DECIDED, `This request was decided already: ${row.status}.`, {
+        approval: approvalWire(row, approvalUrl(req, row.id)),
+      });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof body["approve"] !== "boolean") {
+      return err(400, "usage", 'Decide with {"approve": true} or {"approve": false}.');
+    }
+    const by = principalInfo(caller.ctx.principal)?.name ?? caller.ctx.principal;
+    const decided = { ...row, decidedAt: now().toISOString(), decidedBy: by };
+    const finish = (next: ApprovalRow): A2AppReply => {
+      store.putRow<ApprovalRow>("approvals", next.id, next);
+      return ok({ a2app: true, approval: approvalWire(next, approvalUrl(req, next.id)) });
+    };
+    const failed = (reply: A2AppReply): A2AppReply => {
+      const j = reply.json as Record<string, unknown>;
+      const { a2app, ok: okFlag, code, message, ...extra } = j;
+      void a2app;
+      void okFlag;
+      return finish({
+        ...decided,
+        status: "failed",
+        error: { status: reply.status, code: String(code), message: String(message), extra },
+      });
+    };
+
+    if (body["approve"] === false) {
+      writeAudit(caller.ctx, `approval:${row.operation}`, row.id, "rejected", ERROR_CODES.APPROVAL_DECLINED);
+      return finish({ ...decided, status: "declined" });
+    }
+
+    // The call runs as the agent that asked, with what it holds now.
+    const grant = store.grantById(row.credentialId);
+    const t = now().getTime();
+    if (!grant || grant.revokedAt !== null || (grant.expiresAt !== null && Date.parse(grant.expiresAt) <= t)) {
+      return failed(err(401, "credential_revoked", "The agent's credential ended before the approval: nothing ran. The agent can ask again."));
+    }
+    const info = principalInfo(row.principal);
+    const allowed = permissions(info);
+    if (!info || !allowed || !intersect(expandScopes(grant.scopes), allowed).has(`op:${row.operation}`)) {
+      return failed(err(403, ERROR_CODES.INSUFFICIENT_SCOPE, `The agent no longer holds op:${row.operation}: nothing ran.`));
+    }
+    const decl = opByName.get(row.operation);
+    if (!decl || !binding.runOperation) {
+      return failed(err(404, "unknown_operation", `The app no longer has "${row.operation}": nothing ran.`));
+    }
+    const ctx: CallContext = { credentialId: row.credentialId, agentName: row.agentName, principal: row.principal, role: info.role };
+    const many = callsOf(decl, row.args);
+    if (many !== null && !Array.isArray(many)) return failed(many);
+    const batch = many !== null;
+    const calls = many ?? [row.args];
+    const refused = guardCalls(decl, calls, batch);
+    if (refused) return failed(refused);
+    for (let i = 0; i < calls.length; i++) {
+      const blocked = await blockedHere(decl, calls[i]!, ctx, req);
+      if (blocked) return failed(err(409, ERROR_CODES.OPERATION_BLOCKED, blocked.message, { record: blocked.record }));
+    }
+    if (row.preview !== null) {
+      const now2 = await previewOf(decl, calls, batch, ctx);
+      if (now2 !== null && "status" in now2 && "json" in now2) return failed(now2 as A2AppReply);
+      if (canonicalize((now2 as Preview).result) !== canonicalize(row.preview.result)) {
+        writeAudit(caller.ctx, `approval:${row.operation}`, row.id, "rejected", ERROR_CODES.APPROVAL_CHANGED);
+        return finish({ ...decided, status: "changed", preview: now2 as Preview });
+      }
+    }
+    const reply = await runCalls(decl, calls, batch, ctx, null);
+    writeAudit(caller.ctx, `approval:${row.operation}`, row.id, reply.status < 300 ? "ok" : "rejected");
+    if (reply.status >= 300) return failed(reply);
+    const j = reply.json as Record<string, unknown>;
+    return finish({ ...decided, status: "done", result: batch ? j["results"] : j["result"] });
   }
 
   /* ------------------------------------------------------- tasks / events */
@@ -1562,7 +1856,15 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
         // read on a single-user app was never scope-checked, so it reports the
         // reach `accessFor` renders on describe — one source, so the two cannot
         // disagree.
-        scopes: caller.held === "anonymous" ? [...reachAsScopes(accessFor(req))].sort() : [...caller.held].sort(),
+        // Everything the app declares is written `*`: listing each would be one
+        // line per operation, read by an agent that only needs to know it has
+        // them all. A narrower reach is listed in full, since what is missing
+        // is the point.
+        scopes: (() => {
+          const reach = caller.held === "anonymous" ? reachAsScopes(accessFor(req)) : caller.held;
+          const everything = [...allScopes()].every((s) => reach.has(s));
+          return everything ? ["*"] : [...reach].sort();
+        })(),
         limited: isLimited(req),
       });
     }
@@ -1583,6 +1885,12 @@ export function createA2App(binding: Binding, config: A2AppConfig): A2App {
     if (accountPath) {
       if (!multiUser) return err(404, "not_multi_user", "This app has no accounts: its authMode is none.");
       return (await accountRoutes(req, path))!;
+    }
+    if (path === "/api/_a2app/approvals" || path.startsWith("/api/_a2app/approvals/")) {
+      const limitedHere = rateGate(req, "ops");
+      if (limitedHere) return limitedHere;
+      const rest = path === "/api/_a2app/approvals" ? [] : path.slice("/api/_a2app/approvals/".length).split("/").map(decodeURIComponent);
+      return handleApprovals(req, rest);
     }
     if (path === "/api/_a2app/context") {
       const authz = authorize(req, { scope: null, isWrite: false });

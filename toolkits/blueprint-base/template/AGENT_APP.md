@@ -14,20 +14,8 @@ exactly one, and describe's root screen lists them. Declare them in
 - **core** — this app's first area. Rename it as the app takes shape; split a
   module once its screen would exceed the 2,000-character describe budget.
 
-## Entities
-None yet. Add each entity to your Model, then expose it through the adapter's
-`describe` so an agent sees it (fields mapped to protocol types).
-
-## Operations
-None yet. Declare each operation in `operations.json` (`name`, `destructive`, and
-optionally `readOnly` / `idempotent`) and implement it behind the adapter.
-
 ## Conventions
 - The A2App adapter is the ONLY agent surface. Never make the agent drive the UI to
  operate the app.
 - Migrations are additive; never drop a collection that holds data.
 - Credentials are runtime-only; never commit them.
-
-## Checklist
-Build and evolve tasks live in `reference/tasks.md` - one home. This section
-points there.

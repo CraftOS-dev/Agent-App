@@ -347,10 +347,10 @@ function recordKeyScope(method, collection, id) {
 }
 
 /* ---------------- canonical JSON (RFC 8785) ----------------
- * Parity oracle: adapters/adapter-core/src/canon.ts. The approval key and the
+ * Parity oracle: adapters/adapter-core/src/canon.ts. A call's fingerprint and the
  * task dedup key are hashes of this text, so two adapters that canonicalize the
- * same call identically mint the same key. Hashing needs the runtime (PocketBase
- * `$security.sha256`, Node `crypto`), so this layer stops at the text. */
+ * same call identically compute the same hash. Hashing needs the runtime
+ * (PocketBase `$security.sha256`, Node `crypto`), so this layer stops at the text. */
 
 function canonicalize(v) {
   if (v === null || v === undefined) return "null";
@@ -387,67 +387,168 @@ function canonicalString(s) {
   return out + '"';
 }
 
-/** What a destructive call's approval key is the hash of: this exact operation
- *  with these exact arguments, and, for one with a preview, what the app said
- *  the call would do (`preview`: a `{ result }`, or null when it has none). */
-function approvalText(operation, args, preview) {
-  var call = { operation: operation, args: args === null || args === undefined ? {} : args };
-  if (preview) call.preview = preview.result;
-  return canonicalize(call);
+/** What a call's fingerprint is the SHA-256 of: this exact operation with these
+ *  exact arguments (adapter-core `callFingerprint`). An approval request is found
+ *  by it, so the same call from the same caller finds the request it opened. It
+ *  is never a credential: a person's decision is what runs the call. */
+function callText(operation, args) {
+  return canonicalize({ operation: operation, args: args === null || args === undefined ? {} : args });
 }
 
-/* ---------------- approvals and previews (spec/v0_2/approvals.md) ----------------
- * Parity oracle: adapters/adapter-core/src/approval.ts, adapters/rules/src/preview.ts.
- * The keys' table and the hash need the runtime; what a key means, what a
- * refusal says and what of a preview is shown are decided here. */
+/* ---------------- a person's approval (spec/v0_2/approvals.md) ----------------
+ * Parity oracle: adapters/adapter-core/src/approval.ts and `viaApproval` /
+ * `handleApprovals` in adapters/adapter-core/src/server.ts. An agent's call to a
+ * destructive operation opens a request; a person decides it; approving runs the
+ * call as the agent that asked; the agent's same call collects the outcome once.
+ * The table and the hash need the runtime; what a request is, how it is found,
+ * when it goes, and what is said about it are decided here. */
 
-/** Why a destructive call was not run, as said to its caller. */
-var APPROVAL_MESSAGES = {
-  asked: function (operation, preview) {
-    return 'Operation "' + operation + '" is destructive and requires approval.' + (preview ? " What it would do is in `preview`." : "");
-  },
-  changed: function () {
-    return "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.";
-  },
-  spent: function () {
-    return "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.";
-  },
-  mismatch: function () {
-    return "Approval key does not match this exact call. Nothing was run: ask again.";
-  },
-};
+/** How long a person has to decide. */
+var APPROVAL_PENDING_MS = 24 * 60 * 60 * 1000;
+/** How long a decided request waits for the agent to collect it. */
+var APPROVAL_KEPT_MS = 24 * 60 * 60 * 1000;
 
-/** Why a call is not run, or null to run it. `presented` is the key it came with
- *  ("" for none), `key` the one that would run it now, and `held` whether the
- *  presented one was this caller's, for this call, and still good. */
-function approvalReason(presented, key, held) {
-  if (presented === "") return "asked";
-  if (held) return presented === key ? null : "changed";
-  return presented === key ? "spent" : "mismatch";
+/** A new request for this call, as this caller. `input` is { id, operation, args,
+ *  call, ctx, preview }, `preview` being `{ operation, result }` or null. */
+function newApproval(input, nowMs) {
+  var ctx = input.ctx;
+  return {
+    id: input.id,
+    operation: input.operation,
+    args: input.args,
+    call: input.call,
+    credentialId: ctx.credentialId,
+    principal: ctx.principal,
+    agentName: ctx.agentName === undefined ? null : ctx.agentName,
+    role: ctx.role,
+    preview: input.preview,
+    status: "pending",
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + APPROVAL_PENDING_MS).toISOString(),
+    decidedAt: null,
+    decidedBy: null,
+    collected: false,
+  };
 }
 
-/** The name an issued key is kept under. It is the caller's that asked, for this
- *  call (`call`: the hash of it without a preview): another caller's key, or the
- *  same caller's key for another call, is not in the table under this name. */
-function approvalEntry(ctx, call, key) {
-  return ctx.credentialId + "|" + ctx.principal + "|" + call + "|" + key;
+/** Whether nobody can use a request any more: undecided past its time, or
+ *  decided and kept long enough for the agent to collect it. */
+function approvalGone(row, nowMs) {
+  if (row.status === "pending") return Date.parse(row.expiresAt) <= nowMs;
+  return row.collected === true || Date.parse(row.decidedAt || row.createdAt) + APPROVAL_KEPT_MS <= nowMs;
 }
 
-/** What a 428 carries: the key that works, why the call did not run, and the
- *  preview (`{ operation, result }`, or null) cut to the budget. */
-function approvalRefusal(operation, reason, key, preview) {
-  var extra = { approvalKey: key, reason: reason };
-  if (preview) {
-    var fitted = fitPreview(preview.result, DESCRIBE_BUDGET_CHARS);
-    extra.preview = fitted.preview;
-    extra.previewOperation = preview.operation;
-    if (fitted.omitted > 0) extra.previewOmitted = fitted.omitted;
+/** This caller's request for this call that the agent has not collected yet. */
+function openApproval(rows, ctx, call) {
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (row.collected || row.call !== call) continue;
+    if (row.credentialId === ctx.credentialId && row.principal === ctx.principal) return row;
   }
-  return { message: APPROVAL_MESSAGES[reason](operation, !!preview), extra: extra };
+  return null;
 }
 
-/** A preview's answer with anything JSON does not carry removed, so the key is
- *  computed over what a caller is shown. */
+/** A request as the wire shows it. `url` is where a person decides it. The
+ *  arguments and the preview are what the person is shown; the result and the
+ *  error are there once it ran. */
+function approvalWire(row, url) {
+  var out = {
+    id: row.id,
+    status: row.status,
+    url: url,
+    operation: row.operation,
+    args: row.args,
+    agentName: row.agentName,
+    principal: row.principal,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+  };
+  if (row.preview !== null && row.preview !== undefined) {
+    var fitted = fitPreview(row.preview.result, DESCRIBE_BUDGET_CHARS);
+    out.preview = fitted.preview;
+    out.previewOperation = row.preview.operation;
+    if (fitted.omitted > 0) out.previewOmitted = fitted.omitted;
+  }
+  if (row.decidedAt !== null && row.decidedAt !== undefined) out.decidedAt = row.decidedAt;
+  if (row.decidedBy !== null && row.decidedBy !== undefined) out.decidedBy = row.decidedBy;
+  if (row.status === "done") out.result = row.result === undefined ? null : row.result;
+  if (row.error !== undefined) out.error = row.error;
+  return out;
+}
+
+/** What an agent is told when its call waits for a person. */
+function approvalMessage(operation, url) {
+  return (
+    '"' + operation + "\" needs a person's approval before it runs. " +
+    "Send the person this link to approve it: " + url + " " +
+    "Once they approve, it runs: make the same call again to get its result."
+  );
+}
+
+/* ---------------- many in one call ----------------
+ * Parity oracle: `callsOf`, `guardCalls` and `runCalls` in
+ * adapters/adapter-core/src/server.ts. */
+
+/** The calls one request makes: `{ calls, batch }`, or `{ refusal }`. An
+ *  operation that does not declare its own `items` takes a list there and runs
+ *  once per item, each item over the call's other arguments. */
+function callsOf(params, args) {
+  var has = Object.prototype.hasOwnProperty;
+  if (has.call(params || {}, "items") || !has.call(args, "items")) return { calls: [args], batch: false };
+  var list = args.items;
+  var fits = Array.isArray(list) && list.length > 0;
+  for (var i = 0; fits && i < list.length; i++) fits = list[i] !== null && typeof list[i] === "object" && !Array.isArray(list[i]);
+  if (!fits) {
+    return {
+      refusal: {
+        status: 400,
+        code: "invalid_string",
+        message: "`items` is a non-empty list of argument objects, one per call: [{...}, {...}].",
+        extra: { field: "items", expected: "a list of objects" },
+      },
+    };
+  }
+  var shared = {};
+  for (var k in args) if (has.call(args, k) && k !== "items") shared[k] = args[k];
+  var calls = [];
+  for (var j = 0; j < list.length; j++) {
+    var one = {};
+    for (var s in shared) one[s] = shared[s];
+    for (var m in list[j]) if (has.call(list[j], m)) one[m] = list[j][m];
+    calls.push(one);
+  }
+  return { calls: calls, batch: true };
+}
+
+/** Every violation of every call, each naming its item in a batch: the 400 body,
+ *  or null when every call passes. Nothing runs, and nobody is asked, until all
+ *  of them pass. */
+function guardCalls(params, calls, batch, serverNow) {
+  var all = [];
+  for (var i = 0; i < calls.length; i++) {
+    var found = validateArgs(params || {}, calls[i]);
+    for (var j = 0; j < found.length; j++) {
+      if (batch) found[j].item = i;
+      all.push(found[j]);
+    }
+  }
+  if (all.length === 0) return null;
+  var first = all[0];
+  var body = {
+    a2app: true, ok: false, code: first.code, field: first.field, expected: first.expected, got: first.got,
+    message: describeViolation(first, serverNow),
+    violations: all.map(function (v) { return { code: v.code, field: v.field, expected: v.expected, got: v.got }; }),
+  };
+  if (batch) {
+    body.item = first.item;
+    body.message = "Item " + first.item + ": " + body.message;
+    body.violations = all.map(function (v) { return { item: v.item, code: v.code, field: v.field, expected: v.expected, got: v.got }; });
+  }
+  return body;
+}
+
+/** A preview's answer with anything JSON does not carry removed, so it compares
+ *  as what a caller is shown. */
 function plainJson(value) {
   return value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
@@ -462,7 +563,7 @@ function previewArgs(target, args) {
 }
 
 /** The size of one describe level, and of what is shown of a preview. */
-var DESCRIBE_BUDGET_CHARS = 2000;
+var DESCRIBE_BUDGET_CHARS = 5000;
 
 function jsonSize(v) {
   var text = JSON.stringify(v);
@@ -552,6 +653,192 @@ function declaredParams(o) {
   return o.params !== null && typeof o.params === "object" ? o.params : {};
 }
 
+/* ---------------- what an agent reads before it acts (A2APP-SPEC 3) ----------------
+ * Parity oracle: `buildModule`, `buildOperation`, `buildManual` and `notInGrant`
+ * in adapters/adapter-core/src/describe.ts, `signatureOf` and `MANUAL_PATH` in
+ * adapters/rules. The levels are built here from plain values, so the self-test
+ * holds them; the adapter reads the app and the caller and hands them over. */
+
+/** The describe path of the app's manual. No module may have this name. */
+var MANUAL_PATH = "manual";
+/** The most of the manual one answer holds, in characters. */
+var MANUAL_BUDGET_CHARS = 12000;
+
+/** An operation's parameters in the form a caller writes them: `--name <type>`
+ *  when required, `[--name <type>]` when not, in declared order. An enum shows
+ *  its values, a ref the entity its id names. */
+function signatureOf(params) {
+  var p = params || {};
+  return Object.keys(p)
+    .map(function (name) {
+      var d = p[name] || {};
+      var type = d.type;
+      if (d.values && d.values.length > 0) type = d.values.join("|");
+      else if (d.entity && (d.type === "ref" || d.type === "list<ref>")) type = d.type + ":" + d.entity;
+      return d.required === true ? "--" + name + " <" + type + ">" : "[--" + name + " <" + type + ">]";
+    })
+    .join(" ");
+}
+
+/** Why a caller cannot run an operation it can see. It stays on its screen with
+ *  this reason: a hidden operation cannot be told from one the app lacks. */
+function notInGrant(name) {
+  return "not in your grant (op:" + name + "): ask the person for it";
+}
+
+function levelSize(level) {
+  return JSON.stringify(level).length;
+}
+
+/** Trim a list from the end until the level fits, reporting what was dropped. */
+function fitList(build, items, budget) {
+  var whole = build(items.slice(), 0);
+  if (levelSize(whole) <= budget) return whole;
+  var lo = 0;
+  var hi = items.length;
+  while (lo < hi) {
+    var mid = Math.ceil((lo + hi) / 2);
+    if (levelSize(build(items.slice(0, mid), items.length - mid)) <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return build(items.slice(0, lo), items.length - lo);
+}
+
+function withoutSummary(rows) {
+  return rows.map(function (row) {
+    var out = {};
+    for (var k in row) if (k !== "summary") out[k] = row[k];
+    return out;
+  });
+}
+
+/**
+ * A module's contents: its entities by name, and its own operations as the line
+ * that calls each. `module` is { name, summary? }, `entities` [{ name, summary? }],
+ * `operations` the module's operations that belong to no entity, `canRun(o)`
+ * whether the caller holds `op:<name>`. Detail goes before existence when it would
+ * overflow: operation summaries, then every summary, then trailing operations and
+ * entities, counted in `truncated`. `?all=true` is names only, never cut.
+ */
+function moduleLevel(module, entities, operations, canRun, all, budget) {
+  var limit = budget === undefined ? DESCRIBE_BUDGET_CHARS : budget;
+  var owned = entities.map(function (e) {
+    var row = { name: e.name };
+    if (e.summary) row.summary = e.summary;
+    return row;
+  });
+  var ops = operations.map(function (o) {
+    var row = { name: o.name };
+    if (o.description) row.summary = o.description;
+    row.destructive = o.destructive === true;
+    if (o.readOnly) row.readOnly = true;
+    row.signature = signatureOf(o.params);
+    if (!canRun(o)) row.blocked = notInGrant(o.name);
+    return row;
+  });
+  var next = [];
+  if (owned.length > 0) next.push("describe/" + module.name + "/{entity}");
+  if (ops.length > 0) next.push("describe/" + module.name + "/{operation}");
+  function build(entityRows, opRows, truncated) {
+    var level = {
+      level: "module",
+      path: module.name,
+      entities: entityRows,
+      operations: opRows,
+      next: truncated > 0 ? next.concat(["describe/" + module.name + "?all=true"]) : next,
+    };
+    if (module.summary) level.summary = module.summary;
+    if (truncated > 0) level.truncated = truncated;
+    return level;
+  }
+  if (all) {
+    return build(
+      owned.map(function (e) { return { name: e.name }; }),
+      ops.map(function (o) { return { name: o.name, destructive: o.destructive }; }),
+      0
+    );
+  }
+  var fits = function (level) { return levelSize(level) <= limit; };
+  var whole = build(owned, ops, 0);
+  if (fits(whole)) return whole;
+  var opsBare = withoutSummary(ops);
+  var withoutOpSummaries = build(owned, opsBare, 0);
+  if (fits(withoutOpSummaries)) return withoutOpSummaries;
+  var entitiesBare = withoutSummary(owned);
+  var bare = build(entitiesBare, opsBare, 0);
+  if (fits(bare)) return bare;
+  // Still too wide: trailing operations go, then trailing entities. The order
+  // the app declared decides what stays.
+  var withEveryEntity = fitList(function (kept, cut) { return build(entitiesBare, kept, cut); }, opsBare, limit);
+  if (fits(withEveryEntity) && withEveryEntity.operations.length > 0) return withEveryEntity;
+  return fitList(function (kept, cut) { return build(kept, [], cut + opsBare.length); }, entitiesBare, limit);
+}
+
+/**
+ * One operation in full, at `describe/{module}/{operation}`: what it does, and
+ * each parameter with its description, values and target. `blocked` is the
+ * not-in-grant reason, or null. Over the budget, parameter descriptions go
+ * first, then the operation's own words are cut to what fits.
+ */
+function operationLevel(module, o, blocked, budget) {
+  var limit = budget === undefined ? DESCRIBE_BUDGET_CHARS : budget;
+  var call = o.entity ? "describe/" + module + "/" + o.entity + "/{id}" : module + " " + o.name;
+  function build(params, description) {
+    var level = { level: "operation", path: module + "/" + o.name, name: o.name };
+    if (description) level.description = description;
+    level.destructive = o.destructive === true;
+    if (o.readOnly) level.readOnly = true;
+    if (o.idempotent) level.idempotent = true;
+    if (o.entity) level.entity = o.entity;
+    if (o.appliesWhen) level.appliesWhen = o.appliesWhen;
+    if (o.preview) level.preview = o.preview;
+    level.params = params;
+    level.signature = signatureOf(o.params);
+    if (blocked !== null && blocked !== undefined) level.blocked = blocked;
+    level.next = [call, "describe/" + module];
+    return level;
+  }
+  var whole = build(o.params || {}, o.description);
+  if (levelSize(whole) <= limit) return whole;
+  var bareParams = {};
+  var declared = o.params || {};
+  for (var name in declared) {
+    if (!Object.prototype.hasOwnProperty.call(declared, name)) continue;
+    var rest = {};
+    for (var k in declared[name] || {}) if (k !== "description") rest[k] = declared[name][k];
+    bareParams[name] = rest;
+  }
+  var shorter = build(bareParams, o.description);
+  if (levelSize(shorter) <= limit || !o.description) return shorter;
+  var room = Math.max(0, o.description.length - (levelSize(shorter) - limit) - 1);
+  return build(bareParams, o.description.slice(0, room) + "…");
+}
+
+/**
+ * The app's manual, its `AGENT_APP.md` (`whole`: the text, or null when it has
+ * none). Longer than MANUAL_BUDGET_CHARS, it is cut at the last section heading
+ * that fits, the rest counted in `truncated` (characters); `all` returns it whole.
+ */
+function manualLevel(app, whole, all) {
+  var text = whole;
+  var truncated = 0;
+  if (whole !== null && all !== true && whole.length > MANUAL_BUDGET_CHARS) {
+    var head = whole.slice(0, MANUAL_BUDGET_CHARS);
+    var section = head.lastIndexOf("\n## ");
+    text = (section > 0 ? head.slice(0, section) : head).replace(/\s+$/, "");
+    truncated = whole.length - text.length;
+  }
+  var level = {
+    level: "manual",
+    app: app,
+    chars: whole === null ? 0 : whole.length,
+    text: text,
+    next: truncated > 0 ? ["describe/" + MANUAL_PATH + "?all=true", "describe"] : ["describe"],
+  };
+  if (truncated > 0) level.truncated = truncated;
+  return level;
+}
+
 /* ---------------- transports (spec/v0_2/transports.md) ----------------
  * Parity oracle: adapters/rules/src/transports.ts. A declaration names KINDS,
  * never addresses: every transport is reached at the app's own origin. */
@@ -583,6 +870,12 @@ function appPartProblems(manifest, operations) {
   var problems = previewProblems(operations).map(function (p) { return "operation " + p; });
   var unusable = manifest && manifest.transports !== undefined ? transportsProblem(manifest.transports) : null;
   if (unusable !== null) problems.push(unusable);
+  var modules = (manifest && Array.isArray(manifest.modules)) ? manifest.modules : [];
+  for (var i = 0; i < modules.length; i++) {
+    if (modules[i] && modules[i].name === MANUAL_PATH) {
+      problems.push('a module may not be named "' + MANUAL_PATH + '": describe/' + MANUAL_PATH + " is the app's manual");
+    }
+  }
   return problems;
 }
 
@@ -611,7 +904,6 @@ var QUEUE = {
   EVENTS_POLL_AFTER_MS: 3000,
   /** The event log is a ring; `seq` stays monotonic so cursors survive a prune. */
   EVENT_RETENTION: 5000,
-  APPROVAL_TTL_MS: 10 * 60 * 1000,
 };
 
 var TERMINAL = ["completed", "failed", "canceled"];
@@ -1177,7 +1469,7 @@ function ownedByProblems(entities, ownedBy) {
   return problems;
 }
 
-module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, recordKeyScope: recordKeyScope, canonicalize: canonicalize, approvalText: approvalText, approvalReason: approvalReason, approvalEntry: approvalEntry, approvalRefusal: approvalRefusal, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
+module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, recordKeyScope: recordKeyScope, canonicalize: canonicalize, callText: callText, APPROVAL_PENDING_MS: APPROVAL_PENDING_MS, APPROVAL_KEPT_MS: APPROVAL_KEPT_MS, newApproval: newApproval, approvalGone: approvalGone, openApproval: openApproval, approvalWire: approvalWire, approvalMessage: approvalMessage, callsOf: callsOf, guardCalls: guardCalls, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, MANUAL_PATH: MANUAL_PATH, MANUAL_BUDGET_CHARS: MANUAL_BUDGET_CHARS, signatureOf: signatureOf, notInGrant: notInGrant, levelSize: levelSize, moduleLevel: moduleLevel, operationLevel: operationLevel, manualLevel: manualLevel, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
 
 /* -------- gate self-test: `node _a2app_rules.js --selftest` -------- */
 if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--selftest") !== -1) {
@@ -1253,39 +1545,118 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   var scopes = [recordKeyScope("POST", "tasks", undefined), recordKeyScope("PATCH", "tasks", "t1"), recordKeyScope("PATCH", "tasks", undefined), recordKeyScope("POST", "tasks", "t1"), recordKeyScope("DELETE", "tasks", "t1")];
   if (JSON.stringify(scopes) !== '["tasks","tasks#t1",null,null,null]') failures.push("a record key's scope: " + JSON.stringify(scopes));
 
-  // Canonical JSON and the keys hashed from it must match adapter-core byte for
-  // byte, or "approve this exact call" stops being portable between stacks.
+  // Canonical JSON and the fingerprint hashed from it must match adapter-core
+  // byte for byte, or "this exact call" means something else on each stack.
   // Expected values computed with adapters/adapter-core/src/canon.ts.
   var canon = canonicalize({ b: [1, 'x\n"', null, true], a: { z: 1.5, y: "é" } });
   if (canon !== '{"a":{"y":"é","z":1.5},"b":[1,"x\\n\\"",null,true]}') failures.push("canonical JSON: " + canon);
   var sha = function (text) { return require("crypto").createHash("sha256").update(text, "utf8").digest("hex"); };
-  if (sha(approvalText("clear-done", {})) !== "7d745c845ebc004f343ea667d5b6e711ae3a8b842858cb0e79e4d3026519c00c") {
-    failures.push("approval key differs from adapter-core (no args)");
+  if (sha(callText("clear-done", {})) !== "7d745c845ebc004f343ea667d5b6e711ae3a8b842858cb0e79e4d3026519c00c") {
+    failures.push("a call's fingerprint differs from adapter-core (no args)");
   }
-  if (sha(approvalText("complete-task", { task: "abc123" })) !== "8e779421bc9b0823c1c9e8f86228561e8091531fa830e5950985a7964f1fe223") {
-    failures.push("approval key differs from adapter-core (with args)");
+  if (sha(callText("complete-task", { task: "abc123" })) !== "8e779421bc9b0823c1c9e8f86228561e8091531fa830e5950985a7964f1fe223") {
+    failures.push("a call's fingerprint differs from adapter-core (with args)");
   }
-  if (sha(approvalText("clear-done", {}, { result: { tasks: [{ title: "A", id: "a" }] } })) !== sha('{"args":{},"operation":"clear-done","preview":{"tasks":[{"id":"a","title":"A"}]}}')) {
-    failures.push("an approval key covers the whole preview");
-  }
-  if (approvalText("clear-done", {}, { result: null }) === approvalText("clear-done", {}, null)) failures.push("a preview that answers nothing is still a preview");
+  if (callText("clear-done", undefined) !== callText("clear-done", {})) failures.push("no arguments are empty arguments");
 
-  // Approvals: what a key means, and what a refusal says (adapter-core vectors).
-  var reasons = [approvalReason("", "k", false), approvalReason("k", "k", true), approvalReason("old", "k", true), approvalReason("k", "k", false), approvalReason("x", "k", false)];
-  if (JSON.stringify(reasons) !== '["asked",null,"changed","spent","mismatch"]') failures.push("approval reasons: " + JSON.stringify(reasons));
-  var asks = { credentialId: "c1", principal: "owner" };
-  var entries = [approvalEntry(asks, "call", "k"), approvalEntry(Object.assign({}, asks, { credentialId: "c2" }), "call", "k"), approvalEntry(Object.assign({}, asks, { principal: "usr_1" }), "call", "k"), approvalEntry(asks, "other", "k")];
-  if (entries.some(function (x, i) { return entries.indexOf(x) !== i; })) failures.push("a key is its caller's, for its call");
-  var plainAsk = approvalRefusal("wipe", "asked", "k", null);
-  if (JSON.stringify(plainAsk) !== '{"message":"Operation \\"wipe\\" is destructive and requires approval.","extra":{"approvalKey":"k","reason":"asked"}}') failures.push("a 428 without a preview: " + JSON.stringify(plainAsk));
-  var shown = approvalRefusal("wipe", "asked", "k", { operation: "list", result: { tasks: [] } });
-  if (shown.message.indexOf("`preview`") === -1 || JSON.stringify(shown.extra) !== '{"approvalKey":"k","reason":"asked","preview":{"tasks":[]},"previewOperation":"list"}') failures.push("a 428 with a preview: " + JSON.stringify(shown));
+  // Approvals: a request, how it is found, when it goes, and what is said.
+  var asker = { credentialId: "cred_1", agentName: "helper", principal: "owner", role: "owner" };
+  var t0ms = Date.parse("2026-12-13T10:00:00.000Z");
+  var asked0 = newApproval({ id: "apr_1", operation: "wipe", args: { why: "x" }, call: "c1", ctx: asker, preview: null }, t0ms);
+  if (asked0.status !== "pending" || asked0.expiresAt !== "2026-12-14T10:00:00.000Z" || asked0.collected !== false || asked0.decidedAt !== null) failures.push("a new request waits a day for a person: " + JSON.stringify(asked0));
+  var url = "http://127.0.0.1:1/_a2app/account#approval=apr_1";
+  var wire0 = approvalWire(asked0, url);
+  if (JSON.stringify(Object.keys(wire0)) !== '["id","status","url","operation","args","agentName","principal","createdAt","expiresAt"]') failures.push("a pending request on the wire: " + JSON.stringify(wire0));
+  if ("approvalKey" in wire0 || "call" in wire0 || "credentialId" in wire0) failures.push("the wire carries no key, fingerprint or credential");
+  var done0 = Object.assign({}, asked0, { status: "done", result: { wiped: true }, decidedAt: "2026-12-13T10:05:00.000Z", decidedBy: "Owner" });
+  var doneWire = approvalWire(done0, url);
+  if (doneWire.result.wiped !== true || doneWire.decidedBy !== "Owner" || doneWire.decidedAt !== done0.decidedAt) failures.push("a done request carries its result and who decided it");
+  if ("result" in approvalWire(Object.assign({}, done0, { status: "declined", result: undefined }), url)) failures.push("only a done request carries a result");
+  var failedWire = approvalWire(Object.assign({}, done0, { status: "failed", error: { status: 500, code: "operation_failed", message: "no" } }), url);
+  if (failedWire.error.code !== "operation_failed" || "result" in failedWire) failures.push("a failed request carries its error");
+  var msg = approvalMessage("wipe", url);
+  if (msg !== "\"wipe\" needs a person's approval before it runs. Send the person this link to approve it: " + url + " Once they approve, it runs: make the same call again to get its result.") failures.push("the 428 message: " + msg);
+  var rowsA = [asked0, newApproval({ id: "apr_2", operation: "wipe", args: {}, call: "c2", ctx: asker, preview: null }, t0ms)];
+  if ((openApproval(rowsA, asker, "c1") || {}).id !== "apr_1" || (openApproval(rowsA, asker, "c2") || {}).id !== "apr_2") failures.push("a request is found by its call");
+  if (openApproval(rowsA, Object.assign({}, asker, { credentialId: "cred_2" }), "c1") !== null || openApproval(rowsA, Object.assign({}, asker, { principal: "usr_1" }), "c1") !== null) failures.push("a request is its caller's alone");
+  if (openApproval([Object.assign({}, done0, { collected: true })], asker, "c1") !== null) failures.push("a collected request is not found again");
+  if (approvalGone(asked0, t0ms + 1000) || !approvalGone(asked0, Date.parse(asked0.expiresAt))) failures.push("a pending request goes when it expires");
+  if (approvalGone(done0, t0ms + 1000) || !approvalGone(done0, Date.parse(done0.decidedAt) + APPROVAL_KEPT_MS) || !approvalGone(Object.assign({}, done0, { collected: true }), t0ms)) {
+    failures.push("a decided request is kept a day, until the agent collects it");
+  }
+
+  // Many in one call.
+  var stampParams = { note: { type: "string", required: true } };
+  var made1 = callsOf(stampParams, { note: "a" });
+  if (made1.batch !== false || made1.calls.length !== 1) failures.push("a call without items is one call");
+  var made2 = callsOf(stampParams, { items: [{ note: "a" }, { note: "b", tag: "y" }], tag: "x" });
+  if (made2.batch !== true || JSON.stringify(made2.calls) !== '[{"tag":"x","note":"a"},{"tag":"y","note":"b"}]') failures.push("items run once each, over the other arguments: " + JSON.stringify(made2.calls));
+  if (callsOf({ items: { type: "json" } }, { items: [1] }).batch !== false) failures.push("an operation that declares items takes them as its own");
+  [[], "two", [1], [null], [[]]].forEach(function (bad) {
+    var r = callsOf(stampParams, { items: bad }).refusal;
+    if (!r || r.status !== 400 || r.extra.field !== "items") failures.push("items that are not a list of objects are refused: " + JSON.stringify(bad));
+  });
+  var unchecked = guardCalls(stampParams, [{ note: "a" }, {}], true, "now");
+  if (!unchecked || unchecked.code !== "missing_required" || unchecked.item !== 1 || unchecked.message.indexOf("Item 1: ") !== 0 || unchecked.violations[0].item !== 1) failures.push("every item is checked, and the first violation names its item: " + JSON.stringify(unchecked));
+  if (guardCalls(stampParams, [{ note: "a" }, { note: "b" }], true, "now") !== null) failures.push("good items pass");
+  var single = guardCalls(stampParams, [{}], false, "now");
+  if (!single || "item" in single || single.message.indexOf("Item") === 0) failures.push("one call names no item");
+
+  // What an agent reads before it acts (adapter-core describe-surface.test.mjs).
+  var deskOps = [
+    { name: "tidy", description: "Tidy the desk.", destructive: false, module: "desk", params: { mode: { type: "enum", values: ["quick", "deep"], required: true, description: "How hard to tidy." }, note: { type: "ref", entity: "notes", description: "Only this note." } } },
+    { name: "file", description: "File a note away.", destructive: false, module: "desk", params: { label: { type: "string" } } },
+  ];
+  var archive = { name: "archive", description: "Archive a note.", destructive: true, module: "desk", entity: "notes", params: { note: { type: "ref", entity: "notes", required: true } } };
+  var everyOp = function () { return true; };
+  var onlyTidy = function (o) { return o.name === "tidy"; };
+  var desk = moduleLevel({ name: "desk", summary: "notes" }, [{ name: "notes" }], deskOps, everyOp, false);
+  if (desk.operations[0].signature !== "--mode <quick|deep> [--note <ref:notes>]") failures.push("a module shows each operation as the line that calls it: " + desk.operations[0].signature);
+  if (desk.operations[1].signature !== "[--label <string>]") failures.push("an optional parameter is bracketed");
+  if (signatureOf({}) !== "" || signatureOf({ tags: { type: "list<ref>", entity: "tags" } }) !== "[--tags <list<ref>:tags>]") failures.push("signatures: none, and a list of refs");
+  if (JSON.stringify(desk.next) !== '["describe/desk/{entity}","describe/desk/{operation}"]') failures.push("a module moves to an entity and to one operation in full: " + JSON.stringify(desk.next));
+  if (JSON.stringify(Object.keys(desk.operations[0])) !== '["name","summary","destructive","signature"]') failures.push("a module's operation row: " + JSON.stringify(desk.operations[0]));
+  var narrowDesk = moduleLevel({ name: "desk" }, [{ name: "notes" }], deskOps, onlyTidy, false);
+  if (narrowDesk.operations[1].blocked !== "not in your grant (op:file): ask the person for it" || "blocked" in narrowDesk.operations[0]) failures.push("an operation outside the grant stays, with the reason");
+  var namesOnly = moduleLevel({ name: "desk" }, [{ name: "notes" }], deskOps, everyOp, true);
+  if (JSON.stringify(namesOnly.operations) !== '[{"name":"tidy","destructive":false},{"name":"file","destructive":false}]' || JSON.stringify(namesOnly.entities) !== '[{"name":"notes"}]') failures.push("?all=true is names only");
+  if (JSON.stringify(moduleLevel({ name: "empty" }, [], [], everyOp, false).next) !== "[]") failures.push("a module with nothing in it names no move");
+  var wide = [];
+  for (var wi = 0; wi < 80; wi++) wide.push({ name: "operation-number-" + wi, description: "What operation number " + wi + " does, said at some length to fill the screen.", destructive: false, params: { thing: { type: "string" } } });
+  var cut = moduleLevel({ name: "big" }, [{ name: "a" }, { name: "b" }], wide, everyOp, false);
+  if (levelSize(cut) > DESCRIBE_BUDGET_CHARS || !(cut.truncated > 0) || cut.operations.length + cut.truncated !== 80 || cut.entities.length !== 2 || cut.next[cut.next.length - 1] !== "describe/big?all=true") failures.push("a wide module drops trailing operations, saying how many");
+  if ("summary" in cut.operations[0]) failures.push("…after its summaries");
+  var summariesOnly = moduleLevel({ name: "mid" }, [], wide.slice(0, 40), everyOp, false);
+  if (summariesOnly.truncated !== undefined || "summary" in summariesOnly.operations[0] || summariesOnly.operations.length !== 40) failures.push("a module sheds summaries before operations");
+  var opLevel = operationLevel("desk", deskOps[0], null);
+  if (opLevel.level !== "operation" || opLevel.path !== "desk/tidy" || opLevel.description !== "Tidy the desk." || opLevel.params.mode.description !== "How hard to tidy.") failures.push("an operation opens in full");
+  if (opLevel.signature !== "--mode <quick|deep> [--note <ref:notes>]" || JSON.stringify(opLevel.next) !== '["desk tidy","describe/desk"]') failures.push("…with its signature, and where it runs");
+  if (JSON.stringify(Object.keys(opLevel)) !== '["level","path","name","description","destructive","params","signature","next"]') failures.push("an operation level's keys: " + JSON.stringify(Object.keys(opLevel)));
+  var archived = operationLevel("desk", archive, notInGrant("archive"));
+  if (archived.entity !== "notes" || archived.next[0] !== "describe/desk/notes/{id}" || archived.blocked !== notInGrant("archive")) failures.push("an entity's operation points at its record, and says it is out of the grant");
+  var wordy = { name: "w", description: new Array(7000).join("w"), destructive: false, params: { p: { type: "string", description: new Array(300).join("d") } } };
+  var cutOp = operationLevel("m", wordy, null);
+  if (levelSize(cutOp) > DESCRIBE_BUDGET_CHARS || "description" in cutOp.params.p || cutOp.description.slice(-1) !== "…") failures.push("a long operation sheds parameter descriptions, then cuts its own");
+  var app = { id: "desk_app", name: "Desk" };
+  var manual0 = manualLevel(app, "# Desk\n\nWhat this app is for.\n", false);
+  if (manual0.level !== "manual" || manual0.chars !== 30 || manual0.text.indexOf("# Desk") !== 0 || JSON.stringify(manual0.next) !== '["describe"]' || "truncated" in manual0) failures.push("the manual is served whole");
+  if (JSON.stringify(manualLevel(app, null, false)) !== '{"level":"manual","app":{"id":"desk_app","name":"Desk"},"chars":0,"text":null,"next":["describe"]}') failures.push("an app with no manual says so");
+  var longManual = "# Desk\n\n" + new Array(11000).join("a") + "\n\n## Later\n\n" + new Array(3000).join("b") + "\n";
+  var cutManual = manualLevel(app, longManual, false);
+  if (cutManual.text !== "# Desk\n\n" + new Array(11000).join("a") || cutManual.chars !== longManual.length || cutManual.truncated !== longManual.length - cutManual.text.length) failures.push("a long manual is cut at the last section heading that fits");
+  if (JSON.stringify(cutManual.next) !== '["describe/manual?all=true","describe"]' || JSON.stringify(Object.keys(cutManual)) !== '["level","app","chars","text","next","truncated"]') failures.push("…naming where the rest is");
+  var wholeManual = manualLevel(app, longManual, true);
+  if (wholeManual.text !== longManual || "truncated" in wholeManual || JSON.stringify(wholeManual.next) !== '["describe"]') failures.push("?all=true returns the manual whole");
+  var noHeading = manualLevel(app, new Array(13001).join("c"), false);
+  if (noHeading.text.length !== MANUAL_BUDGET_CHARS || noHeading.truncated !== 1000) failures.push("a manual with no heading to cut at keeps what fits");
+  var manualModule = appPartProblems({ modules: [{ name: "desk" }, { name: "manual" }] }, []);
+  if (manualModule.length !== 1 || manualModule[0] !== 'a module may not be named "manual": describe/manual is the app\'s manual') failures.push("a module may not be named manual: " + JSON.stringify(manualModule));
 
   // Previews: what is shown of them, and what may be declared.
   var many = [];
   for (var mi = 0; mi < 400; mi++) many.push({ id: "t" + mi, title: "Task number " + mi });
-  var fitted = approvalRefusal("wipe", "asked", "k", { operation: "list", result: { tasks: many, short: [1], total: 400 } }).extra;
-  if (JSON.stringify(fitted.preview).length > 2000 || fitted.preview.total !== 400 || fitted.preview.tasks.length + fitted.previewOmitted !== 400) failures.push("a long preview is cut to the budget, saying how much");
+  var fitted = approvalWire(newApproval({ id: "apr_3", operation: "wipe", args: {}, call: "c3", ctx: asker, preview: { operation: "list", result: { tasks: many, short: [1], total: 400 } } }, t0ms), url);
+  if (JSON.stringify(fitted.preview).length > DESCRIBE_BUDGET_CHARS || fitted.preview.total !== 400 || fitted.preview.tasks.length + fitted.previewOmitted !== 400 || fitted.previewOperation !== "list") failures.push("a long preview is cut to the budget, saying how much");
   var asArray = fitPreview(many, 2000);
   if (asArray.preview.length === 0 || asArray.preview.length + asArray.omitted !== 400) failures.push("a preview that is a list is cut");
   if (JSON.stringify(fitPreview({ text: new Array(5001).join("x") }, 2000)) !== '{"preview":null,"omitted":1}') failures.push("a preview that can't be cut is left out");
@@ -1586,6 +1957,6 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   }
 
   if (failures.length) console.log("a2app_rules selftest FAILED:\n  - " + failures.join("\n  - "));
-  else console.log("a2app_rules selftest: all rules pass (guard, predicates, fingerprint, referential deletes, operation args, read-only fields, canonical keys, approvals, previews, transports, task lifecycle, sweep, task principal, task reach, secrets, user codes, cookies, scopes and the ceiling, credentials, accounts, sign-in limits, device polling, device confirmation and loopback, capabilities, ownership)");
+  else console.log("a2app_rules selftest: all rules pass (guard, predicates, fingerprint, referential deletes, operation args, read-only fields, call fingerprints, approval requests, many in one call, what an agent reads, the manual, previews, transports, task lifecycle, sweep, task principal, task reach, secrets, user codes, cookies, scopes and the ceiling, credentials, accounts, sign-in limits, device polling, device confirmation and loopback, capabilities, ownership)");
   process.exit(failures.length ? 1 : 0);
 }

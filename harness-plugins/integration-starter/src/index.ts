@@ -347,24 +347,25 @@ export function a2appTools(cliBin = "a2app", frameworkBin = "agent-app"): Harnes
       description:
         "Invoke a declared operation at the path that identifies it. `path` is the module, " +
         'entity, and record it was found under (e.g. "sales/invoices/INV-1"), or just the ' +
-        "module for a module-level operation. A destructive op returns approval_required with " +
-        "a content-addressed key; re-run with `approve` set to that key to execute.",
+        "module for a module-level operation. `fields.items`, a list of argument objects, runs it " +
+        "once per item in one call. A destructive one waits for a person: it answers " +
+        "approval_required with `approval.url`; send the person that link, and once they approve, " +
+        "the same call again returns its result.",
       parameters: obj(
         {
           dir: DIR,
           path: { type: "string" },
           operation: { type: "string" },
           fields: { type: "object" },
-          approve: { type: "string" },
         },
         ["dir", "path", "operation"],
       ),
       handler: (a) => {
         const argv = [String(a.dir), ...positionals(a.path), String(a.operation)];
-        for (const [k, v] of Object.entries(fieldsOf(a, "fields"))) argv.push(`--${k}`, String(v));
-        if (a.approve != null) argv.push("--approve", String(a.approve));
-        const approve = a.approve != null ? String(a.approve) : null;
-        return operate({ dir: String(a.dir), argv, wire: operationCall(segments(a.path), String(a.operation), fieldsOf(a, "fields"), approve) });
+        // Text as typed; anything else (a list, an object, `items`) as JSON, which
+        // the CLI reads by the operation's declared types.
+        for (const [k, v] of Object.entries(fieldsOf(a, "fields"))) argv.push(`--${k}`, typeof v === "string" ? v : JSON.stringify(v));
+        return operate({ dir: String(a.dir), argv, wire: operationCall(segments(a.path), String(a.operation), fieldsOf(a, "fields")) });
       },
     },
     {

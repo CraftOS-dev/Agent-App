@@ -40,7 +40,7 @@
  * was. Behaviour across a restart (persisted tasks, events and approvals) is not
  * visible from here; each stack's own tests cover it.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { request as requestTls } from "node:https";
@@ -372,36 +372,33 @@ if (blocked) {
 
 if (destructiveOp) {
   const op = `/api/ops/${enc(destructiveOp.name)}`;
-  const invoke = (approvalKey, headers = {}) => call("POST", op, { body: {}, headers: { ...headers, ...(approvalKey === undefined ? {} : { "x-a2app-approval": approvalKey }) } });
+  // An agent asks and a person decides (spec/v0_2/approvals.md). This runner
+  // calls with the admin credential, the host's tools acting for the person, so
+  // it mints an agent's to ask with and decides with its own.
+  const minted = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `asking agent ${run}`, scopes: ["*"], expiresIn: 3600 } })).json;
+  const agentToken = minted?.token ?? "";
+  const invoke = () => call("POST", op, { body: {}, token: agentToken });
+  const decide = (id, approve) => call("POST", `/api/_a2app/approvals/${enc(id)}`, { body: { approve } });
   const asked = await invoke();
+  const request = asked.json?.approval;
   const previews = asked.json?.previewOperation !== undefined;
-  check("a destructive operation asks for approval", [asked.status, code(asked)], [428, "approval_required"]);
-  if (destructiveOp.preview !== undefined) must("the preview describe names is the one the approval is asked with", asked.json?.previewOperation, destructiveOp.preview);
-  if (!previews) {
-    check("…with the reference's approval key (sha256 of the JCS call)", asked.json?.approvalKey, createHash("sha256").update(canonical({ operation: destructiveOp.name, args: {} })).digest("hex"));
-  }
-  if (asked.json?.reason !== undefined) {
-    check("…saying it is the first ask", asked.json.reason, "asked");
-    const mint = await call("POST", "/api/_a2app/credentials", { body: { agentName: "another", scopes: ["*"], expiresIn: 3600 } });
-    const borrowed = await invoke(asked.json.approvalKey, { "x-a2app-token": mint.json?.token });
-    check("a key works only for the credential that asked", [borrowed.status, borrowed.json?.reason], [428, "spent"]);
-    // It holds every scope, on an app that may be kept.
-    await call("DELETE", `/api/_a2app/credentials/${enc(mint.json?.credential?.credentialId)}`);
-    const junk = await invoke("nope");
-    check("a key that is not one is refused", [junk.status, junk.json?.reason], [428, "mismatch"]);
-    check("…with one that works", (await invoke(junk.json?.approvalKey)).status, 200);
-  } else if (asked.status === 428) {
-    skip("why an approval was refused", "its approvals carry no reason (spec/v0_2/approvals.md)");
-  }
-  if (asked.status === 428 && !previews) {
-    skip("previews", `${destructiveOp.name} names none (spec/v0_2/approvals.md)`);
-  } else if (asked.status === 428 && !starter) {
+  check("an agent's destructive call waits for a person", [asked.status, code(asked), request?.status], [428, "approval_required", "pending"]);
+  ok("…with the link the person decides it at", typeof request?.url === "string" && request.url.endsWith(`#approval=${request.id}`));
+  check("…and no key: nothing the agent holds approves it", asked.json?.approvalKey, undefined);
+  if (destructiveOp.preview !== undefined) must("the preview describe names is the one the request carries", asked.json?.previewOperation, destructiveOp.preview);
+  check("asking again finds the same request", (await invoke()).json?.approval?.id, request?.id);
+  check("an agent cannot decide it", code(await call("POST", `/api/_a2app/approvals/${enc(request?.id)}`, { body: { approve: true }, token: agentToken })), "not_a_person");
+  if (asked.status === 428 && previews && !starter) {
     // What a starter's says is checked below; any app's is its own operation's answer.
-    const shown = (await invoke()).json;
-    const answer = (await call("POST", `/api/ops/${enc(shown?.previewOperation)}`, { body: {} })).json;
-    if (shown?.previewOmitted === undefined) check("a preview is the answer of the operation it names", shown?.preview, answer?.result);
+    const answer = (await call("POST", `/api/ops/${enc(asked.json?.previewOperation)}`, { body: {} })).json;
+    if (asked.json?.previewOmitted === undefined) check("a preview is the answer of the operation it names", asked.json?.preview, answer?.result);
     else skip("a preview's answer", "it is cut to the budget");
+  } else if (asked.status === 428 && !previews) {
+    skip("previews", `${destructiveOp.name} names none (spec/v0_2/approvals.md)`);
   }
+  check("a person declines", (await decide(request?.id, false)).json?.approval?.status, "declined");
+  check("…and the agent is told so", code(await invoke()), "approval_declined");
+
   const none = previews ? (await invoke()).json : null;
   const first = previews && subject && destructiveRecord ? await add("One", destructiveRecord) : null;
   if (first && (starter || first.status < 300)) {
@@ -409,24 +406,24 @@ if (destructiveOp) {
     // A starter's preview lists ids; another app's need not, but it must move.
     const shows = (r, id, before) => has(r, id) || (!starter && canonical([r?.preview, r?.previewOmitted]) !== canonical([before?.preview, before?.previewOmitted]));
     const one = first.json?.id;
+    // The request open since before that record was made no longer says what the call would do.
+    const stale = await decide(none?.approval?.id, true);
+    check("when what it would do changes, approving runs nothing", [stale.json?.approval?.status, (await call("GET", `${subject.records}/${enc(one)}`)).status], ["changed", 200]);
     const shown = (await invoke()).json;
-    ok("a preview shows what the call would do", shows(shown, one, none));
-    await add("Unrelated");
-    // Where every record is one it would delete, no write is unrelated.
-    const apart = starter || canonical((await invoke()).json?.preview) === canonical(shown?.preview);
-    const two = (await add("Two", destructiveRecord)).json?.id;
-    const changed = await invoke(shown?.approvalKey);
-    check("when that changes, nothing runs", [changed.status, changed.json?.reason, (await call("GET", `${subject.records}/${enc(one)}`)).status], [428, "changed", 200]);
-    ok("…and the new list is shown", shows(changed.json, two, shown));
-    if (apart) await add("Unrelated too");
-    else skip("an unrelated write", `${destructiveOp.name} would take any record of ${subject.name}`);
-    check(apart ? "an unrelated write does not end an approval" : "the approved call runs", (await invoke(changed.json?.approvalKey)).status, 200);
-    check("…which ran", (await call("GET", `${subject.records}/${enc(two)}`)).status, 404);
+    ok("…and asked again, it shows what it would do now", shows(shown, one, none));
+    if (starter) await add("Unrelated");
+    else skip("an unrelated write", `${destructiveOp.name} may take any record of ${subject.name}`);
+    check("approved as it now is, it runs", (await decide(shown?.approval?.id, true)).json?.approval?.status, "done");
+    check("…which ran", (await call("GET", `${subject.records}/${enc(one)}`)).status, 404);
+    check("…and the agent collects the result", (await invoke()).status, 200);
   } else if (previews) {
     skip("what an approval covers", first ? `--destructive-record made no record (${first.status} ${code(first)})` : "name a record the operation deletes (--destructive-record)");
   }
-  const asking = await invoke();
-  check("…which then runs it", (await invoke(asking.json?.approvalKey)).status, 200);
+  const asking = (await invoke()).json?.approval?.id;
+  check("a person approves, which runs it", (await decide(asking, true)).json?.approval?.status, "done");
+  check("…and the agent's same call collects the result", (await invoke()).status, 200);
+  check("a person's own call runs without asking", (await call("POST", op, { body: {} })).status, 200);
+  await call("DELETE", `/api/_a2app/credentials/${enc(minted?.credential?.credentialId)}`);
 } else {
   const declared = [...model.operations.values()].filter((o) => o.destructive).map((o) => o.name);
   skip("approvals", declared.length > 0 ? `no destructive operation is named (--destructive-op runs one: ${declared.join(", ")})` : "it declares no destructive operation");
@@ -629,12 +626,14 @@ if (typeof identity?.mcpUrl === "string") {
   }
   if (destructiveOp) {
     const operation = destructiveOp.name;
-    const overHttp = (await call("POST", `/api/ops/${enc(operation)}`, { body: {} })).json;
-    const wants = await tool("run_operation", { operation });
-    check("MCP: a destructive operation asks, with HTTP's key", [wants.isError, wants.answer?.code, wants.answer?.approvalKey], [true, "approval_required", overHttp?.approvalKey]);
-    const byHeader = await tool("run_operation", { operation }, { headers: { "x-a2app-approval": wants.answer?.approvalKey } });
-    check("MCP: an approval sent as a header is not one", byHeader.answer?.code, "approval_required");
-    check("MCP: the approved call runs", (await tool("run_operation", { operation, approval: wants.answer?.approvalKey })).answer?.ok, true);
+    const minted = (await call("POST", "/api/_a2app/credentials", { body: { agentName: `mcp agent ${run}`, scopes: ["*"], expiresIn: 3600 } })).json;
+    const asAgent = { token: minted?.token ?? "" };
+    const wants = await tool("run_operation", { operation }, asAgent);
+    check("MCP: a destructive operation waits for a person, with the link", [wants.isError, wants.answer?.code, typeof wants.answer?.approval?.url], [true, "approval_required", "string"]);
+    check("MCP: …the request HTTP sees", (await call("GET", `/api/_a2app/approvals/${enc(wants.answer?.approval?.id)}`, { token: minted?.token })).json?.approval?.status, "pending");
+    await call("POST", `/api/_a2app/approvals/${enc(wants.answer?.approval?.id)}`, { body: { approve: true } });
+    check("MCP: approved by the person, the same call collects the result", (await tool("run_operation", { operation }, asAgent)).answer?.ok, true);
+    await call("DELETE", `/api/_a2app/credentials/${enc(minted?.credential?.credentialId)}`);
   }
   let jobId;
   if (queueOp) {

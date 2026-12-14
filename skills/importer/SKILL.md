@@ -131,8 +131,9 @@ A2App surface and forwards each declared operation to one of its own routes.
    writes.
 5. **Verify the mapping, not the app:** `agent-app <dir> validate`,
    `agent-app <dir> serve`, then invoke every non-destructive operation for real
-   (`a2app <dir> <module> <operation> --…`); a destructive one is shape-checked
-   (it answers `approval_required`), never fired. A mapping that does not work
+   (`a2app <dir> <module> <operation> --…`); a destructive one is never called
+   here (from the app's folder you act as its owner, so it would run): read it with
+   `a2app <dir> <module> <operation> --help` and check its parameters. A mapping that does not work
    does not ship.
 
 Tell the person what adoption gives them: it is **operate-only** — agents reach

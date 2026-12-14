@@ -265,7 +265,7 @@ export async function runOperate(cliBin: string, call: OperateCall): Promise<Cli
  * parameter that takes the record, so this does too: the record's own screen
  * names it (`targetParam`).
  */
-export function operationCall(path: string[], operation: string, fields: Record<string, unknown>, approve: string | null): (send: Send) => Promise<CliResult> {
+export function operationCall(path: string[], operation: string, fields: Record<string, unknown>): (send: Send) => Promise<CliResult> {
   return async (send) => {
     let args = fields;
     if (path.length === 3) {
@@ -283,8 +283,10 @@ export function operationCall(path: string[], operation: string, fields: Record<
       if (typeof target === "string" && args[target] === undefined) args = { ...args, [target]: path[2] };
     }
     return send({
-      http: { method: "POST", path: `/api/ops/${segment(operation)}`, body: args, ...(approve !== null ? { headers: { "x-a2app-approval": approve } } : {}) },
-      mcp: { tool: "run_operation", args: { operation, args, ...(approve !== null ? { approval: approve } : {}) } },
+      // A destructive call by an agent answers approval_required with the link a
+      // person approves it at; the same call made again collects its result.
+      http: { method: "POST", path: `/api/ops/${segment(operation)}`, body: args },
+      mcp: { tool: "run_operation", args: { operation, args } },
     });
   };
 }

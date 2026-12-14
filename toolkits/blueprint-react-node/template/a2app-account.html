@@ -3,7 +3,9 @@
   The account page (SYSTEM-OWNED — hash-locked in the ownership canon; the same
   file in every blueprint). Served at /_a2app/account. Sign in, accept an
   invite, see who you are, manage people (owner), manage the agents acting for
-  you, and approve an agent's sign-in request.
+  you, approve an agent's sign-in request, and approve or decline what an agent
+  asked to do (spec/v0_2/approvals.md: the link an agent sends is
+  /_a2app/account#approval=<id>).
 
   It speaks only the adapter's JSON routes (spec/v0_2/auth.md), and every value
   from the app reaches the page through textContent, never as markup.
@@ -63,6 +65,11 @@
       .notice { padding: 10px 12px; border-radius: var(--r-md, 8px); background: var(--info-bg, #eef2ff); font-size: 13px; }
       code, .code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; word-break: break-all; }
       .code { padding: 8px 10px; border-radius: var(--r-md, 8px); background: var(--bg-sunken, #f4f4f5); }
+      pre.code { margin: 0; white-space: pre-wrap; max-height: 320px; overflow: auto; }
+      dl.args { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; font-size: 13px; }
+      dl.args dt { color: var(--text-secondary, #52525b); }
+      dl.args dd { margin: 0; overflow-wrap: anywhere; }
+      .done { padding: 10px 12px; border-radius: var(--r-md, 8px); background: var(--success-bg, #ecfdf5); font-size: 13px; }
     </style>
   </head>
   <body>
@@ -335,6 +342,137 @@
           el("h2", { style: "margin-top:20px" }, "Give an agent access"), give, issued);
       }
 
+      /* ------------------------------------------------------- approvals */
+
+      /** How long ago, in words. */
+      function ago(iso) {
+        const minutes = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+        if (minutes === 0) return "just now";
+        if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+        const hours = Math.round(minutes / 60);
+        return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+      }
+
+      /** An operation's name as a person reads it: "close-day" reads "close day". */
+      const spoken = (name) => String(name).replace(/[._-]+/g, " ");
+
+      /** A value as text: words stay words, anything else is shown as JSON. */
+      const asText = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+
+      /** The arguments an agent sent, one row each. A batch shows how many calls. */
+      function argsView(args) {
+        const entries = Object.entries(args || {});
+        if (entries.length === 0) return el("p", { class: "muted small" }, "No details: it runs as is.");
+        return el("dl", { class: "args" }, entries.flatMap(([k, v]) => [
+          el("dt", null, k === "items" && Array.isArray(v) ? `items (${v.length} at once)` : k),
+          el("dd", null, typeof v === "string" ? v : el("pre", { class: "code" }, asText(v))),
+        ]));
+      }
+
+      /** Tell a harness page that embeds this one what was decided, so it can
+       *  carry on without the person having to say so. */
+      function tellHost(request) {
+        if (window.parent !== window) window.parent.postMessage({ a2app: "approval", id: request.id, status: request.status }, "*");
+      }
+
+      /** What happened, after the person decided. */
+      function outcome(request) {
+        const who = request.agentName || "The agent";
+        if (request.status === "done") {
+          return [
+            el("p", { class: "done" }, `Approved and done. ${who} gets the result the next time it asks.`),
+            request.result === undefined || request.result === null ? null : el("pre", { class: "code" }, asText(request.result)),
+          ];
+        }
+        if (request.status === "failed") {
+          const e = request.error || {};
+          return [el("p", { class: "error" }, `Approved, but it did not go through: ${e.message || e.code || "the app refused it"}.`),
+            el("p", { class: "muted small" }, `${who} is told why the next time it asks.`)];
+        }
+        if (request.status === "changed") {
+          return [el("p", null, "Nothing ran: what it would do changed since the agent asked."),
+            el("p", { class: "muted small" }, `${who} asks again with what it would do now.`)];
+        }
+        if (request.status === "declined") return [el("p", null, `Declined${request.decidedBy ? ` by ${request.decidedBy}` : ""}. Nothing ran.`)];
+        return [];
+      }
+
+      /** One request: what the agent asked to do, and the person's decision. */
+      async function approval(id) {
+        if (app.authMode === "multi-user" && !(await api("GET", "/api/_a2app/session")).ok) {
+          location.hash = `#sign-in?next=${encodeURIComponent(`/_a2app/account#approval=${id}`)}`;
+          return;
+        }
+        const r = await api("GET", `/api/_a2app/approvals/${encodeURIComponent(id)}`);
+        if (!r.ok) {
+          show(header("Approve an action"), el("section", null,
+            el("p", null, r.json.message || "No request with that link is waiting."),
+            el("p", { class: "muted small" }, "It may have expired: ask the agent to try again, and it sends a new link.")));
+          return;
+        }
+        const request = r.json.approval;
+        const error = el("p", { class: "error", role: "alert" });
+        const body = el("div");
+        const decide = async (approve, buttons) => {
+          error.textContent = "";
+          buttons.forEach((b) => (b.disabled = true));
+          const d = await api("POST", `/api/_a2app/approvals/${encodeURIComponent(request.id)}`, { approve });
+          if (!d.ok) {
+            error.textContent = d.json.message || "Could not record your decision.";
+            buttons.forEach((b) => (b.disabled = false));
+            return;
+          }
+          tellHost(d.json.approval);
+          body.replaceChildren(...outcome(d.json.approval));
+        };
+        const preview = request.preview === undefined ? null : el("div", null,
+          el("h2", { style: "margin-top:16px" }, "What it would do now"),
+          el("pre", { class: "code" }, asText(request.preview)),
+          request.previewOmitted ? el("p", { class: "muted small" }, `… and ${request.previewOmitted} more.`) : null);
+        if (request.status === "pending") {
+          const yes = el("button", { class: "primary", type: "button" }, "Approve");
+          const no = el("button", { type: "button" }, "Decline");
+          yes.addEventListener("click", () => decide(true, [yes, no]));
+          no.addEventListener("click", () => decide(false, [yes, no]));
+          body.replaceChildren(
+            el("p", { class: "muted small" }, `It runs once, as ${request.agentName || "the agent"}, the moment you approve. Nothing runs if you decline.`),
+            el("div", { class: "row" }, yes, no), error);
+        } else {
+          body.replaceChildren(...outcome(request));
+        }
+        show(
+          header("Approve an action"),
+          el("section", null,
+            el("p", null, el("strong", null, request.agentName || "An agent"), " asks to ", el("strong", null, spoken(request.operation)), ` in ${app.name}.`),
+            el("p", { class: "muted small" }, `Asked ${ago(request.createdAt)}${request.status === "pending" ? `; the request ends ${fmtDate(request.expiresAt)}` : ""}.`),
+            el("h2", { style: "margin-top:16px" }, "Details"),
+            argsView(request.args),
+            preview,
+          ),
+          el("section", null, body),
+        );
+      }
+
+      /** Requests waiting for this person, on the home page. Nothing when none. */
+      function approvalsSection() {
+        const section = el("section", { hidden: true });
+        (async () => {
+          const r = await api("GET", "/api/_a2app/approvals?status=pending");
+          const waiting = r.ok ? r.json.approvals : [];
+          if (waiting.length === 0) return;
+          section.replaceChildren(
+            el("h2", null, `Waiting for your approval (${waiting.length})`),
+            el("ul", { class: "list" }, waiting.map((a) => el("li", { class: "spread" },
+              el("div", null,
+                el("div", null, el("strong", null, a.agentName || "An agent"), " asks to ", spoken(a.operation)),
+                el("div", { class: "muted small" }, `Asked ${ago(a.createdAt)}`)),
+              el("a", { href: `#approval=${encodeURIComponent(a.id)}` }, "Review")))),
+          );
+          section.hidden = false;
+        })();
+        return section;
+      }
+
       async function home() {
         let me = null;
         if (app.authMode === "multi-user") {
@@ -345,7 +483,7 @@
           }
           me = r.json;
         }
-        const sections = [];
+        const sections = [approvalsSection()];
         if (me) {
           sections.push(el("section", { class: "spread" },
             el("div", null, el("div", null, me.name, " ", el("span", { class: "badge" }, me.role)), el("div", { class: "muted small" }, me.login)),
@@ -478,6 +616,7 @@
         const [path, query] = hash.split("?");
         const params = new URLSearchParams(query || "");
         const [screen, arg] = path.split("/");
+        if (screen.startsWith("approval=")) return approval(decodeURIComponent(screen.slice("approval=".length)));
         if (screen === "sign-in") return signIn(params);
         if (screen === "setup" && arg) return setup(arg);
         if (screen === "approve") return approve(arg ? decodeURIComponent(arg) : "");

@@ -151,7 +151,10 @@ verified by nobody. For each one, walk to it and confirm it is really there:
 - `a2app <dir> <module> <entity> <id>` on a real record → it is available when it
   should be, and blocked with a truthful reason when it should not be.
 - Invoke every non-destructive one for real and read the result back. Destructive
-  ones are shape-checked, never fired.
+  ones are checked on their `--help` screen, never called: from the app's folder
+  you act as its owner, so a call would run.
+- `a2app <dir> manual` prints the app's manual: it says what the app is for and how
+  its common jobs are done, and names no operation the app does not have.
 
 A declared operation that cannot be walked to, or whose blocked reason
 contradicts the record, is a defect — report it like any other.

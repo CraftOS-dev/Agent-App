@@ -71,7 +71,7 @@ fresh scaffold:
 |---|---|---|
 | `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `transports`, `capabilities`, `pipeline`; every other key hash-locked | app identity, `modules[]`, `authMode`, and the `pipeline` (install/build/start/health) you fill in for your stack. |
 | `operations.json` | **YOURS** | operation declarations (name, module, typed params, entity, appliesWhen, flags). Starts empty. |
-| `AGENT_APP.md` | **YOURS** | this app's index: plan, modules, entities, operations, conventions, checklist. |
+| `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
 | `reference/tasks.md` | **YOURS** | the build ledger — one task per feature/quality item, ticked as you complete it. |
 | `reference/blueprint.md` | reference | this file — the stack map. |

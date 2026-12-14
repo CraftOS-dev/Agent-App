@@ -112,7 +112,7 @@ An app that serves `mcp` is a [Model Context Protocol](https://modelcontextproto
 
 - **A credential, never a session.** It is `X-A2App-Token`, or `Authorization: Bearer <token>`, which is read on this endpoint only. Cookies, `Origin` and `Sec-Fetch-*` play no part once the origin rule has passed.
 - A credential that is not good answers `401` with its `auth.md` code and `WWW-Authenticate: Bearer`, whatever the method. So does having none on a `multi-user` app. On `authMode: none`, a caller with no credential reads, and a write's own refusal is the tool's answer.
-- `Idempotency-Key` and `X-A2App-Approval` **headers are ignored**: a harness sends the same headers on every call. They are arguments of the tools that use them.
+- The `Idempotency-Key` **header is ignored**: a harness sends the same headers on every call. It is an argument of the tools that use it.
 
 ### 6.3 Tools
 
@@ -134,7 +134,7 @@ Ten, the same in every app, word for word those of [`mcp-tools.json`](mcp-tools.
 - Every value placed in a path is one path segment. No argument reaches another route.
 - `describe`'s `path` takes its segments percent-encoded, and an id in a `next` move is written so: an id that holds `%`, `?` or `/` is encoded there. Every other argument, and a record's own `id`, is the id as it is.
 - An argument a tool does not declare, or of the wrong type, is refused (`usage`), not dropped.
-- `args` and `fields` are passed on unchanged, so an approval key is the one the same call has over HTTP.
+- `args` and `fields` are passed on unchanged, so a call over MCP is the same call as over HTTP: it finds the same approval request.
 
 ### 6.4 Answers
 

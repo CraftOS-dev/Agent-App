@@ -9,11 +9,11 @@
  * operation with no runner here.
  *
  * The adapter serves `POST /api/ops/{name}`: it guards the arguments against the
- * declared params, asks for approval on a destructive operation (428 + an
- * approval key), and only then calls `runners[name](args, ctx, a2app)`. One that
+ * declared params, has a person approve an agent's destructive call (428 with
+ * the link they approve it at), and only then calls `runners[name](args, ctx, a2app)`. One that
  * names a `preview` has that read-only operation run first, with the same
- * arguments, as the same caller: the person approves its answer, and the approval
- * ends when the answer changes.
+ * arguments, as the same caller: the person approves its answer, and if the
+ * answer changes before they do, nothing runs.
  *
  *   args   the guarded arguments, as plain JS.
  *   ctx    who is calling: { credentialId, agentName, principal, role }.
@@ -109,7 +109,7 @@ module.exports = {
     },
 
     // What clear-done would delete: its preview. Only what decides it, in a
-    // stable order: a preview that moved by itself would end every approval.
+    // stable order: a preview that moved by itself would stop every approved call from running.
     "list-done": (_args, ctx, a2app) => {
       const done = a2app.app.findRecordsByFilter("tasks", "status = 'done'", "id", 0, 0);
       const tasks = [];

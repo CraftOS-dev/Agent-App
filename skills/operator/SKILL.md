@@ -15,7 +15,8 @@ needs code changes, that's the modify skill.
   status (`running` / `stopped` / `missing`), probed live rather than remembered.
   Commands accept a registered app id or name wherever they accept a directory.
 - Per project (the adapter’s app part): `manifest.json` (id, name, `authMode`,
-  port, pipeline, `transports`, and the app’s **modules**), `AGENT_APP.md` (what it does),
+  port, pipeline, `transports`, and the app’s **modules**), `AGENT_APP.md` (the app's manual:
+  what it is for, how its jobs are done, its rules; `a2app <dir> manual` prints it on any app),
   `operations.json` (its declared operations, each with a module and typed params).
 - Identity: `a2app <dir> identity` — confirm `app.id` is the app you intend before
   writing, and cache the app's self-description (`describe`) against its
@@ -100,21 +101,20 @@ get a different answer. What to do instead:
 
 - `insufficient_scope` names the scope you lack in `required`. Tell the person: they
   give it on the app's account page (`/_a2app/account`), or approve a new sign-in.
-- `approval_required`: tell the person exactly what the call would do, and stop until
-  they say yes in so many words. Where the answer has `preview`, that is the app's own
-  list of what would go: show it to them (`previewOmitted` means it was cut, and
-  `previewOperation` lists the rest). Where it has none, look first and say what you
-  found. `reason: "changed"` means it would now do something else than they approved:
-  show them the new `preview` and ask again — the new key is not approved. There is no page for it: their answer to you is the
-  approval, and the key only ties it to that call. If they can't be reached, leave it
-  undone and say so. Asking again later is cheap, and an approval you gave yourself
-  isn't one.
+- `approval_required`: the call waits for a person. Nothing ran. Send the person
+  `approval.url`: they see what you asked for, with what the app says it would do
+  (`preview`), and approve or decline it there, and approving runs it. Then make the
+  same call again: it answers the result (or `approval_declined`). Nothing you hold
+  can approve it, and you never need to: one link, one click. If they can't be
+  reached, leave it waiting and say so; the link works for 24 hours.
 
 ## Operating over MCP
 
-Ten tools, the same in every app, walking it as the CLI does: `describe` (no path:
-the modules; then `module`, `module/entity`, `module/entity/id` — each answer's
-`next` names the moves), `list_records`, `get_record`, `create_record`,
+Ten tools, the same in every app, walking it as the CLI does: `describe` (`manual`:
+the app's manual, read it first; no path: the modules; then `module` with each
+operation's parameters, `module/operation` for one in full, `module/entity`,
+`module/entity/id`; each answer's `next` names the moves), `list_records`,
+`get_record`, `create_record`,
 `update_record`, `delete_record`, `query_operation` (read-only operations),
 `run_operation`, `tasks`, and `whoami`, which also says what the user is looking at.
 Entities and operations go by their own names (`tasks`, not `planning/tasks`), and an
@@ -123,8 +123,10 @@ operation is preferred over a raw write wherever one does the job. In `next`, an
 as it is.
 
 - An answer is the app's JSON. `isError` with `code` is a refusal: fix what it names.
-- `approval_required` → the person approves → the same call again with `approval`
-  set to its `approvalKey`. You never approve it yourself.
+- `approval_required` → send the person `approval.url` → once they approve, the same
+  call again returns the result.
+- Many records at once: `run_operation` with `args.items`, a list of argument
+  objects. Every item is checked before any runs.
 - `idempotencyKey` on any write you might retry. Dates are ISO 8601, refs are ids.
 - `409 app_mismatch`: this server was set up for another app than the one now there,
   so it isn't this app's MCP server. If you were given the app itself (its directory,
@@ -150,9 +152,10 @@ The same protocol the CLI speaks, one request at a time:
    password, and never print it. `401 agent_token_required` means you sent none: send
    the one you hold. Holding none, see "Choosing the transport".
 3. `GET {base}/api/_a2app/whoami` — who you act for, and your scopes.
-4. `GET {base}/api/_a2app/describe`, then `/describe/{module}`,
-   `/describe/{module}/{entity}`, `/describe/{module}/{entity}/{id}`; or
-   `?find=<term>`. Each answer's `next` names the legal moves. In a path, percent-encode
+4. `GET {base}/api/_a2app/describe/manual` (the app's manual: read it first), then
+   `/describe`, `/describe/{module}` (each operation with its parameters),
+   `/describe/{module}/{operation}` (one in full), `/describe/{module}/{entity}`,
+   `/describe/{module}/{entity}/{id}`; or `?find=<term>`. Each answer's `next` names the legal moves. In a path, percent-encode
    each name and id as one segment, in UTF-8 (`/describe/Приём` is
    `/describe/%D0%9F%D1%80%D0%B8%D1%91%D0%BC`): answers give names as they are, and only
    an id in `next` is encoded already. A shell may mangle other scripts on the way, so
@@ -160,10 +163,10 @@ The same protocol the CLI speaks, one request at a time:
 5. Records: `GET {base}/api/collections/{entity}/records?filter=&sort=&perPage=`,
    `GET …/{id}`, `POST …`, `PATCH …/{id}`, `DELETE …/{id}`.
 6. Operations, preferred over a raw write wherever one does the job:
-   `POST {base}/api/ops/{operation}` with its declared parameters as a JSON object.
-   `428 approval_required` carries an `approvalKey`
-   for that exact call: the person approves, then you repeat the call unchanged
-   with `X-A2App-Approval: <approvalKey>`.
+   `POST {base}/api/ops/{operation}` with its declared parameters as a JSON object,
+   or `{"items": [{...}, {...}]}` for many in one call.
+   `428 approval_required` carries `approval.url`: send it to the person; once they
+   approve, the same call again returns the result.
 7. `Idempotency-Key: <unique>` on any write you might retry.
 
 You coerce what the CLI would have: ISO 8601 dates, record ids instead of labels.
@@ -182,14 +185,17 @@ command you were not just shown. You are not expected to guess, and you should
 not go looking for a list of everything the app can do — there isn't one, by
 design.
 
-1. **Arrive.** `a2app <dir>` — the app's modules, how big each is, and which you
-   can reach. Read the conventions it prints and follow them. Cost here is set by
+1. **Arrive.** `a2app <dir> manual` once per conversation: the app's own manual,
+   which says what it is for and how its jobs are done. Then `a2app <dir>`: the
+   app's modules, how big each is, and which you can reach. Read the conventions it
+   prints and follow them. Cost here is set by
    how many modules the app has, not how large it is, so this is cheap on an app
    of any size.
    A module with a command's name (`tasks`, `data`, `events`, …) is written with `./`:
    `a2app <dir> ./tasks` is the place, `a2app <dir> tasks` the command.
-2. **Walk to what you need.** `a2app <dir> <module>` → its entities and
-   module-level operations. `a2app <dir> <module> <entity>` → that entity's
+2. **Walk to what you need.** `a2app <dir> <module>` → its entities, and each
+   module-level operation as the line that calls it, parameters and all; add
+   `--help` after an operation for what each parameter means. `a2app <dir> <module> <entity>` → that entity's
    fields (with enum values) and the operations that act on it. `a2app <dir>
    <module> <entity> <id>` → one record, and which operations its **current
    state** allows.
@@ -198,9 +204,11 @@ design.
    branch and backtracking.
 3. **Act in place.** `a2app <dir> <module> <entity> <id> <operation> --param value`.
    The path is what identifies the operation, so you invoke it where you found
-   it. A `destructive` operation returns `approval_required` with a
-   content-addressed key for that exact call, and what it would do where the app
-   says; the human approves, then you re-invoke with the key — you never self-approve.
+   it. Many records at once: `--items '[{...},{...}]'`, one object of the
+   operation's parameters per record; other flags apply to every item. A
+   `destructive` operation called with an agent's credential answers with the link a
+   person approves it at: send it to them, then run the same command again for the
+   result.
    A record screen marks an unavailable operation `blocked`, with the reason
    drawn from that record's own values. **Believe it**: the app refuses the call on
    every transport (`operation_blocked`). Retrying a blocked operation, or routing

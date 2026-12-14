@@ -422,78 +422,83 @@ checks:
     request: { method: POST, path: /api/ops/finish-card, token: full, body: { card: card_nope } }
     expect: { status: 200 }
 
-  # --- Approval --------------------------------------------------------------
-  - name: a destructive op without approval returns the content-addressed key
+  # --- Approval (spec/v0_2/approvals.md) -------------------------------------
+  - name: an agent's destructive call waits for a person, with the link they decide it at
     request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
     expect:
       status: 428
-      match: { code: approval_required }
-      has: [approvalKey]
-      save: { approval: approvalKey }
+      match: { code: approval_required, approval.status: pending }
+      has: [approval.id, approval.url, approval.expiresAt]
+      absent: [approvalKey, preview]
+      save: { approval: approval.id }
 
-  - name: re-invoking with the key executes the operation
-    request:
-      method: POST
-      path: /api/ops/archive-board
-      token: full
-      headers: { x-a2app-approval: "${approval}" }
-      body: {}
+  - name: asking again finds the same request
+    request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
+    expect:
+      status: 428
+      match: { approval.id: "${approval}" }
+
+  - name: an agent cannot decide a request
+    request: { method: POST, path: "/api/_a2app/approvals/${approval}", token: full, body: { approve: true } }
+    expect:
+      status: 403
+      match: { code: not_a_person }
+
+  - name: another agent does not see it
+    request: { method: GET, path: "/api/_a2app/approvals/${approval}", token: a2app_conformance_second }
+    expect:
+      status: 404
+      match: { code: approval_not_found }
+
+  - name: the agent that asked sees it
+    request: { method: GET, path: "/api/_a2app/approvals/${approval}", token: full }
+    expect:
+      status: 200
+      match: { approval.id: "${approval}", approval.status: pending, approval.operation: archive-board }
+
+  - name: a person approves it, and it runs
+    request: { method: POST, path: "/api/_a2app/approvals/${approval}", token: a2app_conformance_admin, body: { approve: true } }
+    expect:
+      status: 200
+      match: { approval.status: done, approval.operation: archive-board }
+      has: [approval.result, approval.decidedAt]
+
+  - name: the agent's same call collects the result
+    request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
+    expect:
+      status: 200
+      match: { ok: true, operation: archive-board, approval.status: done }
+
+  - name: once collected, the same call asks anew
+    request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
+    expect:
+      status: 428
+      match: { code: approval_required, approval.status: pending }
+      save: { declineMe: approval.id }
+
+  - name: a person declines
+    request: { method: POST, path: "/api/_a2app/approvals/${declineMe}", token: a2app_conformance_admin, body: { approve: false } }
+    expect:
+      status: 200
+      match: { approval.status: declined }
+
+  - name: a decided request is not decided again
+    request: { method: POST, path: "/api/_a2app/approvals/${declineMe}", token: a2app_conformance_admin, body: { approve: true } }
+    expect:
+      status: 409
+      match: { code: approval_decided }
+
+  - name: the agent is told it was declined
+    request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
+    expect:
+      status: 403
+      match: { code: approval_declined, approval.status: declined }
+
+  - name: a person's own call runs without asking
+    request: { method: POST, path: /api/ops/archive-board, token: a2app_conformance_admin, body: {} }
     expect:
       status: 200
       match: { ok: true, operation: archive-board }
-
-  - name: the first ask says it is one
-    request: { method: POST, path: /api/ops/archive-board, token: full, body: {} }
-    expect:
-      status: 428
-      match: { code: approval_required, reason: asked }
-      absent: [preview]
-      save: { callerKey: approvalKey }
-
-  - name: a key works only for the credential that asked
-    request:
-      method: POST
-      path: /api/ops/archive-board
-      token: a2app_conformance_second
-      headers: { x-a2app-approval: "${callerKey}" }
-      body: {}
-    expect:
-      status: 428
-      match: { code: approval_required, reason: spent }
-
-  - name: a key is for one call
-    request:
-      method: POST
-      path: /api/ops/clear-done
-      token: full
-      headers: { x-a2app-approval: "${callerKey}" }
-      body: { list: list_todo }
-    expect:
-      status: 428
-      match: { code: approval_required, reason: mismatch }
-
-  - name: a refused key comes with one that works
-    request:
-      method: POST
-      path: /api/ops/archive-board
-      token: full
-      headers: { x-a2app-approval: not-a-key }
-      body: {}
-    expect:
-      status: 428
-      match: { reason: mismatch }
-      save: { handedBack: approvalKey }
-
-  - name: and it does
-    request:
-      method: POST
-      path: /api/ops/archive-board
-      token: full
-      headers: { x-a2app-approval: "${handedBack}" }
-      body: {}
-    expect:
-      status: 200
-      match: { ok: true }
 
   # --- Previews (spec/v0_2/approvals.md section 3) ---------------------------
   - name: a list for it
@@ -512,41 +517,95 @@ checks:
     request: { method: POST, path: /api/ops/clear-done, token: full, body: { list: "${clearList}" } }
     expect:
       status: 428
-      match: { code: approval_required, reason: asked, previewOperation: list-done, preview.cards.0.title: Done first }
+      match: { code: approval_required, previewOperation: list-done, preview.cards.0.title: Done first }
       len: { preview.cards: 1 }
-      save: { approvedOne: approvalKey }
+      save: { clearOne: approval.id }
 
-  - name: an unrelated write
-    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: Unrelated } }
-    expect: { status: 200 }
-
-  - name: and one more done card, which is not unrelated
+  - name: and one more done card
     request: { method: POST, path: /api/collections/cards/records, token: full, body: { title: Done second, done: true, list: "${clearList}" } }
     expect:
       status: 200
       save: { secondDone: id }
 
-  - name: what it would do has changed, so nothing runs
-    request: { method: POST, path: /api/ops/clear-done, token: full, headers: { x-a2app-approval: "${approvedOne}" }, body: { list: "${clearList}" } }
+  - name: what it would do has changed, so approving runs nothing
+    request: { method: POST, path: "/api/_a2app/approvals/${clearOne}", token: a2app_conformance_admin, body: { approve: true } }
     expect:
-      status: 428
-      match: { code: approval_required, reason: changed }
-      len: { preview.cards: 2 }
-      save: { approvedTwo: approvalKey }
+      status: 200
+      match: { approval.status: changed }
 
   - name: both are still there
     request: { method: GET, path: "/api/collections/cards/records/${firstDone}", token: full }
     expect: { status: 200 }
 
-  - name: an unrelated write does not end an approval
-    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: Unrelated too } }
+  - name: asked again, it shows what it would do now
+    request: { method: POST, path: /api/ops/clear-done, token: full, body: { list: "${clearList}" } }
+    expect:
+      status: 428
+      match: { code: approval_required }
+      len: { preview.cards: 2 }
+      save: { clearTwo: approval.id }
+
+  - name: an unrelated write does not end a request
+    request: { method: POST, path: /api/collections/lists/records, token: full, body: { title: Unrelated } }
     expect: { status: 200 }
 
   - name: approved as it now is, it runs
-    request: { method: POST, path: /api/ops/clear-done, token: full, headers: { x-a2app-approval: "${approvedTwo}" }, body: { list: "${clearList}" } }
+    request: { method: POST, path: "/api/_a2app/approvals/${clearTwo}", token: a2app_conformance_admin, body: { approve: true } }
     expect:
       status: 200
-      match: { result.removed: 2 }
+      match: { approval.status: done, approval.result.removed: 2 }
+
+  # --- Many in one call ------------------------------------------------------
+  - name: items run an operation once per item
+    request: { method: POST, path: /api/ops/count-cards, token: full, body: { items: [{}, {}] } }
+    expect:
+      status: 200
+      match: { ok: true, operation: count-cards }
+      len: { results: 2 }
+
+  - name: every item is checked before any runs
+    request: { method: POST, path: /api/ops/list-done, token: full, body: { items: [{ list: "${clearList}" }, {}] } }
+    expect:
+      status: 400
+      match: { code: missing_required, item: 1 }
+
+  - name: items that are not a list of objects are refused
+    request: { method: POST, path: /api/ops/count-cards, token: full, body: { items: "two" } }
+    expect:
+      status: 400
+      match: { field: items }
+
+  # --- What an agent reads before it acts -------------------------------------
+  - name: a module shows each operation as the line that calls it
+    request: { method: GET, path: /api/_a2app/describe/board, token: full }
+    expect:
+      status: 200
+      match: { level: module }
+      has: [operations.0.signature]
+
+  - name: an operation opens in full
+    request: { method: GET, path: /api/_a2app/describe/board/clear-done, token: full }
+    expect:
+      status: 200
+      match: { level: operation, name: clear-done, params.list.type: ref, params.list.entity: lists, signature: "--list <ref:lists>" }
+
+  - name: an operation outside the grant stays, with the reason
+    request: { method: GET, path: /api/_a2app/describe/board, token: readonly }
+    expect:
+      status: 200
+      has: [operations.0.blocked]
+
+  - name: whoami writes a whole grant as *
+    request: { method: GET, path: /api/_a2app/whoami, token: full }
+    expect:
+      status: 200
+      match: { scopes: ["*"] }
+
+  - name: the conventions say how to run many in one call
+    request: { method: GET, path: /api/_a2app/describe, token: full }
+    expect:
+      status: 200
+      has: [conventions.many]
 
   - name: a non-destructive op runs without approval
     request: { method: POST, path: /api/ops/count-cards, token: full, body: {} }

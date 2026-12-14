@@ -60,6 +60,8 @@ export interface DescribeField {
   entity?: string;
   /** e.g. "YYYY-MM-DD" for a day-key field */
   format?: string;
+  /** what a parameter is for, on the operation level */
+  description?: string;
 }
 
 export interface OperationDecl {
@@ -75,6 +77,8 @@ export interface OperationDecl {
   preview?: string;
   /** typed parameters, in the same vocabulary as entity fields */
   params: Record<string, DescribeField>;
+  /** why this caller cannot run it: it is outside the caller's grant */
+  blocked?: string;
 }
 
 /* ------------------------------------------------- describe: the six levels */
@@ -87,10 +91,12 @@ export interface OperationDecl {
 export type DescribeLevel =
   | DescribeRoot
   | DescribeModule
+  | DescribeOperation
   | DescribeEntity
   | DescribeRecord
   | DescribeRelation
-  | DescribeFind;
+  | DescribeFind
+  | DescribeManual;
 
 /** How much of a module the calling credential can use: everything in it, some
  *  of what changes it, nothing that changes it, or nothing. */
@@ -108,17 +114,59 @@ export interface DescribeRoot {
     access: ModuleAccess;
   }[];
   conventions: Record<string, unknown>;
+  /** modules left off to fit the budget; always reported, never silent */
+  truncated?: number;
   next: string[];
 }
 
-/** A module's contents by name, never by schema. */
+/** A module's contents: its entities by name, its operations as the line that
+ *  calls each. */
 export interface DescribeModule {
   level: "module";
   path: string;
   summary?: string;
   entities: { name: string; summary?: string }[];
-  operations: { name: string; summary?: string; destructive: boolean }[];
+  operations: {
+    name: string;
+    summary?: string;
+    destructive: boolean;
+    readOnly?: boolean;
+    /** the parameters as a caller writes them: `--a <type> [--b <x|y>]` (absent on `?all=true`) */
+    signature?: string;
+    /** why this caller cannot run it: it is outside the caller's grant */
+    blocked?: string;
+  }[];
   /** entries omitted to fit the budget; always reported, never silent */
+  truncated?: number;
+  next: string[];
+}
+
+/** One operation in full: what it does, and every parameter with its meaning. */
+export interface DescribeOperation {
+  level: "operation";
+  path: string;
+  name: string;
+  description?: string;
+  destructive: boolean;
+  readOnly?: boolean;
+  idempotent?: boolean;
+  entity?: string;
+  appliesWhen?: unknown;
+  preview?: string;
+  params: Record<string, DescribeField>;
+  signature: string;
+  blocked?: string;
+  next: string[];
+}
+
+/** The app's manual, its `AGENT_APP.md`: read once, before walking. */
+export interface DescribeManual {
+  level: "manual";
+  app: { id: string; name?: string | null };
+  chars: number;
+  /** null: the app has no manual */
+  text: string | null;
+  /** characters left off a manual longer than its budget; `?all=true` returns them */
   truncated?: number;
   next: string[];
 }
@@ -209,7 +257,8 @@ export interface Whoami {
   role?: "owner" | "member";
   /** 0.2: when the presented credential stops working (null: never / none) */
   expiresAt?: string | null;
-  /** effective scopes: the grant intersected with what the principal may do now */
+  /** effective scopes: the grant intersected with what the principal may do now;
+   *  `["*"]` when that is everything the app declares */
   scopes: string[];
 }
 

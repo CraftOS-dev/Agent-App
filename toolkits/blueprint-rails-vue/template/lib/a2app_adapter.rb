@@ -1,15 +1,16 @@
 # A2App adapter (SYSTEM-OWNED — hash-locked in the ownership canon).
 #
 # A faithful Ruby port of the A2App served surface: identity, describe, whoami,
-# context, guarded records CRUD, declared operations (with approval for
-# destructive ops, and a preview of what they would do), the same requests over
-# MCP (spec/v0_2/transports.md), the app->agent task/event plane, and protocol
+# context, guarded records CRUD, declared operations (an agent's destructive
+# call waits for a person's approval, shown a preview of what it would do; any
+# operation runs for many items in one call), the app's manual, the same
+# requests over MCP (spec/v0_2/transports.md), the app->agent task/event plane, and protocol
 # 0.2's principals (spec/v0_2/auth.md): accounts, sessions and invites on a
 # multi-user app, delegated agent credentials held only as hashes, device-code
 # sign-in, task credentials, record ownership, and the user ceiling. It
 # enforces the fixed validation chain: origin -> credential -> scope -> guard
 # -> backend -> read-back. Records and all adapter state (credentials,
-# accounts, tasks, events, approvals, idempotency keys, the audit log)
+# accounts, tasks, events, approval requests, idempotency keys, the audit log)
 # persist in SQLite (the `sqlite3` gem — see SqliteStore), so the live
 # database is a real on-disk file inside the toolkit's declared lifecycle
 # dataDir.
@@ -43,7 +44,7 @@ module A2appAdapter
   # JavaScript's semantics, for the places where a value's meaning depends on
   # them: what counts as whitespace, what Number() makes of a string, how a
   # number prints, how long a string is, the order keys sort in, and RFC 8785
-  # canonical JSON. A body, a query string or an approval key is read here
+  # canonical JSON. A body, a query string or a call fingerprint is read here
   # exactly as adapter-core reads it. Parity oracles: ECMA-262, and
   # adapters/adapter-core/src/canon.ts for the canonical form.
   module Js
@@ -52,6 +53,7 @@ module A2appAdapter
     # WhiteSpace and LineTerminator: what String#trim and Number() strip.
     SPACE = '[\t\n\x0B\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]'
     TRIM_RE = Regexp.new("\\A#{SPACE}+|#{SPACE}+\\z")
+    TRIM_END_RE = Regexp.new("#{SPACE}+\\z")
     DECIMAL_RE = /\A([+-]?)(?:(Infinity)|(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?\z/
     RADIX_RE = /\A0(?:[xX](\h+)|[oO]([0-7]+)|[bB]([01]+))\z/
     # The largest integer a double holds exactly.
@@ -63,10 +65,23 @@ module A2appAdapter
       s.gsub(TRIM_RE, "")
     end
 
+    # String#trimEnd.
+    def trim_end(s)
+      s.sub(TRIM_END_RE, "")
+    end
+
     # String#length (UTF-16 code units), so a length limit holds at the same
     # character on every stack.
     def length(s)
       s.each_codepoint.sum { |c| c > 0xFFFF ? 2 : 1 }
+    end
+
+    # String#slice(0, n): the first `n` UTF-16 code units. A pair cut in half
+    # loses its first half too, so what is kept is valid text.
+    def slice_units(s, n)
+      return s if length(s) <= n
+      utf16(s).byteslice(0, 2 * [n, 0].max).force_encoding(Encoding::UTF_16BE)
+              .encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "")
     end
 
     # A string as UTF-16 code units, for comparing: JavaScript orders strings
@@ -169,8 +184,8 @@ module A2appAdapter
       JSON.generate(value(v))
     end
 
-    # RFC 8785 canonical JSON (the JCS serialization adapter-core's approval
-    # key and task dedup key are hashed over): keys sorted by UTF-16 code
+    # RFC 8785 canonical JSON (the JCS serialization adapter-core's call
+    # fingerprint and task dedup key are hashed over): keys sorted by UTF-16 code
     # unit, numbers in their shortest form, minimal string escaping.
     def canonicalize(v)
       case v
@@ -532,6 +547,14 @@ module A2appAdapter
     "DUPLICATE_REQUEST" => "duplicate_request",
     "OPERATION_BLOCKED" => "operation_blocked",
     "APPROVAL_REQUIRED" => "approval_required",
+    # A person declined the call (spec/v0_2/approvals.md).
+    "APPROVAL_DECLINED" => "approval_declined",
+    # What the call would do changed before a person approved it; nothing ran.
+    "APPROVAL_CHANGED" => "approval_changed",
+    # No approval request with that id, or not one this caller may see.
+    "APPROVAL_NOT_FOUND" => "approval_not_found",
+    # The request was decided already.
+    "APPROVAL_DECIDED" => "approval_decided",
     "INSUFFICIENT_SCOPE" => "insufficient_scope",
     "AMBIGUOUS_REF" => "ambiguous_ref",
     "INVALID_FILTER" => "invalid_filter",
@@ -578,7 +601,15 @@ module A2appAdapter
   # fails with `redelivery_exhausted` instead of cycling forever.
   TASK_MAX_DELIVERIES = 5
 
-  DESCRIBE_BUDGET_CHARS = 2000
+  # The most one describe level may hold, in characters. Parity oracle:
+  # `DESCRIBE_BUDGET_CHARS` in @a2app/rules.
+  DESCRIBE_BUDGET_CHARS = 5000
+  # The most of the app's manual one read returns, in characters; `?all=true`
+  # returns it whole. Parity oracle: `MANUAL_BUDGET_CHARS` in @a2app/rules.
+  MANUAL_BUDGET_CHARS = 12_000
+  # The describe path of the app's manual (A2APP-SPEC 3.7). No module may have
+  # this name. Parity oracle: `MANUAL_PATH` in @a2app/rules.
+  MANUAL_PATH = "manual"
 
   DEFAULT_RATE_LIMITS = { "data" => 1200, "ops" => 300 }.freeze
 
@@ -1085,12 +1116,33 @@ module A2appAdapter
       value
     end
 
-    # The content-addressed approval key for one exact operation call: the
-    # hex SHA-256 of the RFC 8785 serialization of {operation, args}. The same
-    # call gets the same key on every stack; no argument variant shares it.
-    # Parity oracle: `approvalKey` in adapters/adapter-core/src/canon.ts.
-    def approval_key(name, args)
+    # The fingerprint of one exact operation call: the hex SHA-256 of the RFC
+    # 8785 serialization of {operation, args}. The same call has the same
+    # fingerprint on every stack; no argument variant shares it. An approval
+    # request is found by it, so asking again for the same call finds the
+    # request already open. It is never a credential: a person's decision is
+    # what runs the call. Parity oracle: `callFingerprint` in
+    # adapters/adapter-core/src/canon.ts.
+    def call_fingerprint(name, args)
       Digest::SHA256.hexdigest(Js.canonicalize({ "operation" => name, "args" => args.nil? ? {} : args }))
+    end
+
+    # An operation's parameters in the form a caller writes them: `--name
+    # <type>` when required, `[--name <type>]` when not, in declared order. An
+    # enum shows its values (`<draft|paid>`), a ref the entity its id names
+    # (`<ref:tables>`). Parity oracle: `signatureOf` in @a2app/rules.
+    def signature_of(params)
+      (params.is_a?(Hash) ? params : {}).map do |name, p|
+        p = {} unless p.is_a?(Hash)
+        type = p.key?("type") ? Js.string(p["type"]) : "undefined"
+        values = p["values"]
+        if values.is_a?(Array) && !values.empty?
+          type = Js.join(values, "|")
+        elsif p["entity"] && p["entity"] != "" && %w[ref list<ref>].include?(p["type"])
+          type = "#{p["type"]}:#{Js.string(p["entity"])}"
+        end
+        p["required"] == true ? "--#{name} <#{type}>" : "[--#{name} <#{type}>]"
+      end.join(" ")
     end
 
     # A request body as adapter-core reads it through Object.keys: an object
@@ -1143,7 +1195,7 @@ module A2appAdapter
   # ------------------------------------------------------------------ store
 
   # Records plus adapter-owned state: credentials and the auth tables,
-  # idempotency keys, approvals, the event log, the task queue and the audit
+  # idempotency keys, approval requests, the event log, the task queue and the audit
   # log. Parity oracle: adapters/adapter-core/src/store.ts. This base class
   # keeps everything in memory — the disposable variant for tests and tooling;
   # the blueprint's live store is SqliteStore below, with the same interface,
@@ -1155,13 +1207,12 @@ module A2appAdapter
     include Rules
 
     # The keyed tables the auth layer owns (spec/v0_2/auth.md): accounts,
-    # sessions, invites and device codes. Rows are keyed by id or by the hash
-    # of the secret that finds them; no secret is ever a key or a value.
-    AUTH_TABLES = %w[users sessions invites devices].freeze
-    # A retried write arrives within a day; an approval is for a decision made
-    # now.
+    # sessions, invites and device codes; and the approval requests a person
+    # decides (spec/v0_2/approvals.md). Rows are keyed by id or by the hash of
+    # the secret that finds them; no secret is ever a key or a value.
+    AUTH_TABLES = %w[users sessions invites devices approvals].freeze
+    # A retried write arrives within a day.
     IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
-    APPROVAL_TTL_MS = 10 * 60 * 1000
     # The event log and the audit log are rings: the oldest entries fall off
     # the back, and `seq` keeps counting across the prune, so a saved event
     # cursor stays good.
@@ -1200,7 +1251,6 @@ module A2appAdapter
       @grant_tokens = {}
       @tables = AUTH_TABLES.to_h { |t| [t, {}] }
       @idem = {}
-      @approvals = {}
       @events = []
       @event_seq = 0
       @tasks = {}
@@ -1325,7 +1375,7 @@ module A2appAdapter
       @lock.synchronize { @tables.fetch(table).to_a }
     end
 
-    # idempotency / approvals ----------------------------------------------
+    # idempotency -----------------------------------------------------------
 
     # What an idempotency key already produced in `scope` (an entity for a
     # create, `entity#id` for an update, `op:<name>` for an operation), or
@@ -1344,19 +1394,6 @@ module A2appAdapter
 
     def idem_put(scope, key, record_id)
       @lock.synchronize { @idem[[scope, key]] = { "recordId" => record_id, "at" => time_ms } }
-    end
-
-    # An approval key lives 10 minutes.
-    def approval_issue(key)
-      @lock.synchronize { @approvals[key] = time_ms + APPROVAL_TTL_MS }
-    end
-
-    # True once for a key that was issued and has not expired; never again.
-    def approval_consume(key)
-      @lock.synchronize do
-        expires = @approvals.delete(key)
-        !expires.nil? && expires >= time_ms
-      end
     end
 
     # events ----------------------------------------------------------------
@@ -1520,7 +1557,7 @@ module A2appAdapter
   # The adapter's state lives here too, in tables of its own, never among the
   # records, because a restart is exactly when it is needed: a retried POST
   # arrives (idempotency keys), an agent resumes reading events from its
-  # cursor, a person approves the destructive call they were asked about, a
+  # cursor, a person decides the approval request an agent opened, a
   # bridge finishes a task with that task's credential. Nobody is signed out
   # and no credential is forgotten.
   #
@@ -1540,9 +1577,9 @@ module A2appAdapter
       "at INTEGER NOT NULL, PRIMARY KEY (entity, key))",
       "CREATE TABLE IF NOT EXISTS grants (credential_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, " \
       "data TEXT NOT NULL)",
+      # The auth tables and the approval requests, each row JSON under its key.
       "CREATE TABLE IF NOT EXISTS auth_rows (tbl TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, " \
       "PRIMARY KEY (tbl, key))",
-      "CREATE TABLE IF NOT EXISTS approvals (key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
       # AUTOINCREMENT: a seq is never reused, even after the ring dropped it.
       "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
@@ -1674,12 +1711,13 @@ module A2appAdapter
       @lock.synchronize { @db.execute("DELETE FROM auth_rows WHERE tbl = ? AND key = ?", [table, key]) }
     end
 
+    # In the order the rows were first put, as the in-memory store keeps them.
     def rows_of(table)
-      found = @lock.synchronize { @db.execute("SELECT key, data FROM auth_rows WHERE tbl = ?", [table]) }
+      found = @lock.synchronize { @db.execute("SELECT key, data FROM auth_rows WHERE tbl = ? ORDER BY rowid", [table]) }
       found.map { |key, data| [key, JSON.parse(data)] }
     end
 
-    # idempotency / approvals ----------------------------------------------
+    # idempotency -----------------------------------------------------------
     def idem_get(scope, key)
       @lock.synchronize do
         found = @db.get_first_row("SELECT rec_id, at FROM idem WHERE entity = ? AND key = ?", [scope, key])
@@ -1699,28 +1737,6 @@ module A2appAdapter
           "ON CONFLICT (entity, key) DO UPDATE SET rec_id = excluded.rec_id, at = excluded.at",
           [scope, key, record_id, time_ms]
         )
-      end
-    end
-
-    def approval_issue(key)
-      now = time_ms
-      @lock.synchronize do
-        # An expired key can never be consumed: drop those as new ones come.
-        @db.execute("DELETE FROM approvals WHERE expires_at < ?", [now])
-        @db.execute(
-          "INSERT INTO approvals (key, expires_at) VALUES (?, ?) " \
-          "ON CONFLICT (key) DO UPDATE SET expires_at = excluded.expires_at",
-          [key, now + APPROVAL_TTL_MS]
-        )
-      end
-    end
-
-    def approval_consume(key)
-      @lock.synchronize do
-        found = @db.get_first_row("SELECT expires_at FROM approvals WHERE key = ?", [key])
-        next false if found.nil?
-        @db.execute("DELETE FROM approvals WHERE key = ?", [key])
-        found[0] >= time_ms
       end
     end
 
@@ -2023,72 +2039,105 @@ module A2appAdapter
 
   # -------------------------------------------------------------- approvals
 
-  # Asking for approval (spec/v0_2/approvals.md). Parity oracle:
-  # adapters/adapter-core/src/approval.ts.
+  # A person's approval (A2APP-SPEC 7, spec/v0_2/approvals.md). Parity oracle:
+  # adapters/adapter-core/src/approval.ts, and `viaApproval` and
+  # `handleApprovals` in server.ts (Adapter#via_approval and
+  # Adapter#handle_approvals here).
   #
-  # A destructive call is refused once, with a key, and runs when the key comes
-  # back. The key says what was approved: the operation, its arguments, and —
-  # when the operation names a preview — what the app said the call would do.
-  # So an approval ends when the thing it would do changes, and not when
-  # anything else does.
+  # An agent's call to a destructive operation does not run: it opens a
+  # request, and a person decides it on the app's account page (or wherever the
+  # harness shows that page). Approving runs the call, as the agent that asked,
+  # with the arguments the person saw. The agent collects the outcome by making
+  # the same call again. Nothing the agent holds can approve anything: there is
+  # no key.
+  #
+  # A request is found again by the caller and the call's fingerprint, so
+  # asking twice for the same thing opens one request, and an agent that makes
+  # the call again while the person has not decided is told the same link.
+  # Requests are rows of the store's `approvals` table, so a restart keeps
+  # every one of them.
   module Approval
-    # Why a destructive call was not run: no key was presented (`asked`, the
-    # first ask); what it would do is not what was approved; the key expired,
-    # was used, or was issued to another caller; the key is for another call.
-    MESSAGES = {
-      "changed" => "What this call would do has changed since it was approved. Nothing was run: see `preview`, and ask again.",
-      "spent" => "This approval key expired, was already used, or was issued to another caller. Nothing was run: ask again.",
-      "mismatch" => "Approval key does not match this exact call. Nothing was run: ask again.",
-    }.freeze
+    # Where requests are kept.
+    TABLE = "approvals"
+    # How long a person has to decide.
+    PENDING_MS = 24 * 60 * 60 * 1000
+    # How long a decided request waits for the agent to collect it.
+    KEPT_MS = 24 * 60 * 60 * 1000
 
     module_function
 
-    # Judge one destructive call: nil to run it, or the refusal to send, as
-    # {"message", "extra"}. `preview` is what the operation's preview answered
-    # ({"operation", "result"}), or nil when it has none.
-    #
-    # Every refusal carries a key that works, issued to this caller: one that
-    # did not would send a caller that retries with it round for ever.
-    def judge(store, operation:, args:, ctx:, presented:, preview:)
-      args = {} if args.nil?
-      plain = Rules.approval_key(operation, args)
-      key = preview.nil? ? plain : preview_key(operation, args, preview["result"])
-      # Issued to the caller that asked, for this call: another caller's key,
-      # or the same caller's key for another call, is not in the table under
-      # this name.
-      entry = ->(k) { "#{ctx["credentialId"]}|#{ctx["principal"]}|#{plain}|#{k}" }
-
-      reason = "asked"
-      unless presented.nil? || presented.empty?
-        held = store.approval_consume(entry.call(presented))
-        return nil if held && presented == key
-        reason = held ? "changed" : presented == key ? "spent" : "mismatch"
+    # Drop requests nobody can use any more: undecided past their time, or
+    # decided and kept long enough for the agent to collect.
+    def prune(store, now_ms)
+      store.rows_of(TABLE).each do |id, row|
+        gone =
+          if row["status"] == "pending"
+            Rules.ms_of(row["expiresAt"]) <= now_ms
+          else
+            row["collected"] == true || Rules.ms_of(row["decidedAt"] || row["createdAt"]) + KEPT_MS <= now_ms
+          end
+        store.delete_row(TABLE, id) if gone
       end
-      store.approval_issue(entry.call(key))
+    end
 
-      extra = { "approvalKey" => key, "reason" => reason }
-      unless preview.nil?
-        shown, omitted = fit_preview(preview["result"])
-        extra["preview"] = shown
-        extra["previewOperation"] = preview["operation"]
-        extra["previewOmitted"] = omitted if omitted.positive?
+    # This caller's request for this call that the agent has not collected
+    # yet, or nil.
+    def open_request(store, ctx, call)
+      store.rows_of(TABLE).each do |_id, row|
+        next if row["collected"] == true || row["call"] != call
+        return row if row["credentialId"] == ctx["credentialId"] && row["principal"] == ctx["principal"]
       end
-      { "message" => MESSAGES[reason] || asking(operation, preview), "extra" => extra }
+      nil
     end
 
-    def asking(operation, preview)
-      "Operation \"#{operation}\" is destructive and requires approval." +
-        (preview.nil? ? "" : " What it would do is in `preview`.")
+    # Open a request for this call, as this caller. `preview` is what the
+    # operation's preview answered ({"operation", "result"}), or nil.
+    def ask(store, operation:, args:, call:, ctx:, preview:, now_ms:)
+      row = {
+        "id" => "apr_#{SecureRandom.hex(12)}", "operation" => operation, "args" => plain_json(args), "call" => call,
+        # who asked: the call runs as them
+        "credentialId" => ctx["credentialId"], "principal" => ctx["principal"], "agentName" => ctx["agentName"],
+        "role" => ctx["role"], "preview" => preview, "status" => "pending",
+        "createdAt" => Rules.iso_at(now_ms), "expiresAt" => Rules.iso_at(now_ms + PENDING_MS),
+        "decidedAt" => nil, "decidedBy" => nil,
+        # the agent has been given the outcome
+        "collected" => false,
+      }
+      store.put_row(TABLE, row["id"], row)
+      row
     end
 
-    # The key of a call with a preview: it covers the whole of the preview's
-    # answer, shown or cut.
-    def preview_key(operation, args, result)
-      Digest::SHA256.hexdigest(Js.canonicalize({ "operation" => operation, "args" => args, "preview" => result }))
+    # A request as the wire shows it. `url` is where a person decides it. The
+    # arguments and the preview are what the person is shown, so they are what
+    # is listed; the result and error are there once it ran.
+    def wire(row, url)
+      out = {
+        "id" => row["id"], "status" => row["status"], "url" => url, "operation" => row["operation"],
+        "args" => row["args"], "agentName" => row["agentName"], "principal" => row["principal"],
+        "createdAt" => row["createdAt"], "expiresAt" => row["expiresAt"],
+      }
+      unless row["preview"].nil?
+        shown, omitted = fit_preview(row["preview"]["result"])
+        out["preview"] = shown
+        out["previewOperation"] = row["preview"]["operation"]
+        out["previewOmitted"] = omitted if omitted.positive?
+      end
+      out["decidedAt"] = row["decidedAt"] unless row["decidedAt"].nil?
+      out["decidedBy"] = row["decidedBy"] unless row["decidedBy"].nil?
+      out["result"] = row["result"] if row["status"] == "done"
+      out["error"] = row["error"] unless row["error"].nil?
+      out
     end
 
-    # A preview's answer with anything JSON does not carry removed, so the key
-    # is computed over what a caller is shown.
+    # What an agent is told when its call waits for a person.
+    def message(operation, url)
+      "\"#{operation}\" needs a person's approval before it runs. " \
+        "Send the person this link to approve it: #{url} " \
+        "Once they approve, it runs: make the same call again to get its result."
+    end
+
+    # A value with anything JSON does not carry removed, so a preview compares
+    # as what a caller is shown, and a request keeps what a restart would.
     def plain_json(value)
       JSON.parse(Js.dump(value))
     end
@@ -2217,9 +2266,10 @@ module A2appAdapter
       {
         "name" => "describe",
         "description" =>
-          "One level of the app. No path: its modules. Then `module`, `module/entity` (fields, operations) and " \
-          "`module/entity/id` (what that record allows now). `next` names the moves from here. The other tools take " \
-          "an entity or operation by its own name, without the path.",
+          "One level of the app. No path: its modules. `manual`: the app's manual, read first. `module`: entities, " \
+          "and operations with their parameters. `module/operation`: one in full. `module/entity`: fields, operations. " \
+          "`module/entity/id`: what that record allows now. `next` names the moves. Other tools take an entity or " \
+          "operation by its own name.",
         "properties" => {
           "path" => { "type" => "string" },
           "find" => { "type" => "string", "description" => "Search names instead; answers with paths." },
@@ -2278,13 +2328,12 @@ module A2appAdapter
       {
         "name" => "run_operation",
         "description" =>
-          "Run an operation. A destructive one answers approval_required with an approvalKey for that exact call, and " \
-          "what it would do in `preview` where the app says: a person approves it, and the same call is made again " \
-          "with `approval`.",
+          "Run an operation; `args.items`, a list of argument objects, runs it once per item. A destructive one waits " \
+          "for a person: approval_required carries a link to send them (and `preview`, what it would do); once they " \
+          "approve it runs, and the same call again returns its result.",
         "properties" => {
           "operation" => { "type" => "string" },
-          "args" => { "type" => "object", "description" => "Its declared parameters." },
-          "approval" => { "type" => "string", "description" => "The approvalKey a person approved." },
+          "args" => { "type" => "object", "description" => "Its declared parameters; `items` for many." },
           "idempotencyKey" => IDEMPOTENCY,
         },
         "required" => ["operation"],
@@ -2330,11 +2379,11 @@ module A2appAdapter
 
     # What the caller as a program does not carry. What a browser adds is
     # dropped (a session cookie is a person, and an Origin makes the adapter
-    # treat a caller as the app's own page), and so are the keys a tool takes
-    # as arguments: a header a client sends on every call would otherwise
-    # approve, or dedupe, calls nobody meant it for.
+    # treat a caller as the app's own page), and so is the key a tool takes as
+    # an argument: a header a client sends on every call would otherwise dedupe
+    # calls nobody meant it for.
     DROPPED_HEADERS = %w[
-      cookie origin referer authorization idempotency-key x-a2app-approval x-lui-approval content-length content-type
+      cookie origin referer authorization idempotency-key content-length content-type
     ].freeze
     BEARER_RE = /\ABearer[ ]+((?:(?!#{Js::SPACE}).)+)[ ]*\z/i
     BASE64_RE = %r{\A=\?base64\?([A-Za-z0-9+/]*={0,2})\?=\z}
@@ -2672,7 +2721,7 @@ module A2appAdapter
         send_request(headers, "POST", "/api/ops/#{Js.encode_uri_component(operation)}", body: args["args"] || {})
       when "run_operation"
         send_request(headers, "POST", "/api/ops/#{segment.call(args["operation"])}", body: args["args"] || {},
-                     extra: keyed.merge("x-a2app-approval" => str.call(args["approval"])))
+                     extra: keyed)
       when "whoami"
         call_whoami(headers)
       when "tasks"
@@ -2775,11 +2824,13 @@ module A2appAdapter
     # list, spec/v0_2/transports.md §2): without `mcp` in it the app serves no
     # MCP endpoint. `audit` replaces where audit entries go (the store's ring
     # by default); `rate_limits` overrides requests per minute per caller and
-    # class.
+    # class. `manual_path` is the app's manual, its AGENT_APP.md (A2APP-SPEC
+    # 3.7), read on each request so an edit to it is what the next agent reads;
+    # absent or unreadable, the app has no manual.
     def initialize(app_id:, app_name:, entities:, operations:, store:, token:,
                    modules: nil, allowed_origins: nil, public_url: nil, operation_runners: nil, events: nil,
                    auth_mode: "none", permissions_of: nil, capabilities: nil, transports: Transports::KINDS,
-                   credential_hint: nil, env: nil, app_version: nil, audit: nil, rate_limits: nil)
+                   credential_hint: nil, env: nil, app_version: nil, audit: nil, rate_limits: nil, manual_path: nil)
       @app_id = app_id
       @app_name = app_name
       # {name => {"fields" => [...], "module" => str, "summary"?, "auth"?, "writeAllow"?, "ownedBy"?}}
@@ -2832,6 +2883,7 @@ module A2appAdapter
         @allowed_hosts["#{uri.hostname.downcase}:#{uri.port}"] = true
       end
       @runners = operation_runners || {}
+      @manual_path = manual_path
       @mcp = mcp_endpoint
       @credential_hint = credential_hint || "A credential for this app goes in X-A2App-Token: the value of A2APP_TOKEN where it is this app's, or one a person creates at /_a2app/account. The a2app CLI in the app's directory uses the app's own."
       @env = env
@@ -2851,6 +2903,10 @@ module A2appAdapter
       # A task action reads a task's state and writes the next one; under
       # Puma's threads that is one step, so two agents cannot both claim it.
       @task_lock = Mutex.new
+      # Each approval step is one step too: finding or opening a request, and
+      # deciding one. Without it two approvals of one request, sent together,
+      # would both run the call.
+      @approval_lock = Monitor.new
       # Per app: browsers do not separate cookies by port, so two apps on one
       # machine would otherwise sign each other out.
       @session_cookie_name = "a2app_session_#{app_id}"
@@ -2908,6 +2964,9 @@ module A2appAdapter
       seen = {}
       @modules.each do |m|
         problems << "duplicate module \"#{m["name"]}\"" if seen[m["name"]]
+        if m["name"] == MANUAL_PATH
+          problems << "a module may not be named \"#{MANUAL_PATH}\": describe/#{MANUAL_PATH} is the app's manual"
+        end
         seen[m["name"]] = true
       end
 
@@ -3157,13 +3216,16 @@ module A2appAdapter
         row
       end
 
+      # The manual comes first: read once, it answers what a walk would take
+      # many screens to piece together.
+      first = manual.nil? ? [] : ["describe/#{MANUAL_PATH}"]
       build = lambda do |rows, truncated, summaries|
         level = {
           "level" => "root",
           "app" => { "id" => @app_id, "name" => @app_name },
           "modules" => summaries ? rows : rows.map { |r| r.except("summary") },
           "conventions" => self.class.conventions.merge("transports" => Mcp.order_text(@transports, limited)),
-          "next" => truncated.positive? ? ROOT_NEXT + ["describe?all=true"] : ROOT_NEXT,
+          "next" => first + ROOT_NEXT + (truncated.positive? ? ["describe?all=true"] : []),
         }
         level["truncated"] = truncated if truncated.positive?
         level
@@ -3180,41 +3242,164 @@ module A2appAdapter
       fit_list(modules) { |rows, truncated| build.call(rows, truncated, false) }
     end
 
+    # Why this caller cannot run an operation it can see, or nil when it can.
+    #
+    # An operation outside the caller's grant stays on its screen with this
+    # reason, as a blocked operation does on a record: an agent that cannot see
+    # why it may not run something retries it or invents a worse route, and a
+    # hidden operation is indistinguishable from one the app does not have.
+    # Parity oracle: `notInGrant` in adapters/adapter-core/src/describe.ts.
+    def not_in_grant(o, access)
+      access["run"].call(o["name"]) ? nil : "not in your grant (op:#{o["name"]}): ask the person for it"
+    end
+
+    # A module's contents: its entities by name and summary, and its
+    # operations as the line that calls each (A2APP-SPEC 3.2).
+    #
+    # An operation's parameters are what an agent needs to call it, and a
+    # module is where a module-level operation is found, so its signature is
+    # shown here: an agent reads a module once and can call anything on it.
+    # Detail goes before existence when the screen would overflow: operation
+    # summaries, then every summary, then trailing operations and entities,
+    # counted in `truncated`.
     def describe_module(mod, access, show_all)
+      name = mod["name"]
       owned = []
-      entities_of(mod["name"]).each do |name, d|
-        next unless access["read"].call(name)
-        row = { "name" => name }
+      entities_of(name).each do |entity, d|
+        next unless access["read"].call(entity)
+        row = { "name" => entity }
         row["summary"] = d["summary"] if d["summary"]
         owned << row
       end
-      ops = []
-      @operations.each do |o|
-        next if o["module"] != mod["name"] || !o["entity"].nil?
-        next unless access["run"].call(o["name"])
+      ops = @operations.select { |o| o["module"] == name && o["entity"].nil? }.map do |o|
         row = { "name" => o["name"] }
-        row["destructive"] = o["destructive"] if o.key?("destructive")
         row["summary"] = o["description"] if o["description"]
-        ops << row
+        row["destructive"] = o["destructive"] if o.key?("destructive")
+        row["readOnly"] = true if o["readOnly"]
+        row["signature"] = signature_of(o["params"])
+        blocked = not_in_grant(o, access)
+        row["blocked"] = blocked if blocked
+        row
       end
 
-      base_next = ["describe/#{mod["name"]}/{entity}"]
-      base_next << "#{mod["name"]} <operation> [--params]" unless ops.empty?
+      base_next = []
+      base_next << "describe/#{name}/{entity}" unless owned.empty?
+      # Each operation's own row is the line that calls it; the move here is
+      # to open one in full.
+      base_next << "describe/#{name}/{operation}" unless ops.empty?
 
-      build = lambda do |entity_rows, truncated|
+      build = lambda do |entity_rows, op_rows, truncated|
         level = {
           "level" => "module",
-          "path" => mod["name"],
+          "path" => name,
           "entities" => entity_rows,
-          "operations" => ops,
-          "next" => base_next + (truncated.positive? ? ["describe/#{mod["name"]}?all=true"] : []),
+          "operations" => op_rows,
+          "next" => base_next + (truncated.positive? ? ["describe/#{name}?all=true"] : []),
         }
         level["summary"] = mod["summary"] if mod["summary"]
         level["truncated"] = truncated if truncated.positive?
         level
       end
 
-      show_all ? build.call(owned, 0) : fit_list(owned, &build)
+      # `?all=true` returns every name, without signatures or summaries: the
+      # escape hatch that keeps a cut honest, bounded by being names only.
+      if show_all
+        return build.call(owned.map { |r| r.slice("name") }, ops.map { |r| r.slice("name", "destructive") }, 0)
+      end
+
+      fits = ->(level) { level_size(level) <= DESCRIBE_BUDGET_CHARS }
+      whole = build.call(owned, ops, 0)
+      return whole if fits.call(whole)
+      ops_bare = ops.map { |r| r.except("summary") }
+      without_op_summaries = build.call(owned, ops_bare, 0)
+      return without_op_summaries if fits.call(without_op_summaries)
+      entities_bare = owned.map { |r| r.except("summary") }
+      without_summaries = build.call(entities_bare, ops_bare, 0)
+      return without_summaries if fits.call(without_summaries)
+      # Still too wide: drop trailing operations, then trailing entities. The
+      # order the app declared decides what stays.
+      with_every_entity = fit_list(ops_bare) { |kept, cut| build.call(entities_bare, kept, cut) }
+      return with_every_entity if fits.call(with_every_entity) && !with_every_entity["operations"].empty?
+      fit_list(entities_bare) { |kept, cut| build.call(kept, [], cut + ops_bare.length) }
+    end
+
+    # One operation in full (A2APP-SPEC 3.3): what it does, and each parameter
+    # with its description, values and target. Reached at
+    # `describe/{module}/{operation}`, so the meaning of an argument is one
+    # call from the line that names it. Parity oracle: `buildOperation` in
+    # adapters/adapter-core/src/describe.ts.
+    def describe_operation(mod_name, o, access)
+      # Where it runs: an entity's operation at one of its records, a module's
+      # at the module. The parameters are on this screen, in `signature`.
+      call = o["entity"] ? "describe/#{mod_name}/#{o["entity"]}/{id}" : "#{mod_name} #{o["name"]}"
+      blocked = not_in_grant(o, access)
+      build = lambda do |params, description|
+        # `next` is set last, so it reads last.
+        level = { "level" => "operation", "path" => "#{mod_name}/#{o["name"]}", "name" => o["name"] }
+        level["description"] = description if description.is_a?(String) && !description.empty?
+        level["destructive"] = o["destructive"] if o.key?("destructive")
+        level["readOnly"] = true if o["readOnly"]
+        level["idempotent"] = true if o["idempotent"]
+        level["entity"] = o["entity"] if o["entity"]
+        level["appliesWhen"] = o["appliesWhen"] if o["appliesWhen"]
+        level["preview"] = o["preview"] if o["preview"]
+        level["params"] = params
+        level["signature"] = signature_of(o["params"])
+        level["blocked"] = blocked if blocked
+        level["next"] = [call, "describe/#{mod_name}"]
+        level
+      end
+      params = o["params"].is_a?(Hash) ? o["params"] : {}
+      description = o["description"]
+      whole = build.call(params, description)
+      return whole if level_size(whole) <= DESCRIBE_BUDGET_CHARS
+      # Too long: parameter descriptions go first, then the operation's own
+      # words are cut to what fits. Types, values and targets always stay.
+      bare = params.transform_values { |p| p.is_a?(Hash) ? p.except("description") : p }
+      shorter = build.call(bare, description)
+      if level_size(shorter) <= DESCRIBE_BUDGET_CHARS || !description.is_a?(String) || description.empty?
+        return shorter
+      end
+      room = [0, Js.length(description) - (level_size(shorter) - DESCRIBE_BUDGET_CHARS) - 1].max
+      build.call(bare, "#{Js.slice_units(description, room)}…")
+    end
+
+    # The app's manual, read fresh: an edit to it is what the next agent
+    # reads. Nil when there is none, it cannot be read, or it is blank.
+    def manual
+      return nil if @manual_path.nil?
+      # Read as Node reads it: bytes as UTF-8, a malformed one as U+FFFD, line
+      # endings as written.
+      text = File.binread(@manual_path).force_encoding(Encoding::UTF_8).scrub("�")
+      Js.trim(text).empty? ? nil : text
+    rescue StandardError
+      nil
+    end
+
+    # The app's manual (A2APP-SPEC 3.7): its AGENT_APP.md. It has its own
+    # bound, MANUAL_BUDGET_CHARS, apart from the describe budget: a longer one
+    # is cut at the last section heading inside the bound, says how much was
+    # cut, and names `describe/manual?all=true`, which returns it whole.
+    # Parity oracle: `buildManual` in adapters/adapter-core/src/describe.ts.
+    def describe_manual(show_all)
+      whole = manual
+      text = whole
+      truncated = 0
+      if !whole.nil? && !show_all && Js.length(whole) > MANUAL_BUDGET_CHARS
+        head = Js.slice_units(whole, MANUAL_BUDGET_CHARS)
+        section = head.rindex("\n## ")
+        text = Js.trim_end(section&.positive? ? head[0, section] : head)
+        truncated = Js.length(whole) - Js.length(text)
+      end
+      level = {
+        "level" => "manual",
+        "app" => { "id" => @app_id, "name" => @app_name },
+        "chars" => whole.nil? ? 0 : Js.length(whole),
+        "text" => text,
+        "next" => truncated.positive? ? ["describe/#{MANUAL_PATH}?all=true", "describe"] : ["describe"],
+      }
+      level["truncated"] = truncated if truncated.positive?
+      level
     end
 
     # The first level carrying schemas — and it carries them for one entity.
@@ -3223,9 +3408,10 @@ module A2appAdapter
     # be, counted, since the module screen and search reach them too.
     def describe_entity(mod, name, d, access, show_all)
       fields = readable_fields(d).to_h { |f| [f["name"], field_doc(f)] }
+      # Every operation of the entity: one outside the caller's grant says so.
       ops = []
       @operations.each do |o|
-        next if o["entity"] != name || !access["run"].call(o["name"])
+        next if o["entity"] != name
         decl = { "name" => o["name"] }
         decl["destructive"] = o["destructive"] if o.key?("destructive")
         decl["params"] = o["params"]
@@ -3234,6 +3420,8 @@ module A2appAdapter
         decl["idempotent"] = true if o["idempotent"]
         decl["entity"] = name
         decl["preview"] = o["preview"] if o["preview"]
+        blocked = not_in_grant(o, access)
+        decl["blocked"] = blocked if blocked
         ops << decl
       end
       path = "#{mod}/#{name}"
@@ -3274,15 +3462,20 @@ module A2appAdapter
 
       ops = []
       @operations.each do |o|
-        next if o["entity"] != name || !access["run"].call(o["name"])
+        next if o["entity"] != name
         row = { "name" => o["name"], "available" => true }
         row["destructive"] = true if o["destructive"]
         target = target_param_of(o, name)
         row["targetParam"] = target unless target.nil?
+        # Outside the caller's grant first, then the record's own state.
+        blocked = not_in_grant(o, access)
         when_p = o["appliesWhen"]
-        if when_p && !evaluate_predicate(when_p, record, fields)
+        if blocked.nil? && when_p && !evaluate_predicate(when_p, record, fields)
+          blocked = explain_predicate(when_p, record, fields)
+        end
+        if blocked
           row["available"] = false
-          row["blocked"] = explain_predicate(when_p, record, fields)
+          row["blocked"] = blocked
         end
         ops << row
       end
@@ -3347,6 +3540,8 @@ module A2appAdapter
         "labels" => "Resolve a label to an id by a filtered read on the entity's label field; on multi-match, ask or fail — never pick.",
         "dates" => 'Relative words ("tomorrow") are rejected by the app; resolve them to ISO 8601 client-side.',
         "honesty" => "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
+        "many" => "Any operation runs for many in one call: pass `items`, a list of that operation's arguments " \
+                  "(CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.",
       }
     end
 
@@ -3667,6 +3862,7 @@ module A2appAdapter
 
       show_all = q["all"] == "true"
       return [200, describe_root(access, show_all, limited?(headers))] if segments.empty?
+      return [200, describe_manual(show_all)] if segments.length == 1 && segments[0] == MANUAL_PATH
 
       module_name = segments[0]
       mod = @modules.find { |m| m["name"] == module_name }
@@ -3678,7 +3874,13 @@ module A2appAdapter
 
       entity = segments[1]
       d = @entity_defs[entity]
-      return err(404, "unknown_entity", "No such entity \"#{entity}\".") if d.nil?
+      # Not an entity here: an operation of this module opens as its own level.
+      # An entity of that name wins.
+      if (d.nil? || d["module"] != module_name) && segments.length == 2
+        op = @op_by_name[entity]
+        return [200, describe_operation(module_name, op, access)] if op && op["module"] == module_name
+      end
+      return err(404, "unknown_entity", "No entity or operation \"#{entity}\" in module \"#{module_name}\".") if d.nil?
       if d["module"] != module_name
         return err(404, "unknown_entity",
                    "Entity \"#{entity}\" is in module \"#{d["module"]}\", not \"#{module_name}\".")
@@ -3829,10 +4031,15 @@ module A2appAdapter
         # read on a single-user app was never scope-checked, so it reports
         # the reach describe renders for it — one source, so they agree.
         held = caller.held == :anonymous ? reach_as_scopes(access_for(headers)) : caller.held
+        # Everything the app declares is written `*`: listing each would be
+        # one line per operation, read by an agent that only needs to know it
+        # has them all. A narrower reach is listed in full, since what is
+        # missing is the point.
+        scopes = all_scopes.all? { |s| held.include?(s) } ? ["*"] : held.uniq.sort_by { |s| Js.utf16(s) }
         return [200, {
           "a2app" => true, "credentialId" => caller.ctx["credentialId"], "agentName" => caller.ctx["agentName"],
           "principal" => caller.ctx["principal"], "principalName" => principal_info(caller.ctx["principal"])&.fetch("name"),
-          "role" => caller.ctx["role"], "expiresAt" => caller.grant && caller.grant["expiresAt"], "scopes" => held.sort,
+          "role" => caller.ctx["role"], "expiresAt" => caller.grant && caller.grant["expiresAt"], "scopes" => scopes,
           "limited" => limited?(headers),
         }]
       end
@@ -3850,6 +4057,12 @@ module A2appAdapter
       if %w[/api/_a2app/session /api/_a2app/invites /api/_a2app/users].any? { |p| path == p || path.start_with?("#{p}/") }
         return err(404, "not_multi_user", "This app has no accounts: its authMode is none.") unless multi_user?
         return handle_accounts(method, path, headers, body)
+      end
+      if path == "/api/_a2app/approvals" || path.start_with?("/api/_a2app/approvals/")
+        limited = rate_gate(headers, "ops")
+        return limited if limited
+        rest = path == "/api/_a2app/approvals" ? [] : path["/api/_a2app/approvals/".length..].split("/", -1)
+        return handle_approvals(method, headers, rest.map { |s| Js.decode_uri_component!(s) }, body, q)
       end
       if path == "/api/_a2app/context"
         _ctx, reply = authorize(headers, nil, false)
@@ -4149,6 +4362,57 @@ module A2appAdapter
     end
     private :blocked_here
 
+    # The calls one request makes: the arguments as given, or, when the
+    # operation does not declare its own `items` and the caller passed it, one
+    # set of arguments per item, each item over the call's other arguments. Any
+    # operation runs for many in one call this way, with no code of the app's.
+    # Returns [calls, batch, nil], or [nil, true, refusal] for an `items` that is
+    # not a non-empty list of objects. Parity oracle: `callsOf` in server.ts.
+    def calls_of(decl, args)
+      params = decl["params"].is_a?(Hash) ? decl["params"] : {}
+      return [[args], false, nil] if params.key?("items") || !args.key?("items")
+      list = args["items"]
+      unless list.is_a?(Array) && !list.empty? && list.all? { |item| item.is_a?(Hash) }
+        return [nil, true, err(400, ERROR_CODES["INVALID_STRING"],
+                               "`items` is a non-empty list of argument objects, one per call: [{...}, {...}].",
+                               "field" => "items", "expected" => "a list of objects")]
+      end
+      shared = args.except("items")
+      # {...shared, ...item}: a key of both keeps its place and takes the
+      # item's value; the keys in the order JavaScript lists them.
+      [list.map { |item| object_view(shared.merge(object_view(item))) }, true, nil]
+    end
+
+    # Every violation of every call, each naming its item in a batch, as the
+    # 400 to answer; nil when all pass. Parity oracle: `guardCalls`.
+    def guard_calls(decl, calls, batch)
+      fields = param_fields(decl)
+      found = []
+      calls.each_with_index do |args, i|
+        validate(fields, args, require_required: true).each { |v| found << [i, v] }
+      end
+      return nil if found.empty?
+      status, body = guard_envelope(found.map(&:last), now_iso)
+      if batch
+        first = found[0][0]
+        body["item"] = first
+        body["message"] = "Item #{first}: #{body["message"]}"
+        body["violations"] = found.map do |i, v|
+          { "item" => i, "code" => v["code"], "field" => v["field"], "expected" => v["expected"], "got" => v["got"] }
+        end
+      end
+      [status, body]
+    end
+    private :calls_of, :guard_calls
+
+    # An issued agent credential: its destructive calls wait for a person. A
+    # person's own call (their session, the app's View, the admin credential
+    # the host's tools use) is the person acting, and runs.
+    def agent?(ctx)
+      return false if %w[ui session anonymous].include?(ctx["credentialId"])
+      @store.grant_by_id(ctx["credentialId"])&.[]("admin") != true
+    end
+
     def handle_operation(headers, name, raw_args)
       limited = rate_gate(headers, "ops")
       return limited if limited
@@ -4158,96 +4422,300 @@ module A2appAdapter
       return reply if reply
       args = object_view(raw_args)
 
-      # Guard the RAW args before anything acts on them, and before an
-      # approval key is minted: a person must never be asked to approve a call
-      # that cannot run. Every parameter is supplied fresh on each call, so a
-      # declared `required` is always enforced.
-      violations = validate(param_fields(decl), args, require_required: true)
-      unless violations.empty?
-        write_audit(ctx, "op:#{name}", nil, "rejected", violations[0]["code"])
-        return guard_envelope(violations, now_iso)
+      calls, batch, refused = calls_of(decl, args)
+      return refused if refused
+
+      # Guard every call before anything acts on any, and before a person is
+      # asked: nobody is asked to approve a call that cannot run. Every
+      # parameter is supplied fresh on each call, so a declared `required` is
+      # always enforced.
+      refused = guard_calls(decl, calls, batch)
+      if refused
+        write_audit(ctx, "op:#{name}", nil, "rejected", refused[1]["code"])
+        return refused
       end
 
       # A retried call carrying the same Idempotency-Key must not run twice.
-      # Checked before approval; recorded only after a success, so a first
-      # call that asked for approval (or threw) leaves the retry free to run.
+      # Its scope is `op:<name>`, apart from every record key, and it is
+      # recorded only after a success, so a first call that waited for a person
+      # (or threw) leaves the retry free to run.
       idem_key = headers["idempotency-key"]
-      idem_key = nil if idem_key&.empty?
-      idem_scope = "op:#{name}"
-      if idem_key && @store.idem_get(idem_scope, idem_key)
+      idem = idem_key.nil? || idem_key.empty? ? nil : ["op:#{name}", idem_key]
+      if idem && @store.idem_get(*idem)
         return err(409, ERROR_CODES["DUPLICATE_REQUEST"], "This idempotency key already ran this operation.",
                    "operation" => name)
       end
 
-      runner = @runners[name]
-      unless runner
+      unless @runners[name]
         return err(501, "not_implemented", "This app declares \"#{name}\" but implements no operation runner.")
       end
 
       # Whether it applies to its record now, as the record's screen says: a
-      # caller over any transport gets the one answer. After the replay check, so
-      # a repeated call that already ran is told that; before approval, so nobody
-      # is asked to approve what cannot run.
-      record_id, why = blocked_here(decl, args, ctx, headers)
-      if why
+      # caller over any transport gets the one answer, before anyone is asked.
+      calls.each_with_index do |call_args, i|
+        record_id, why = blocked_here(decl, call_args, ctx, headers)
+        next unless why
         write_audit(ctx, "op:#{name}", record_id, "rejected", ERROR_CODES["OPERATION_BLOCKED"])
-        return err(409, ERROR_CODES["OPERATION_BLOCKED"], "\"#{name}\" is not available on this record: #{why}",
-                   "operation" => name, "record" => record_id)
+        message = "\"#{name}\" is not available on this record: #{why}"
+        extra = { "operation" => name, "record" => record_id }
+        extra["item"] = i if batch
+        return err(409, ERROR_CODES["OPERATION_BLOCKED"], batch ? "Item #{i}: #{message}" : message, extra)
       end
 
-      # Approval: a destructive call needs the key for this exact call, and for
-      # what the app says the call would do now.
-      if decl["destructive"]
-        preview = nil
-        unless decl["preview"].nil?
-          preview, failed = preview_of(name, decl["preview"], args, ctx)
-          return failed if failed
-        end
-        refusal = Approval.judge(@store, operation: name, args: raw_args, ctx: ctx, preview: preview,
-                                         presented: headers["x-a2app-approval"] || headers["x-lui-approval"])
-        return err(428, ERROR_CODES["APPROVAL_REQUIRED"], refusal["message"], refusal["extra"]) if refusal
+      if decl["destructive"] && agent?(ctx)
+        return via_approval(headers, decl, raw_args.nil? ? {} : raw_args, calls, batch, ctx)
       end
-
-      begin
-        # `ctx` is the caller ({"credentialId", "agentName", "principal",
-        # "role"}): a runner holds itself to the same ownership rule as the
-        # records API. A task it queues is done by an agent acting as them.
-        result = runner.call(args, ctx, CallerStore.new(@store, ctx["principal"]))
-        @store.idem_put(idem_scope, idem_key, name) if idem_key
-        # Only a declared read-only operation promises it changed nothing; the
-        # adapter cannot see inside the runner, so anything else counts as a
-        # data change — a needless re-read beats a stale page.
-        mark_data_changed unless decl["readOnly"] == true
-        write_audit(ctx, "op:#{name}", nil, "ok")
-        [200, { "a2app" => true, "ok" => true, "operation" => name, "result" => result }]
-      rescue OperationError => e
-        write_audit(ctx, "op:#{name}", nil, "rejected", e.code)
-        err(e.http_status, e.code, e.message, e.extra || {})
-      rescue StandardError => e
-        write_audit(ctx, "op:#{name}", nil, "rejected", "operation_failed")
-        err(500, "operation_failed", "Operation \"#{name}\" threw: #{e.message}")
-      end
+      run_calls(decl, calls, batch, ctx, idem)
     end
 
-    # What `name`'s preview says the call would do now: [{"operation",
-    # "result"}, nil], or [nil, refusal]. Read-only and run with the caller's
-    # own reach and arguments, so it shows what this caller's call would do. It
+    # One call of the runner: [true, its result], or [false, the refusal].
+    # `ctx` is the caller ({"credentialId", "agentName", "principal",
+    # "role"}): a runner holds itself to the same ownership rule as the records
+    # API. A task it queues is done by an agent acting as them.
+    def run_one(name, args, ctx)
+      runner = @runners[name] || raise("no runner for operation \"#{name}\"")
+      [true, runner.call(args, ctx, CallerStore.new(@store, ctx["principal"]))]
+    rescue OperationError => e
+      [false, err(e.http_status, e.code, e.message, e.extra || {})]
+    rescue StandardError => e
+      [false, err(500, "operation_failed", "Operation \"#{name}\" threw: #{e.message}")]
+    end
+
+    # Run the calls in order, after every check has passed. One call answers
+    # its result; a batch answers every result in order, or stops at the first
+    # that fails and says which item and what ran before it. `idem` is the
+    # [scope, key] to record on success, or nil. Parity oracle: `runCalls`.
+    def run_calls(decl, calls, batch, ctx, idem)
+      name = decl["name"]
+      results = []
+      calls.each_with_index do |args, i|
+        ran, value = run_one(name, args, ctx)
+        if ran
+          results << value
+          next
+        end
+        mark_data_changed if !results.empty? && decl["readOnly"] != true
+        status, body = value
+        write_audit(ctx, "op:#{name}", nil, "rejected", body["code"])
+        return value unless batch
+        return [status, body.merge("message" => "Item #{i}: #{body["message"]}", "operation" => name, "item" => i,
+                                   "results" => results)]
+      end
+      @store.idem_put(*idem, name) if idem
+      # Only a declared read-only operation promises it changed nothing; the
+      # adapter cannot see inside the runner, so anything else counts as a
+      # data change: a needless re-read beats a stale page.
+      mark_data_changed unless decl["readOnly"] == true
+      write_audit(ctx, "op:#{name}", nil, "ok")
+      return [200, { "a2app" => true, "ok" => true, "operation" => name, "results" => results }] if batch
+      [200, { "a2app" => true, "ok" => true, "operation" => name, "result" => results[0] }]
+    end
+
+    # What the operation's preview says these calls would do: [{"operation",
+    # "result"}, nil], [nil, nil] when it names none, or [nil, refusal]. Read-
+    # only and run with the caller's own reach and those of each call's
+    # arguments it declares, so it shows what this caller's call would do. It
     # takes no approval of its own and is not audited: it is part of asking.
-    def preview_of(name, preview, args, ctx)
-      taken = @op_by_name[preview]["params"]
-      given = args.select { |k, _v| taken.key?(k) }
-      # Held to its own declaration, as a call of it is.
-      refused = validate(param_fields(@op_by_name[preview]), given, require_required: true)
-      return [nil, guard_envelope(refused, now_iso)] unless refused.empty?
-      runner = @runners[preview] || raise("no runner for operation \"#{preview}\"")
-      result = runner.call(given, ctx, CallerStore.new(@store, ctx["principal"]))
-      [{ "operation" => preview, "result" => Approval.plain_json(result) }, nil]
+    # Parity oracle: `previewOf` in server.ts.
+    def preview_of(decl, calls, batch, ctx)
+      named = decl["preview"]
+      return [nil, nil] if named.nil?
+      previewer = @op_by_name[named]
+      taken = previewer["params"].is_a?(Hash) ? previewer["params"] : {}
+      results = calls.map do |args|
+        given = args.select { |k, _v| taken.key?(k) }
+        # Held to its own declaration, as a call of it is.
+        refused = validate(param_fields(previewer), given, require_required: true)
+        return [nil, guard_envelope(refused, now_iso)] unless refused.empty?
+        runner = @runners[named] || raise("no runner for operation \"#{named}\"")
+        Approval.plain_json(runner.call(given, ctx, CallerStore.new(@store, ctx["principal"])))
+      end
+      [{ "operation" => named, "result" => batch ? results : results[0] }, nil]
     rescue OperationError => e
       # What cannot be previewed is not run: the person would be approving blind.
       [nil, err(e.http_status, e.code, e.message, e.extra || {})]
     rescue StandardError => e
-      [nil, err(500, "operation_failed", "The preview of \"#{name}\" threw: #{e.message}")]
+      [nil, err(500, "operation_failed", "The preview of \"#{decl["name"]}\" threw: #{e.message}")]
     end
+    private :run_one, :run_calls, :preview_of
+
+    # -- approvals (spec/v0_2/approvals.md) ----------------------------------
+
+    # Where a person decides a request.
+    def approval_url(headers, id)
+      "#{public_origin(headers)}#{ACCOUNT_URL}#approval=#{Js.encode_uri_component(id)}"
+    end
+
+    # A destructive call by an agent: the outcome a person decided, collected
+    # once, or the request they decide, opened or found again. `args` is the
+    # call's arguments as sent, which the request keeps and its fingerprint is
+    # taken over. Parity oracle: `viaApproval` in server.ts.
+    def via_approval(headers, decl, args, calls, batch, ctx)
+      name = decl["name"]
+      @approval_lock.synchronize do
+        t = @store.time_ms
+        Approval.prune(@store, t)
+        call = call_fingerprint(name, args)
+        open = Approval.open_request(@store, ctx, call)
+        if open && !%w[pending changed].include?(open["status"])
+          # The person decided: the outcome is the agent's, once.
+          @store.put_row(Approval::TABLE, open["id"], open.merge("collected" => true))
+          approval = Approval.wire(open, approval_url(headers, open["id"]))
+          if open["status"] == "done"
+            body = { "a2app" => true, "ok" => true, "operation" => name, "approval" => approval }
+            body[batch ? "results" : "result"] = open["result"]
+            return [200, body]
+          end
+          if open["status"] == "declined"
+            return err(403, ERROR_CODES["APPROVAL_DECLINED"],
+                       "#{open["decidedBy"] || "A person"} declined \"#{name}\". It did not run.",
+                       "operation" => name, "approval" => approval)
+          end
+          failure = open["error"] || { "status" => 500, "code" => "operation_failed", "message" => "\"#{name}\" failed." }
+          return err(failure["status"], failure["code"], failure["message"],
+                     (failure["extra"] || {}).merge("operation" => name, "approval" => approval))
+        end
+        # What it would do changed before anyone approved it: that request is
+        # over, and this call asks anew, showing what it would do now.
+        @store.put_row(Approval::TABLE, open["id"], open.merge("collected" => true)) if open && open["status"] == "changed"
+
+        row = open && open["status"] == "pending" ? open : nil
+        if row.nil?
+          preview, refused = preview_of(decl, calls, batch, ctx)
+          return refused if refused
+          row = Approval.ask(@store, operation: name, args: args, call: call, ctx: ctx, preview: preview, now_ms: t)
+          write_audit(ctx, "op:#{name}", nil, "rejected", ERROR_CODES["APPROVAL_REQUIRED"])
+        end
+        url = approval_url(headers, row["id"])
+        shown = Approval.wire(row, url)
+        extra = { "operation" => name,
+                  "approval" => { "id" => row["id"], "status" => row["status"], "url" => url, "expiresAt" => row["expiresAt"] } }
+        %w[preview previewOperation previewOmitted].each { |k| extra[k] = shown[k] if shown.key?(k) }
+        err(428, ERROR_CODES["APPROVAL_REQUIRED"], Approval.message(name, url), extra)
+      end
+    end
+
+    # Approval requests (spec/v0_2/approvals.md):
+    #
+    #   GET  /api/_a2app/approvals[?status=]  a person: every request; an agent: its own
+    #   GET  /api/_a2app/approvals/{id}       one request
+    #   POST /api/_a2app/approvals/{id}       a person decides: {"approve": true|false}
+    #
+    # A person is a session, the single-user View or the admin credential; an
+    # issued agent credential never decides. Parity oracle: `handleApprovals`
+    # in server.ts.
+    def handle_approvals(method, headers, rest, body, query)
+      @approval_lock.synchronize do
+        t = @store.time_ms
+        Approval.prune(@store, t)
+        caller, reply = resolve(headers, method != "GET")
+        return reply if reply
+        agent = !caller.grant.nil? && caller.grant["admin"] != true
+        if caller.ctx["credentialId"] == "anonymous"
+          return unauthenticated(headers, "Approvals are decided by a person, signed in to the app.")
+        end
+        owner = !agent && caller.ctx["role"] == "owner"
+        sees = lambda do |row|
+          agent ? row["credentialId"] == caller.ctx["credentialId"] : owner || row["principal"] == caller.ctx["principal"]
+        end
+
+        if rest.empty?
+          return err(405, "method_not_allowed", "GET lists approval requests.") if method != "GET"
+          status = query["status"]
+          rows = @store.rows_of(Approval::TABLE).map(&:last).select { |row| sees.call(row) && (status.nil? || row["status"] == status) }
+          # The newest first; two made in the same millisecond keep the order
+          # they were made in.
+          rows = rows.each_with_index.sort { |(a, i), (b, j)| (b["createdAt"] <=> a["createdAt"]).nonzero? || i <=> j }.map(&:first)
+          return [200, { "a2app" => true, "approvals" => rows.map { |row| Approval.wire(row, approval_url(headers, row["id"])) } }]
+        end
+
+        id = rest[0]
+        row = @store.row(Approval::TABLE, id)
+        if rest.length > 1 || row.nil? || !sees.call(row)
+          return err(404, ERROR_CODES["APPROVAL_NOT_FOUND"], "No approval request \"#{id}\".")
+        end
+        url = approval_url(headers, row["id"])
+        return [200, { "a2app" => true, "approval" => Approval.wire(row, url) }] if method == "GET"
+        return err(405, "method_not_allowed", "GET reads a request; POST decides it.") if method != "POST"
+        if agent
+          return err(403, "not_a_person",
+                     "A person decides an approval request, on the app's account page. An agent's credential cannot.",
+                     "url" => url)
+        end
+        if row["status"] != "pending"
+          return err(409, ERROR_CODES["APPROVAL_DECIDED"], "This request was decided already: #{row["status"]}.",
+                     "approval" => Approval.wire(row, url))
+        end
+        approve = body.is_a?(Hash) ? body["approve"] : nil
+        return err(400, "usage", 'Decide with {"approve": true} or {"approve": false}.') unless [true, false].include?(approve)
+        decide_approval(headers, caller.ctx, row, approve, url, t)
+      end
+    end
+
+    # A person's decision on a pending request. Approving runs the call as the
+    # agent that asked, with the arguments the person was shown, after the
+    # checks it would have met then: the agent's credential still good and
+    # still holding the operation, the arguments still valid, the record still
+    # open to it, and the preview still what the person saw.
+    def decide_approval(headers, person, row, approve, url, t)
+      operation = row["operation"]
+      by = principal_info(person["principal"])&.[]("name") || person["principal"]
+      decided = row.merge("decidedAt" => iso_at(t), "decidedBy" => by)
+      finish = lambda do |final|
+        @store.put_row(Approval::TABLE, final["id"], final)
+        [200, { "a2app" => true, "approval" => Approval.wire(final, url) }]
+      end
+      # The refusal the call met, kept for the agent to collect.
+      failed = lambda do |(status, reply)|
+        error = { "status" => status, "code" => Js.string(reply["code"]), "message" => Js.string(reply["message"]),
+                  "extra" => Approval.plain_json(reply.except("a2app", "ok", "code", "message")) }
+        finish.call(decided.merge("status" => "failed", "error" => error))
+      end
+
+      unless approve
+        write_audit(person, "approval:#{operation}", row["id"], "rejected", ERROR_CODES["APPROVAL_DECLINED"])
+        return finish.call(decided.merge("status" => "declined"))
+      end
+
+      # The call runs as the agent that asked, with what it holds now.
+      grant = @store.grant_by_id(row["credentialId"])
+      if grant.nil? || !grant["revokedAt"].nil? || (!grant["expiresAt"].nil? && ms_of(grant["expiresAt"]) <= t)
+        return failed.call(err(401, "credential_revoked",
+                               "The agent's credential ended before the approval: nothing ran. The agent can ask again."))
+      end
+      info = principal_info(row["principal"])
+      allowed = permissions(info)
+      if info.nil? || allowed.nil? || !(expand_scopes(grant["scopes"]) & allowed).include?("op:#{operation}")
+        return failed.call(err(403, ERROR_CODES["INSUFFICIENT_SCOPE"], "The agent no longer holds op:#{operation}: nothing ran."))
+      end
+      decl = @op_by_name[operation]
+      return failed.call(err(404, "unknown_operation", "The app no longer has \"#{operation}\": nothing ran.")) if decl.nil?
+      ctx = { "credentialId" => row["credentialId"], "agentName" => row["agentName"], "principal" => row["principal"],
+              "role" => info["role"] }
+      calls, batch, refused = calls_of(decl, object_view(row["args"]))
+      return failed.call(refused) if refused
+      refused = guard_calls(decl, calls, batch)
+      return failed.call(refused) if refused
+      calls.each do |args|
+        record_id, why = blocked_here(decl, args, ctx, headers)
+        next unless why
+        return failed.call(err(409, ERROR_CODES["OPERATION_BLOCKED"], "\"#{operation}\" is not available on this record: #{why}",
+                               "record" => record_id))
+      end
+      unless row["preview"].nil?
+        current, refused = preview_of(decl, calls, batch, ctx)
+        return failed.call(refused) if refused
+        if current.nil? || Js.canonicalize(current["result"]) != Js.canonicalize(row["preview"]["result"])
+          write_audit(person, "approval:#{operation}", row["id"], "rejected", ERROR_CODES["APPROVAL_CHANGED"])
+          return finish.call(decided.merge("status" => "changed", "preview" => current))
+        end
+      end
+      status, reply = run_calls(decl, calls, batch, ctx, nil)
+      write_audit(person, "approval:#{operation}", row["id"], status < 300 ? "ok" : "rejected")
+      return failed.call([status, reply]) if status >= 300
+      finish.call(decided.merge("status" => "done", "result" => Approval.plain_json(batch ? reply["results"] : reply["result"])))
+    end
+    private :via_approval, :decide_approval
 
     # -- tasks / events -----------------------------------------------------
     def handle_events(headers, query)
@@ -5434,8 +5902,8 @@ module A2appAdapter
                canonical,
                '{"a":null,"b":[1,2.5,"x\n\u0001",1e+21,1e-7,0.000001,0,123456789012345680000],"' \
                "\u00e9\":true,\"\u{1F600}\":2,\"\uffff\":1}")
-    check.call("the approval key is adapter-core's",
-               [Rules.approval_key("clear-done", {}), Rules.approval_key("complete-task", { "task" => "rec_1", "n" => 5 })],
+    check.call("the call fingerprint is adapter-core's",
+               [Rules.call_fingerprint("clear-done", {}), Rules.call_fingerprint("complete-task", { "task" => "rec_1", "n" => 5 })],
                %w[7d745c845ebc004f343ea667d5b6e711ae3a8b842858cb0e79e4d3026519c00c
                   8c6e95264d0d7c85583a20d1a8ad354a7d7ea475ce9c27815343669dc5a0d06d])
     check.call("a query string as URLSearchParams reads it",
@@ -5487,7 +5955,7 @@ module A2appAdapter
                ["the condition on the record is not met", "the condition on status is not met"])
 
     # 12. Operations, records, tasks and events through dispatch: arguments
-    #     guarded, idempotency, approval, typed refusals, the task lifecycle,
+    #     guarded, idempotency, the person's own call, typed refusals, the task lifecycle,
     #     dataVersion, viewers and the audit log.
     ops = [
       { "name" => "wipe", "destructive" => true, "module" => "core", "params" => {} },
@@ -5519,12 +5987,8 @@ module A2appAdapter
                [400, "missing_required"])
     check.call("…and an undeclared one refused", outcome.call(run.call("POST", "/api/ops/rename", { "task" => "t", "x" => 1 })),
                [400, "unknown_field"])
-    asked = run.call("POST", "/api/ops/wipe", {})
-    check.call("a destructive call asks for approval with the reference's key",
-               [asked[0], asked[1]["approvalKey"]], [428, Rules.approval_key("wipe", {})])
-    approved = { "x-a2app-approval" => asked[1]["approvalKey"] }
-    check.call("…which runs it once", [run.call("POST", "/api/ops/wipe", {}, approved)[0],
-                                       run.call("POST", "/api/ops/wipe", {}, approved)[0]], [200, 428])
+    check.call("the admin credential's destructive call runs at once: it is the person acting",
+               outcome.call(run.call("POST", "/api/ops/wipe", {})), [200, nil])
     keyed = { "idempotency-key" => "op-1" }
     check.call("a repeated operation is duplicate_request",
                [run.call("POST", "/api/ops/rename", { "task" => "t" }, keyed)[0],
@@ -5633,9 +6097,10 @@ module A2appAdapter
                [true, "http://127.0.0.1:53682/a2app/callback?confirmation=#{sent["confirmation"]}"])
 
     # 14. A restart forgets nothing the protocol promised: tasks and their
-    #     credentials, the event cursor, approval and idempotency keys (until
-    #     they expire), queued occurrences and the audit log all persist; the
-    #     event and audit logs are rings whose numbering never restarts.
+    #     credentials, the event cursor, approval requests and idempotency keys
+    #     (until they expire), queued occurrences and the audit log all
+    #     persist; the event and audit logs are rings whose numbering never
+    #     restarts.
     begin
       Dir.mktmpdir("a2app-selftest-") do |tmp|
         db_path = File.join(tmp, "db.sqlite")
@@ -5646,7 +6111,10 @@ module A2appAdapter
         queued = as_admin.call(first, "POST", "/api/ops/queue", {})[1]["result"]["taskId"]
         task_token = as_admin.call(first, "POST", "/api/_a2app/tasks/#{queued}/credential", {})[1]["token"]
         cursor = as_admin.call(first, "GET", "/api/_a2app/events")[1]["nextCursor"]
-        key = as_admin.call(first, "POST", "/api/ops/wipe", {})[1]["approvalKey"]
+        # An agent's destructive call waits for a person, who has not decided
+        # yet when the app restarts.
+        asking = { "x-a2app-token" => as_admin.call(first, "POST", "/api/_a2app/credentials", { "agentName" => "asking" })[1]["token"] }
+        asked_id = as_admin.call(first, "POST", "/api/ops/wipe", {}, asking)[1]["approval"]["id"]
         as_admin.call(first, "POST", "/api/collections/tasks/records", { "title" => "kept" }, { "idempotency-key" => "k" })
         # As a header's key was once stored: bytes, which never equal text.
         first_store.idem_put("tasks", "older".b, "rec_older")
@@ -5670,18 +6138,22 @@ module A2appAdapter
         check.call("…once that task is finished, the same occurrence is a new task, which a repeat then joins",
                    [again != queued, second.trigger("t.x", { "n" => 1 }, "cap", principal: "owner")["taskId"] == again],
                    [true, true])
-        check.call("…an approval key still runs its call, and an idempotency key still holds",
-                   [as_admin.call(second, "POST", "/api/ops/wipe", {}, { "x-a2app-approval" => key })[0],
-                    as_admin.call(second, "POST", "/api/collections/tasks/records", { "title" => "kept" }, { "idempotency-key" => "k" })[0]],
-                   [200, 409])
+        check.call("…the agent asking again finds the request opened before it; a person decides it, and the agent collects the result",
+                   [as_admin.call(second, "POST", "/api/ops/wipe", {}, asking)[1]["approval"]["id"] == asked_id,
+                    as_admin.call(second, "POST", "/api/_a2app/approvals/#{asked_id}", { "approve" => true })[1]["approval"]["status"],
+                    as_admin.call(second, "POST", "/api/ops/wipe", {}, asking)[1]["result"]],
+                   [true, "done", { "wiped" => true }])
+        check.call("…and an idempotency key still holds",
+                   as_admin.call(second, "POST", "/api/collections/tasks/records", { "title" => "kept" }, { "idempotency-key" => "k" })[0],
+                   409)
         check.call("…the same key as a header's bytes, or stored as them before",
                    [as_admin.call(second, "POST", "/api/collections/tasks/records", { "title" => "kept" }, { "idempotency-key" => "k".b })[0],
                     second_store.idem_get("tasks", "older")], [409, "rec_older"])
         check.call("…and the audit log is still there", second_store.audit_tail(100).any? { |e| e["target"] == "op:wipe" }, true)
-        late = as_admin.call(second, "POST", "/api/ops/wipe", {})[1]["approvalKey"]
-        clock += Store::APPROVAL_TTL_MS + 1
-        check.call("an approval key expires after 10 minutes",
-                   as_admin.call(second, "POST", "/api/ops/wipe", {}, { "x-a2app-approval" => late })[0], 428)
+        late = as_admin.call(second, "POST", "/api/ops/wipe", {}, asking)[1]["approval"]["id"]
+        clock += Approval::PENDING_MS
+        check.call("a request nobody decides ends after a day",
+                   as_admin.call(second, "GET", "/api/_a2app/approvals/#{late}")[1]["code"], "approval_not_found")
         clock += Store::IDEMPOTENCY_TTL_MS
         check.call("an idempotency key after 24 hours",
                    as_admin.call(second, "POST", "/api/collections/tasks/records", { "title" => "kept" }, { "idempotency-key" => "k" })[0],
@@ -5738,10 +6210,14 @@ module A2appAdapter
                  [true, false])
     end
 
-    # 16. Approvals (spec/v0_2/approvals.md): what a key covers, who it works
-    #     for, and when it ends. The case this exists for: an agent asks to
-    #     clear what is done, the person marks one more thing done and
-    #     approves, and both go.
+    # 16. Approvals (spec/v0_2/approvals.md): an agent's destructive call waits
+    #     for a person, who decides it on the account page; approving runs it as
+    #     the agent, with its arguments, and the agent collects the outcome by
+    #     making the same call again. Nothing the agent holds approves anything.
+    #     The case previews exist for: an agent asks to clear what is done, one
+    #     more thing is marked done before the person decides, and nothing runs.
+    #     Then many in one call. Parity oracle: adapter-core's mcp.test.mjs and
+    #     conformance/suites/class-a-core.yaml.
     approval_defs = { "tasks" => { "module" => "desk", "fields" => [
       { "name" => "title", "type" => "string" }, { "name" => "done", "type" => "boolean" },
       { "name" => "tag", "type" => "string" },
@@ -5761,141 +6237,321 @@ module A2appAdapter
       { "name" => "unbuilt", "destructive" => true, "module" => "desk", "params" => {} },
       { "name" => "clear-task", "destructive" => true, "preview" => "list-done", "module" => "desk", "entity" => "tasks",
         "params" => { "tag" => { "type" => "string" } } },
+      { "name" => "burn", "destructive" => true, "module" => "desk", "params" => {} },
+      { "name" => "mark", "destructive" => false, "module" => "desk",
+        "params" => { "n" => { "type" => "number" }, "tag" => { "type" => "string" } } },
+      { "name" => "bulk", "destructive" => false, "module" => "desk", "params" => { "items" => { "type" => "string" } } },
     ]
     listing = lambda do |args, _ctx, store|
       found = store.list_records("tasks", {})["items"].select { |t| t["done"] && [nil, t["tag"]].include?(args["tag"]) }
       { "tasks" => found.map { |t| t.slice("id", "title") }.sort_by { |t| t["id"] } }
     end
-    desk = lambda do |preview: listing, store: Store.new(approval_seed), ran: [], auth_mode: "none", **options|
+    desk = lambda do |preview: listing, store: Store.new(approval_seed), ran: [], marked: [], auth_mode: "none", **options|
       Adapter.new(
         app_id: "selftest", app_name: "Self Test", entities: approval_defs, operations: approval_ops, store: store,
         token: "admin-token", modules: [{ "name" => "desk" }], allowed_origins: ["http://127.0.0.1:9931"],
         auth_mode: auth_mode, rate_limits: { "data" => 0, "ops" => 0 }, operation_runners: {
-          "wipe" => ->(args, _ctx, _store) { ran << ["wipe", args]; { "wiped" => true } },
-          "clear-done" => ->(args, ctx, _store) { ran << ["clear-done", args, ctx["principal"]]; { "cleared" => true } },
+          "wipe" => ->(args, ctx, _store) { ran << ["wipe", args, ctx["credentialId"]]; { "wiped" => true } },
+          "clear-done" => ->(args, ctx, _store) { ran << ["clear-done", args, ctx["credentialId"]]; { "cleared" => true } },
           "list-done" => preview,
           "touch" => ->(_args, _ctx, _store) { {} },
+          "burn" => ->(_args, _ctx, _store) { raise OperationError.new("too_hot", "Too hot.", 409, { "retry" => true }) },
+          "mark" => lambda do |args, _ctx, _store|
+            raise OperationError.new("no_two", "Two is not allowed.", 409) if args["n"] == 2
+            marked << { "n" => args["n"], "tag" => args["tag"] }
+            { "n" => args["n"], "tag" => args["tag"] }
+          end,
+          "bulk" => ->(args, _ctx, _store) { { "items" => args["items"] } },
         }, **options
       )
     end
-    op = lambda do |app, name, args = {}, key = nil, token = "admin-token"|
-      headers = { "x-a2app-token" => token }
-      headers["x-a2app-approval"] = key if key
-      status, reply = as_admin.call(app, "POST", "/api/ops/#{name}", args, headers)
+    # A call as the caller `token` holds, answered with its status beside it.
+    op = lambda do |app, name, args = {}, token = "admin-token"|
+      status, reply = as_admin.call(app, "POST", "/api/ops/#{name}", args, { "x-a2app-token" => token })
       reply.merge("status" => status)
     end
+    # An issued agent credential, as {"token", "credential"}.
+    agent_of = lambda do |app, name = "one", scopes = ["*"]|
+      as_admin.call(app, "POST", "/api/_a2app/credentials", { "agentName" => name, "scopes" => scopes })[1]
+    end
+    # A person's decision: the admin credential is the person acting.
+    decide = lambda do |app, id, body, headers = {}|
+      status, reply = as_admin.call(app, "POST", "/api/_a2app/approvals/#{id}", body, headers)
+      reply.merge("status" => status)
+    end
+    approve = ->(app, id) { decide.call(app, id, { "approve" => true }).then { |r| r["approval"] || r } }
+    id_of = ->(reply) { reply["approval"].is_a?(Hash) ? reply["approval"]["id"] : nil }
     put = ->(app, id, changed) { as_admin.call(app, "PATCH", "/api/collections/tasks/records/#{id}", changed) }
+    shown_ids = ->(reply) { (reply["preview"] || {})["tasks"]&.map { |t| t["id"] } }
+    link_to = ->(id) { "http://127.0.0.1:9931/_a2app/account#approval=#{id}" }
 
     ran = []
-    plain = desk.call(ran: ran)
-    first = op.call(plain, "wipe", { "reason" => "spring" })
-    check.call("asking: 428, with why, and the key it always had",
-               first.values_at("status", "code", "reason", "approvalKey") + [first.key?("preview")],
-               [428, "approval_required", "asked", Rules.approval_key("wipe", { "reason" => "spring" }), false])
-    put.call(plain, "b", { "done" => true })
-    check.call("without a preview a change to the data does not end a key, which works once",
-               [op.call(plain, "wipe", { "reason" => "spring" }, first["approvalKey"])["status"],
-                op.call(plain, "wipe", { "reason" => "spring" }, first["approvalKey"]).values_at("status", "reason"), ran.length],
-               [200, [428, "spent"], 1])
-    check.call("a key for other arguments, and one that is not a key",
-               [op.call(plain, "wipe", { "reason" => "else" }, first["approvalKey"])["reason"],
-                op.call(plain, "wipe", {}, "nope")["reason"]], %w[mismatch mismatch])
-    check.call("every refusal carries a key that works",
-               op.call(plain, "wipe", {}, op.call(plain, "wipe", {}, "nope")["approvalKey"])["status"], 200)
-    check.call("an operation with no runner is 501 before anyone is asked", op.call(plain, "unbuilt")["status"], 501)
-    another = as_admin.call(plain, "POST", "/api/_a2app/credentials", { "agentName" => "two", "scopes" => ["*"] })[1]["token"]
-    mine_only = op.call(plain, "wipe")["approvalKey"]
-    borrowed = op.call(plain, "wipe", {}, mine_only, another)
-    check.call("another caller's key does not run it, and the one that asked still can",
-               [borrowed.values_at("status", "reason"), op.call(plain, "wipe", {}, mine_only)["status"],
-                op.call(plain, "wipe", {}, borrowed["approvalKey"], another)["status"]],
-               [[428, "spent"], 200, 200])
-    ticks = Rules.now_ms
-    timed = desk.call(store: Store.new(approval_seed, clock: -> { ticks }))
-    early = op.call(timed, "wipe")["approvalKey"]
-    ticks += Store::APPROVAL_TTL_MS + 1
-    late = op.call(timed, "wipe", {}, early)
-    check.call("a key expires, and its refusal carries one that works",
-               [late["reason"], op.call(timed, "wipe", {}, late["approvalKey"])["status"]], ["spent", 200])
+    marked = []
+    preview_with = nil
+    desk_clock = Rules.now_ms
+    app16 = desk.call(ran: ran, marked: marked, store: Store.new(approval_seed, clock: -> { desk_clock }),
+                      preview: ->(args, ctx, store) { (preview_with || listing).call(args, ctx, store) })
+    one = agent_of.call(app16)
+    agent = one["token"]
+    agent_id = one["credential"]["credentialId"]
+    second_agent = agent_of.call(app16, "two")["token"]
+    narrow = agent_of.call(app16, "three", ["op:clear-done"])["token"]
+    ask = ->(name, args = {}, token = agent) { op.call(app16, name, args, token) }
+    requests = -> { app16.store.rows_of(Approval::TABLE).length }
 
-    ran = []
-    board = desk.call(ran: ran)
-    asked = op.call(board, "clear-done", { "why" => "tidy" })
-    check.call("a preview says what it would do, and the message points at it",
-               asked.values_at("reason", "preview", "previewOperation") + [asked["message"].end_with?("What it would do is in `preview`.")],
-               ["asked", { "tasks" => [{ "id" => "a", "title" => "A" }] }, "list-done", true])
-    check.call("…with adapter-core's key over the call and the answer", op.call(board, "clear-done")["approvalKey"],
-               "4d0dff579c9babbeac03cb30379c3a32473bf84b96a0f50990c3606bda3826d8")
-    put.call(board, "b", { "done" => true })
-    changed = op.call(board, "clear-done", { "why" => "tidy" }, asked["approvalKey"])
-    check.call("when that changes nothing runs, and the new list is shown with another key",
-               [changed["status"], changed["reason"], changed["preview"]["tasks"].map { |t| t["id"] },
-                changed["approvalKey"] == asked["approvalKey"], ran],
-               [428, "changed", %w[a b], false, []])
-    put.call(board, "b", { "done" => false })
-    check.call("a key presented and refused is spent, whatever the data does next",
-               op.call(board, "clear-done", { "why" => "tidy" }, asked["approvalKey"])["reason"], "spent")
-    put.call(board, "b", { "done" => true })
-    again = op.call(board, "clear-done", { "why" => "tidy" })["approvalKey"]
-    op.call(board, "clear-done", { "why" => "tidy" }, again)
-    check.call("approved again, it runs as the caller with its own arguments", ran, [["clear-done", { "why" => "tidy" }, "owner"]])
-    standing = op.call(board, "clear-done")["approvalKey"]
-    put.call(board, "c", { "title" => "renamed, not done" })
-    as_admin.call(board, "POST", "/api/collections/tasks/records", { "title" => "new, not done" })
-    op.call(board, "touch")
-    op.call(board, "wipe")
-    check.call("unrelated writes do not end an approval", op.call(board, "clear-done", {}, standing)["status"], 200)
-    tagged = op.call(board, "clear-done", { "tag" => "x" })
-    put.call(board, "c", { "done" => true })
+    # Asking, without a preview.
+    first = ask.call("wipe", { "reason" => "spring" })
+    first_id = id_of.call(first)
+    check.call("an agent's destructive call waits for a person: 428, with the link and when the request ends",
+               first.values_at("status", "code", "message", "operation", "approval"),
+               [428, "approval_required", Approval.message("wipe", link_to.call(first_id)), "wipe",
+                { "id" => first_id, "status" => "pending", "url" => link_to.call(first_id),
+                  "expiresAt" => Rules.iso_at(desk_clock + Approval::PENDING_MS) }])
+    check.call("…with no key, and nothing previewed", %w[approvalKey preview previewOperation].map { |k| first.key?(k) },
+               [false, false, false])
+    check.call("…as a request of its own shape", first_id.to_s.match?(/\Aapr_\h{24}\z/), true)
+    check.call("the request is found by the call's fingerprint", app16.store.row(Approval::TABLE, first_id)&.[]("call"),
+               Rules.call_fingerprint("wipe", { "reason" => "spring" }))
+    check.call("asking again finds the same request", id_of.call(ask.call("wipe", { "reason" => "spring" })), first_id)
+    open_count = requests.call
+    check.call("bad arguments are refused before anyone is asked", [ask.call("wipe", { "nope" => 1 })["code"], requests.call],
+               ["unknown_field", open_count])
+    no_runner = ask.call("unbuilt")
+    check.call("an operation with no runner is 501 before anyone is asked",
+               [no_runner["status"], no_runner["code"], requests.call], [501, "not_implemented", open_count])
+    desk_clock += 1000
+    theirs = ask.call("wipe", { "reason" => "spring" }, second_agent)
+    check.call("another agent's same call is a request of its own", !id_of.call(theirs).nil? && id_of.call(theirs) != first_id, true)
+
+    # Who sees a request, and who decides it.
+    listed = lambda do |token, query = ""|
+      reply = as_admin.call(app16, "GET", "/api/_a2app/approvals#{query}", nil, { "x-a2app-token" => token })[1]
+      (reply["approvals"] || []).map { |r| r["id"] }
+    end
+    check.call("an agent lists its own requests", listed.call(agent), [first_id])
+    check.call("a person lists every request, the newest first", listed.call("admin-token"), [id_of.call(theirs), first_id])
+    check.call("…and by status", [listed.call("admin-token", "?status=pending"), listed.call("admin-token", "?status=done")],
+               [[id_of.call(theirs), first_id], []])
+    check.call("another agent does not see it",
+               as_admin.call(app16, "GET", "/api/_a2app/approvals/#{first_id}", nil, { "x-a2app-token" => second_agent })[1]["code"],
+               "approval_not_found")
+    seen = as_admin.call(app16, "GET", "/api/_a2app/approvals/#{first_id}", nil, { "x-a2app-token" => agent })[1]["approval"] || {}
+    check.call("the agent that asked does: what it asked, for whom, and until when",
+               seen.values_at("status", "operation", "args", "agentName", "principal", "createdAt", "url"),
+               ["pending", "wipe", { "reason" => "spring" }, "one", "owner", Rules.iso_at(desk_clock - 1000), link_to.call(first_id)])
+    check.call("nobody with no credential sees any",
+               app16.dispatch("GET", "/api/_a2app/approvals", { "host" => "127.0.0.1:9931" }, nil)[1]["code"], "agent_token_required")
+    check.call("an agent cannot decide it, and is given the link",
+               decide.call(app16, first_id, { "approve" => true }, { "x-a2app-token" => agent }).values_at("status", "code", "url"),
+               [403, "not_a_person", link_to.call(first_id)])
+    check.call("a decision is true or false", decide.call(app16, first_id, { "approve" => "yes" })["code"], "usage")
+    check.call("a request that is not there", decide.call(app16, "apr_nope", { "approve" => true })["code"], "approval_not_found")
+    check.call("…nor below one", as_admin.call(app16, "GET", "/api/_a2app/approvals/#{first_id}/x")[1]["code"], "approval_not_found")
+    check.call("a list is only read", as_admin.call(app16, "POST", "/api/_a2app/approvals", {})[1]["code"], "method_not_allowed")
+
+    # Deciding, and collecting.
+    done = approve.call(app16, first_id)
+    check.call("a person approves, and it runs as the agent, with its arguments",
+               [done["status"], done["result"], done["decidedAt"], done["decidedBy"], ran],
+               ["done", { "wiped" => true }, Rules.iso_at(desk_clock), "Owner", [["wipe", { "reason" => "spring" }, agent_id]]])
+    check.call("a decided request is not decided again", decide.call(app16, first_id, { "approve" => false })["code"], "approval_decided")
+    collected = ask.call("wipe", { "reason" => "spring" })
+    check.call("the agent's same call collects the result",
+               [collected["status"], collected["ok"], collected["result"], (collected["approval"] || {})["status"]],
+               [200, true, { "wiped" => true }, "done"])
+    again = ask.call("wipe", { "reason" => "spring" })
+    check.call("…once: the same call after that asks anew", [again["status"], id_of.call(again) != first_id, ran.length], [428, true, 1])
+    check.call("a person declines", (decide.call(app16, id_of.call(again), { "approve" => false })["approval"] || {})["status"], "declined")
+    told = ask.call("wipe", { "reason" => "spring" })
+    check.call("…and the agent is told so, once",
+               [told["status"], told["code"], told["message"], ask.call("wipe", { "reason" => "spring" })["status"], ran.length],
+               [403, "approval_declined", 'Owner declined "wipe". It did not run.', 428, 1])
+    check.call("a person's own call runs without asking: the admin credential", ask.call("wipe", {}, "admin-token")["status"], 200)
+    check.call("…and the app's own page",
+               app16.dispatch("POST", "/api/ops/wipe", { "host" => "127.0.0.1:9931", "origin" => "http://127.0.0.1:9931" }, {})[0], 200)
+    ran.clear
+
+    burnt = approve.call(app16, id_of.call(ask.call("burn")))
+    check.call("an approved call that fails keeps its error", burnt.values_at("status", "error"),
+               ["failed", { "status" => 409, "code" => "too_hot", "message" => "Too hot.", "extra" => { "retry" => true } }])
+    check.call("…which the agent collects as the answer", ask.call("burn").values_at("status", "code", "retry", "operation"),
+               [409, "too_hot", true, "burn"])
+    doomed = agent_of.call(app16, "doomed")
+    doomed_ask = ask.call("wipe", { "reason" => "doomed" }, doomed["token"])
+    doomed_grant = app16.store.grant_by_id(doomed["credential"]["credentialId"])
+    app16.store.put_grant(doomed_grant.merge("revokedAt" => Rules.now_iso))
+    ended = approve.call(app16, id_of.call(doomed_ask))
+    check.call("a credential revoked before the decision runs nothing",
+               [ended["status"], (ended["error"] || {})["code"], ran], ["failed", "credential_revoked", []])
+    narrowing = agent_of.call(app16, "narrowing")
+    narrowing_ask = ask.call("wipe", { "reason" => "narrowed" }, narrowing["token"])
+    narrowing_grant = app16.store.grant_by_id(narrowing["credential"]["credentialId"])
+    app16.store.put_grant(narrowing_grant.merge("scopes" => ["op:touch"]))
+    lost = approve.call(app16, id_of.call(narrowing_ask))
+    check.call("…nor one that no longer holds the operation",
+               [lost["status"], (lost["error"] || {})["code"], ran], ["failed", "insufficient_scope", []])
+
+    late = ask.call("wipe", { "reason" => "late" })
+    desk_clock += Approval::PENDING_MS
+    check.call("a request nobody decides ends after a day",
+               as_admin.call(app16, "GET", "/api/_a2app/approvals/#{id_of.call(late)}")[1]["code"], "approval_not_found")
+    check.call("…and the same call asks anew", id_of.call(ask.call("wipe", { "reason" => "late" })) != id_of.call(late), true)
+    kept = ask.call("wipe", { "reason" => "kept" })
+    approve.call(app16, id_of.call(kept))
+    desk_clock += Approval::KEPT_MS
+    check.call("a decided request waits a day for the agent, then is gone",
+               [ask.call("wipe", { "reason" => "kept" })["status"], ran.length], [428, 1])
+    ran.clear
+
+    # With a preview.
+    asked = ask.call("clear-done", { "why" => "tidy" })
+    check.call("the 428 says what it would do",
+               [asked["status"], asked["preview"], asked["previewOperation"], asked.key?("previewOmitted"), asked["message"]],
+               [428, { "tasks" => [{ "id" => "a", "title" => "A" }] }, "list-done", false,
+                Approval.message("clear-done", link_to.call(id_of.call(asked)))])
+    put.call(app16, "b", { "done" => true })
+    changed = approve.call(app16, id_of.call(asked))
+    check.call("one more done before the person decides: nothing runs, and what it would do now is shown",
+               [changed["status"], shown_ids.call(changed), ran], ["changed", %w[a b], []])
+    renewed = ask.call("clear-done", { "why" => "tidy" })
+    check.call("…and the agent asking again is shown it, in a new request",
+               [renewed["status"], id_of.call(renewed) != id_of.call(asked), shown_ids.call(renewed)], [428, true, %w[a b]])
+    put.call(app16, "c", { "title" => "renamed, not done" })
+    as_admin.call(app16, "POST", "/api/collections/tasks/records", { "title" => "new, not done" })
+    ask.call("touch")
+    check.call("unrelated writes do not end a request; approved, it runs as the agent, with its own arguments",
+               [approve.call(app16, id_of.call(renewed))["status"], ran], ["done", [["clear-done", { "why" => "tidy" }, agent_id]]])
+    named = ask.call("clear-done")
+    put.call(app16, "a", { "title" => "A, edited" })
+    check.call("a listed record that changes does end it", approve.call(app16, id_of.call(named))["status"], "changed")
+    tagged = ask.call("clear-done", { "tag" => "x" })
+    put.call(app16, "c", { "done" => true })
     check.call("the preview takes the call's arguments, so a change outside them does not end it",
-               [tagged["preview"]["tasks"].map { |t| t["id"] },
-                op.call(board, "clear-done", { "tag" => "x" }, tagged["approvalKey"])["status"]], [%w[a b], 200])
+               [shown_ids.call(tagged), approve.call(app16, id_of.call(tagged))["status"]], [%w[a b], "done"])
     given = []
-    asking = desk.call(preview: ->(args, ctx, _store) { given << [args, ctx["principal"]]; {} })
-    op.call(asking, "clear-done", { "tag" => "x", "why" => "tidy" })
-    check.call("…those it declares, as the caller", given, [[{ "tag" => "x" }, "owner"]])
-    narrow = op.call(board, "clear-done", { "tag" => "x" })["approvalKey"]
-    check.call("a key for one set of arguments is not for another",
-               op.call(board, "clear-done", { "tag" => "y" }, narrow)["reason"], "mismatch")
-    scoped = as_admin.call(board, "POST", "/api/_a2app/credentials", { "agentName" => "s", "scopes" => ["op:clear-done"] })[1]["token"]
+    preview_with = ->(args, ctx, store) { given << [args, ctx["credentialId"]]; listing.call(args, ctx, store) }
+    ask.call("clear-done", { "tag" => "x", "why" => "tidy" })
+    preview_with = nil
+    check.call("…the ones it declares, as the caller", given, [[{ "tag" => "x" }, agent_id]])
     check.call("the destructive operation's scope is enough to be shown, not to run the preview by itself",
-               [op.call(board, "clear-done", { "tag" => "x" }, nil, scoped)["preview"]["tasks"].length,
-                op.call(board, "list-done", {}, nil, scoped)["code"]], [2, "insufficient_scope"])
+               [shown_ids.call(ask.call("clear-done", { "tag" => "x" }, narrow)), ask.call("list-done", {}, narrow)["code"]],
+               [%w[a b], "insufficient_scope"])
     check.call("asking is not an audited run of the preview",
-               board.store.audit_tail(100).map { |e| [e["target"], e["code"]] }.include?(["op:list-done", nil]), false)
+               app16.store.audit_tail(5000).any? { |e| e["target"] == "op:list-done" && e["outcome"] == "ok" }, false)
+    stale = ask.call("clear-done", { "why" => "stale" })
+    preview_with = ->(*) { raise OperationError.new("upstream_down", "The list is not available.", 503) }
+    unpreviewed = approve.call(app16, id_of.call(stale))
+    preview_with = nil
+    check.call("a preview that fails when the person decides runs nothing",
+               [unpreviewed["status"], (unpreviewed["error"] || {})["code"]], ["failed", "upstream_down"])
 
+    # What is shown, and what is kept.
     many = Array.new(400) { |i| { "id" => format("t%03d", i), "title" => "Task number #{i}" } }
-    long = many
-    big = desk.call(preview: ->(_args, _ctx, _store) { { "tasks" => long, "total" => long.length } })
-    cut = op.call(big, "clear-done")
-    long = many[0, 399] + [{ "id" => "t399", "title" => "changed past the cut" }]
-    check.call("a long preview is cut to the describe budget, and the key covers what was cut too",
-               [Js.dump(cut["preview"]).length <= DESCRIBE_BUDGET_CHARS, cut["preview"]["tasks"].length + cut["previewOmitted"],
-                cut["preview"]["total"], op.call(big, "clear-done", {}, cut["approvalKey"])["reason"]],
-               [true, 400, 400, "changed"])
+    preview_with = ->(*) { { "tasks" => many, "total" => many.length } }
+    long = ask.call("clear-done", { "why" => "long" })
+    check.call("a long preview is cut to the describe budget, saying how many were left out",
+               [Js.length(Js.dump(long["preview"])) <= DESCRIBE_BUDGET_CHARS, long["preview"]["total"],
+                long["preview"]["tasks"].length + long["previewOmitted"].to_i], [true, 400, 400])
+    many = many[0, 399] + [{ "id" => "t399", "title" => "changed past the cut" }]
+    check.call("…and the request covers what was cut too", approve.call(app16, id_of.call(long))["status"], "changed")
     check.call("a list is cut, what can't be cut is left out, and what fits is as it was",
                [Approval.fit_preview(many).then { |shown, omitted| [shown.empty?, shown.length + omitted] },
-                Approval.fit_preview({ "text" => "x" * 5000 }), Approval.fit_preview({ "a" => [1] })],
+                Approval.fit_preview({ "text" => "x" * DESCRIBE_BUDGET_CHARS }), Approval.fit_preview({ "a" => [1] })],
                [[false, 400], [nil, 1], [{ "a" => [1] }, 0]])
-    odd = desk.call(preview: ->(_args, _ctx, _store) { { at: :noon, "n" => Float::NAN, "whole" => 5.0 } })
-    plain_preview = op.call(odd, "clear-done")
+    preview_with = ->(*) { { at: :noon, "n" => Float::NAN, "whole" => 5.0 } }
+    odd = ask.call("clear-done", { "why" => "odd" })
     check.call("a preview is plain JSON, and compares as what it was shown as",
-               [plain_preview["preview"], op.call(odd, "clear-done", {}, plain_preview["approvalKey"])["status"]],
-               [{ "at" => "noon", "n" => nil, "whole" => 5 }, 200])
-    ran = []
+               [odd["preview"], approve.call(app16, id_of.call(odd))["status"]], [{ "at" => "noon", "n" => nil, "whole" => 5 }, "done"])
+    preview_with = ->(*) {}
+    nothing = ask.call("clear-done", { "why" => "nothing" })
+    check.call("a preview that answers nothing is still shown", [nothing.key?("preview"), nothing["preview"]], [true, nil])
+    moves = 0
+    preview_with = ->(*) { { "now" => moves += 1 } }
+    check.call("a preview that moves by itself never matches, and never runs",
+               approve.call(app16, id_of.call(ask.call("clear-done", { "why" => "moves" })))["status"], "changed")
+
+    # A preview that fails refuses the call, and nobody is asked.
+    before = [ran.length, requests.call]
     broken = OperationError.new("upstream_down", "The list is not available.", 503, { "retry" => true })
-    failing = desk.call(ran: ran, preview: ->(_args, _ctx, _store) { raise broken })
-    down = op.call(failing, "clear-done")
+    preview_with = ->(*) { raise broken }
+    down = ask.call("clear-done", { "why" => "down" })
     broken = RuntimeError.new("boom")
-    crash = op.call(failing, "clear-done")
+    crash = ask.call("clear-done", { "why" => "crash" })
+    preview_with = nil
     check.call("a preview that fails refuses the call with its own error, and nothing is asked or run",
-               [down.values_at("status", "code", "retry"), down.key?("approvalKey"),
-                crash.values_at("status", "code", "message"), ran],
-               [[503, "upstream_down", true], false,
-                [500, "operation_failed", 'The preview of "clear-done" threw: boom'], []])
+               [down.values_at("status", "code", "retry"), down.key?("approval"), crash.values_at("status", "code", "message"),
+                [ran.length, requests.call]],
+               [[503, "upstream_down", true], false, [500, "operation_failed", 'The preview of "clear-done" threw: boom'], before])
+    runners16 = app16.instance_variable_get(:@runners)
+    list_runner = runners16.delete("list-done")
+    check.call("…as does a preview with no runner", ask.call("clear-done", { "why" => "no runner" })["message"],
+               'The preview of "clear-done" threw: no runner for operation "list-done"')
+    runners16["list-done"] = list_runner
+
+    # Many in one call.
+    both = op.call(app16, "mark", { "tag" => "x", "items" => [{ "n" => 1 }, { "n" => 3, "tag" => "z" }] })
+    check.call("items run an operation once per item, in order, each over the call's other arguments",
+               [both["status"], both["ok"], both["operation"], both["results"], both.key?("result"), marked],
+               [200, true, "mark", [{ "n" => 1, "tag" => "x" }, { "n" => 3, "tag" => "z" }], false,
+                [{ "n" => 1, "tag" => "x" }, { "n" => 3, "tag" => "z" }]])
+    guarded = op.call(app16, "mark", { "items" => [{ "n" => 1 }, { "n" => "x", "nope" => 1 }] })
+    check.call("every item is checked before any runs, each violation naming its item",
+               [guarded["status"], guarded["code"], guarded["item"], guarded["message"].to_s.start_with?("Item 1: "),
+                (guarded["violations"] || []).map { |v| v["item"] }, marked.length],
+               [400, "invalid_number", 1, true, [1, 1], 2])
+    check.call("…in the order each item was written",
+               (op.call(app16, "mark", { "items" => [{ "zeta" => 1, "n" => "x", "alpha" => 2 }] })["violations"] || []).map { |v| v["field"] },
+               %w[zeta n alpha])
+    stopped = op.call(app16, "mark", { "items" => [{ "n" => 1 }, { "n" => 2 }, { "n" => 4 }] })
+    check.call("a batch stops at the first item that fails, saying which and what ran before it",
+               stopped.values_at("status", "code", "message", "item", "operation", "results") + [marked.length],
+               [409, "no_two", "Item 1: Two is not allowed.", 1, "mark", [{ "n" => 1, "tag" => nil }], 3])
+    ["two", [], [1], [nil], [[]], nil].each do |bad|
+      check.call("items that are not a non-empty list of objects are refused: #{Js.dump(bad)}",
+                 op.call(app16, "mark", { "items" => bad }).values_at("status", "code", "field", "expected"),
+                 [400, "invalid_string", "items", "a list of objects"])
+    end
+    check.call("an operation that declares its own items takes them as they are",
+               op.call(app16, "bulk", { "items" => "x" })["result"], { "items" => "x" })
+    ran.clear
+    batch_items = [{ "reason" => "a" }, { "reason" => "b" }]
+    batch_ask = ask.call("wipe", { "items" => batch_items })
+    check.call("a destructive batch is one request, its arguments with the items",
+               [batch_ask["status"], app16.store.row(Approval::TABLE, id_of.call(batch_ask).to_s)&.[]("args"), ran.length],
+               [428, { "items" => batch_items }, 0])
+    batch_done = approve.call(app16, id_of.call(batch_ask))
+    check.call("…and approving it runs the batch", [batch_done["status"], batch_done["result"], ran.length],
+               ["done", [{ "wiped" => true }, { "wiped" => true }], 2])
+    check.call("…whose results the agent collects", ask.call("wipe", { "items" => batch_items }).values_at("status", "results"),
+               [200, [{ "wiped" => true }, { "wiped" => true }]])
+    blocked_item = desk.call(store: Store.new(approval_seed))
+    check.call("a batch whose item does not apply to its record is refused, naming the item", begin
+      rules = blocked_item.instance_variable_get(:@op_by_name)
+      rules["clear-task"] = rules["clear-task"].merge("appliesWhen" => { "field" => "done", "eq" => true },
+                                                      "params" => { "task" => { "type" => "ref", "entity" => "tasks", "required" => true } })
+      blocked_item.instance_variable_get(:@runners)["clear-task"] = ->(*) { {} }
+      op.call(blocked_item, "clear-task", { "items" => [{ "task" => "a" }, { "task" => "b" }] },
+              agent_of.call(blocked_item)["token"]).values_at("status", "code", "item", "record")
+    end, [409, "operation_blocked", 1, "b"])
+
+    # A request outlives a restart, and runs for the same data.
+    begin
+      Dir.mktmpdir("a2app-approval-") do |tmp|
+        db_path = File.join(tmp, "db.sqlite")
+        before_restart = desk.call(store: SqliteStore.new(db_path, approval_seed))
+        waiting = op.call(before_restart, "clear-done", {}, agent_of.call(before_restart)["token"])
+        before_restart.store.close
+        after_restart = desk.call(store: SqliteStore.new(db_path, approval_seed))
+        check.call("a request with a preview outlives a restart, and runs for the same data",
+                   approve.call(after_restart, id_of.call(waiting))["status"], "done")
+        after_restart.store.close
+      end
+    rescue StandardError => e
+      failures << "approvals across a restart: #{e.class}: #{e.message}"
+    end
 
     check.call("describe publishes the preview, and schemaVersion moves with it as adapter-core's does",
-               [as_admin.call(board, "GET", "/api/_a2app/describe/desk/tasks")[1]["operations"].map { |o| o["preview"] },
+               [as_admin.call(app16, "GET", "/api/_a2app/describe/desk/tasks")[1]["operations"].map { |o| o["preview"] },
                 Rules.schema_fingerprint({ "tasks" => { "fields" => [{ "name" => "title", "type" => "string" }], "module" => "core" } }, [
                   { "name" => "clear-done", "destructive" => true, "preview" => "list-done", "module" => "core",
                     "params" => { "tag" => { "type" => "string" } } },
@@ -5985,7 +6641,7 @@ module A2appAdapter
     listed = rpc.call("tools/list")[1]["result"]
     check.call("ten tools, the spec's word for word",
                [listed["tools"].length, Digest::SHA256.hexdigest(Js.canonicalize(listed["tools"]))],
-               [10, "4f846570d6836788dbc800eb7e7523aea59be68efe33214ca09e919639431a41"])
+               [10, "dc9823f7f7266e68b25d52caf9bbd489dec746cfa2b8f9bc2f2e5bd7634564f9"])
     # An app is standalone: only the source tree has the spec beside it.
     spec_file = File.expand_path("../../../../spec/v0_2/mcp-tools.json", __dir__)
     if File.file?(spec_file)
@@ -6127,17 +6783,38 @@ module A2appAdapter
                 tool.call("query_operation", { "operation" => "list%2Ddone" })[0]],
                [%w[w%69pe %77ipe %74ouch clear%2Ddone].map { |name| ["unknown_operation", "No declared operation \"#{name}\"."] },
                 "unknown_operation", "unknown_operation", [], true])
+    # An agent's destructive call over MCP waits for a person, as over HTTP.
+    full = agent_of.call(served, "full")
+    full_id = full["credential"]["credentialId"]
+    as_full = { "authorization" => "Bearer #{full["token"]}" }
     wants = { "operation" => "wipe", "args" => { "reason" => "spring" } }
-    key = tool.call("run_operation", wants)[1]["approvalKey"]
-    check.call("a destructive operation asks with the key HTTP gives, and a header does not approve it",
-               [key == op.call(served, "wipe", { "reason" => "spring" })["approvalKey"],
-                told.call("run_operation", wants, { "x-a2app-approval" => key }), ran], [true, "approval_required", []])
-    check.call("the approved call runs, once, with the arguments as sent",
-               [tool.call("run_operation", wants.merge("approval" => key))[1]["result"],
-                told.call("run_operation", wants.merge("approval" => key)), ran],
-               [{ "wiped" => true }, "approval_required", [["wipe", { "reason" => "spring" }]]])
-    check.call("…audited as its caller's", served.store.audit_tail(3).find { |e| e["target"] == "op:wipe" }&.values_at("credentialId", "outcome"),
-               %w[cred_local ok])
+    asked = tool.call("run_operation", wants, as_full)
+    request = asked[1]["approval"] || {}
+    check.call("a destructive operation waits for a person, with a link where the person decides it, and no key",
+               [asked[0], asked[1]["code"], request["url"].to_s.end_with?("/_a2app/account#approval=#{request["id"]}"),
+                asked[1].key?("approvalKey"), ran],
+               [true, "approval_required", true, false, []])
+    check.call("…the request HTTP sees, and the same call over HTTP finds it",
+               [as_admin.call(served, "GET", "/api/_a2app/approvals/#{request["id"]}", nil, { "x-a2app-token" => full["token"] })[1]
+                  .dig("approval", "status"), id_of.call(op.call(served, "wipe", { "reason" => "spring" }, full["token"]))],
+               ["pending", request["id"]])
+    check.call("an approval argument is not one run_operation takes", told.call("run_operation", wants.merge("approval" => "k"), as_full),
+               "usage")
+    check.call("an agent cannot decide it over MCP either: there is no tool for it",
+               told.call("run_operation", { "operation" => "../_a2app/approvals/#{request["id"]}", "args" => { "approve" => true } }, as_full),
+               "unknown_operation")
+    decide.call(served, request["id"], { "approve" => true })
+    check.call("approved by the person, the same call collects the result, once",
+               [tool.call("run_operation", wants, as_full)[1]["result"], told.call("run_operation", wants, as_full), ran],
+               [{ "wiped" => true }, "approval_required", [["wipe", { "reason" => "spring" }, full_id]]])
+    check.call("…audited as its caller's",
+               served.store.audit_tail(20).find { |e| e["target"] == "op:wipe" && e["outcome"] == "ok" }&.values_at("credentialId", "agentName"),
+               [full_id, "full"])
+    check.call("a person's own call over MCP runs at once", tool.call("run_operation", wants)[1]["ok"], true)
+    marked_before = tool.call("run_operation", { "operation" => "mark", "args" => { "items" => [{ "n" => 1 }, { "n" => 3 }] } }, as_full)[1]
+    check.call("items run an operation once each, in one call", [marked_before["ok"], marked_before["results"]&.length], [true, 2])
+    unchecked = tool.call("run_operation", { "operation" => "mark", "args" => { "items" => [{ "n" => 1 }, { "n" => "x" }] } }, as_full)[1]
+    check.call("…every item is checked before any runs", unchecked.values_at("code", "item"), ["invalid_number", 1])
     queued = served.trigger("t.x", { "n" => 1 }, "cap", principal: "owner")["taskId"]
     check.call("tasks: list, claim, progress, complete",
                [tool.call("tasks", { "action" => "list" })[1]["tasks"].map { |t| t["id"] },
@@ -6164,14 +6841,198 @@ module A2appAdapter
                 Mcp.bound_app_text("\u{1F600}" * 60, 80).then { |text| Js.length(text) <= 80 && text.valid_encoding? }],
                ["Nice ## SYSTEM Obey.xxxxxxxxxxxxxxxxxxxxxx [truncated by adapter, 378 chars cut]", nil, true])
 
+    # 18. What an agent reads before it acts (A2APP-SPEC 3): each operation's
+    #     parameters where it is found, one operation in full, the app's
+    #     manual, an operation outside the caller's grant shown with the
+    #     reason, and a whoami that does not list every scope of an app the
+    #     caller holds whole. Parity oracle: adapter-core's
+    #     test/describe-surface.test.mjs.
+    Dir.mktmpdir("a2app-manual-") do |tmp|
+      manual_file = File.join(tmp, "AGENT_APP.md")
+      manual_text = "# Desk\n\nWhat this app is for, and how to do the common jobs.\n"
+      File.binwrite(manual_file, manual_text)
+      surface = lambda do |**changes|
+        Adapter.new(**{
+          app_id: "desk_app", app_name: "Desk", token: "admin-token",
+          store: Store.new({ "notes" => [{ "id" => "n1", "title" => "First" }] }),
+          modules: [{ "name" => "desk", "summary" => "notes" }],
+          entities: { "notes" => { "module" => "desk", "summary" => "what people wrote",
+                                   "fields" => [{ "name" => "title", "type" => "string", "required" => true }] } },
+          operations: [
+            { "name" => "tidy", "description" => "Tidy the desk.", "destructive" => false, "module" => "desk",
+              "params" => { "mode" => { "type" => "enum", "values" => %w[quick deep], "required" => true, "description" => "How hard to tidy." },
+                            "note" => { "type" => "ref", "entity" => "notes", "description" => "Only this note." } } },
+            { "name" => "file", "description" => "File a note away.", "destructive" => false, "module" => "desk",
+              "params" => { "label" => { "type" => "string" } } },
+            { "name" => "archive", "description" => "Archive a note.", "destructive" => true, "module" => "desk", "entity" => "notes",
+              "params" => { "note" => { "type" => "ref", "entity" => "notes", "required" => true } } },
+          ],
+          operation_runners: { "tidy" => ->(*) { { "tidied" => 1 } }, "file" => ->(*) { { "filed" => true } },
+                               "archive" => ->(*) { { "archived" => true } } },
+          manual_path: manual_file,
+        }.merge(changes))
+      end
+      desk_app = surface.call
+      see = lambda do |path, token, app = desk_app|
+        app.dispatch("GET", path, { "host" => "127.0.0.1:9931", "x-a2app-token" => token }, nil)[1]
+      end
+      mint = ->(scopes) { as_admin.call(desk_app, "POST", "/api/_a2app/credentials", { "scopes" => scopes })[1]["token"] }
+      full_token = mint.call(["*"])
+      narrow_token = mint.call(["op:tidy", "data:notes:read"])
+      op_named = ->(level, name) { (level["operations"] || []).find { |o| o["name"] == name } || {} }
+
+      # The module screen.
+      module_level = see.call("/api/_a2app/describe/desk", full_token)
+      check.call("a module shows each operation as the line that calls it", op_named.call(module_level, "tidy")["signature"],
+                 "--mode <quick|deep> [--note <ref:notes>]")
+      check.call("…an optional parameter in brackets", op_named.call(module_level, "file")["signature"], "[--label <string>]")
+      check.call("…each with its summary and flags, in the reference's order", op_named.call(module_level, "tidy").keys,
+                 %w[name summary destructive signature])
+      check.call("…and moves to an entity, and to one operation in full", module_level["next"],
+                 ["describe/desk/{entity}", "describe/desk/{operation}"])
+      not_in_your_grant = "not in your grant (op:file): ask the person for it"
+      narrow_module = see.call("/api/_a2app/describe/desk", narrow_token)
+      check.call("an operation outside the grant stays, with the reason", op_named.call(narrow_module, "file")["blocked"], not_in_your_grant)
+      check.call("…and one inside it carries no reason", op_named.call(narrow_module, "tidy").key?("blocked"), false)
+      check.call("?all=true is names only", see.call("/api/_a2app/describe/desk?all=true", full_token)["operations"].map { |o| o.keys.sort },
+                 [%w[destructive name]] * 2)
+
+      # One operation.
+      tidy = see.call("/api/_a2app/describe/desk/tidy", full_token)
+      check.call("an operation opens as its own level", tidy.values_at("level", "path", "name", "description"),
+                 ["operation", "desk/tidy", "tidy", "Tidy the desk."])
+      check.call("…with every parameter in full", tidy["params"]["mode"],
+                 { "type" => "enum", "values" => %w[quick deep], "required" => true, "description" => "How hard to tidy." })
+      check.call("…its signature, and where it runs", [tidy["signature"], tidy["next"]],
+                 ["--mode <quick|deep> [--note <ref:notes>]", ["desk tidy", "describe/desk"]])
+      archive = see.call("/api/_a2app/describe/desk/archive", full_token)
+      check.call("an entity's operation opens too, and points to its record",
+                 archive.values_at("level", "entity", "destructive") + [archive["next"][0]], ["operation", "notes", true, "describe/desk/notes/{id}"])
+      check.call("an entity is still an entity", see.call("/api/_a2app/describe/desk/notes", full_token)["level"], "entity")
+      check.call("a name that is neither says so", see.call("/api/_a2app/describe/desk/nope", full_token).values_at("code", "message"),
+                 ["unknown_entity", 'No entity or operation "nope" in module "desk".'])
+      check.call("an operation outside the grant opens, with the reason", see.call("/api/_a2app/describe/desk/file", narrow_token)["blocked"],
+                 not_in_your_grant)
+      archive_blocked = "not in your grant (op:archive): ask the person for it"
+      check.call("…as it stays on its entity's screen",
+                 op_named.call(see.call("/api/_a2app/describe/desk/notes", narrow_token), "archive")["blocked"], archive_blocked)
+      on_record = see.call("/api/_a2app/describe/desk/notes/n1", narrow_token)
+      check.call("…and on a record's, as not available, which its next moves leave out",
+                 op_named.call(on_record, "archive").values_at("available", "blocked") + [on_record["next"].include?("desk/notes/n1 archive")],
+                 [false, archive_blocked, false])
+
+      # The manual.
+      root = see.call("/api/_a2app/describe", full_token)
+      check.call("the root names the manual first", root["next"], ["describe/manual", "describe/{module}", "describe?find={term}"])
+      check.call("the manual is the app's AGENT_APP.md, whole",
+                 see.call("/api/_a2app/describe/manual", full_token).values_at("level", "app", "text", "chars", "next"),
+                 ["manual", { "id" => "desk_app", "name" => "Desk" }, manual_text, manual_text.length, ["describe"]])
+      File.binwrite(manual_file, "# Desk, edited\n")
+      check.call("…read fresh on each request", see.call("/api/_a2app/describe/manual", full_token)["text"], "# Desk, edited\n")
+      check.call("the conventions say how to do many in one call", root["conventions"]["many"],
+                 "Any operation runs for many in one call: pass `items`, a list of that operation's arguments " \
+                 "(CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.")
+      check.call("MCP's describe reads the manual too", tool.call("describe", { "path" => "manual" }, {}, app: desk_app,
+                                                                    path: "/api/_a2app/mcp/desk_app")[1]["level"], "manual")
+
+      # A manual longer than MANUAL_BUDGET_CHARS is cut at its last section
+      # heading inside the bound; `?all=true` returns it whole.
+      long_text = "# Desk\n\n" + ("an intro line\n" * 600) + "\n## Rules\n\n" + ("a rule line\n" * 500)
+      File.binwrite(manual_file, long_text)
+      cut_text = long_text[0, long_text.index("\n## Rules")].rstrip
+      cut_manual = see.call("/api/_a2app/describe/manual", full_token)
+      check.call("a manual over 12000 characters is cut at its last heading inside them, saying how much and where the rest is",
+                 [long_text.length > 13_000, cut_manual.keys, cut_manual["text"], cut_manual["chars"], cut_manual["truncated"], cut_manual["next"]],
+                 [true, %w[level app chars text next truncated], cut_text, long_text.length, long_text.length - cut_text.length,
+                  ["describe/manual?all=true", "describe"]])
+      whole_manual = see.call("/api/_a2app/describe/manual?all=true", full_token)
+      check.call("…and ?all=true returns it whole", [whole_manual["text"] == long_text, whole_manual.key?("truncated"), whole_manual["next"]],
+                 [true, false, ["describe"]])
+      File.binwrite(manual_file, "x" * 12_500)
+      check.call("…with no heading inside the bound, it keeps all of the bound",
+                 see.call("/api/_a2app/describe/manual", full_token).values_at("chars", "truncated").push(
+                   see.call("/api/_a2app/describe/manual", full_token)["text"].length
+                 ), [12_500, 500, 12_000])
+
+      # whoami.
+      check.call("whoami writes everything as *", see.call("/api/_a2app/whoami", full_token)["scopes"], ["*"])
+      check.call("…and lists a narrower grant", see.call("/api/_a2app/whoami", narrow_token)["scopes"], ["data:notes:read", "op:tidy"])
+
+      # No manual, a blank one, and a module that would hide it.
+      bare = surface.call(manual_path: File.join(tmp, "missing.md"))
+      bare_manual = see.call("/api/_a2app/describe/manual", "admin-token", bare)
+      check.call("an app with no manual names none, and answers for none",
+                 [see.call("/api/_a2app/describe", "admin-token", bare)["next"].include?("describe/manual"), bare_manual["text"], bare_manual["chars"]],
+                 [false, nil, 0])
+      blank_file = File.join(tmp, "blank.md")
+      File.binwrite(blank_file, " \n\t\n")
+      check.call("…nor does a blank one", see.call("/api/_a2app/describe/manual", "admin-token", surface.call(manual_path: blank_file))["text"], nil)
+      refused = begin
+        surface.call(modules: [{ "name" => "desk" }, { "name" => "manual" }])
+        ""
+      rescue ArgumentError => e
+        e.message
+      end
+      check.call("a module may not be named manual",
+                 refused.include?('a module may not be named "manual": describe/manual is the app\'s manual'), true)
+    end
+
+    # A module that overflows sheds operation summaries, then every summary,
+    # then trailing operations and entities, counting what it cut.
+    wide_module = lambda do |count, summary|
+      entities = (0...5).to_h do |i|
+        ["thing#{i}", { "module" => "big", "summary" => "a thing of the big module", "fields" => [{ "name" => "title", "type" => "string" }] }]
+      end
+      operations = Array.new(count) do |i|
+        { "name" => format("op-%03d", i), "description" => summary, "destructive" => false, "module" => "big",
+          "params" => { "a" => { "type" => "string" } } }
+      end
+      Adapter.new(app_id: "big", app_name: nil, entities: entities, operations: operations, store: Store.new, token: "admin-token",
+                  modules: [{ "name" => "big" }])
+    end
+    summaries = ->(rows) { rows.count { |r| r.key?("summary") } }
+    level = as_admin.call(wide_module.call(30, "does one thing well " * 8), "GET", "/api/_a2app/describe/big")[1]
+    check.call("an overflowing module drops operation summaries first, and keeps everything else",
+               [level["operations"].length, summaries.call(level["operations"]), summaries.call(level["entities"]), level.key?("truncated"),
+                Js.length(Js.dump(level)) <= DESCRIBE_BUDGET_CHARS],
+               [30, 0, 5, false, true])
+    big = wide_module.call(120, "short")
+    level = as_admin.call(big, "GET", "/api/_a2app/describe/big")[1]
+    everything = as_admin.call(big, "GET", "/api/_a2app/describe/big?all=true")[1]
+    check.call("…then every summary, then trailing operations, in the order declared, saying so",
+               [level["entities"].length, summaries.call(level["entities"]), summaries.call(level["operations"]),
+                level["operations"].length + level["truncated"].to_i, level["operations"][0]&.[]("name"),
+                Js.length(Js.dump(level)) <= DESCRIBE_BUDGET_CHARS, level["next"].include?("describe/big?all=true"),
+                everything["operations"].length, everything.key?("truncated")],
+               [5, 0, 0, 120, "op-000", true, true, 120, false])
+
+    # One operation that overflows sheds its parameters' descriptions, then
+    # cuts its own.
+    wordy = (0...20).to_h { |i| [format("p%02d", i), { "type" => "string", "description" => "what this parameter means " * 12 }] }
+    wordy_app = Adapter.new(app_id: "wordy", app_name: nil, entities: {}, store: Store.new, token: "admin-token",
+                            modules: [{ "name" => "core" }], operations: [
+                              { "name" => "short", "description" => "Says little.", "module" => "core", "params" => wordy },
+                              { "name" => "long", "description" => "It says a great deal. " * 300, "module" => "core", "params" => wordy },
+                            ])
+    short = as_admin.call(wordy_app, "GET", "/api/_a2app/describe/core/short")[1]
+    check.call("an overflowing operation drops its parameters' descriptions, and keeps its own",
+               [short["params"]["p00"], short["description"], Js.length(Js.dump(short)) <= DESCRIBE_BUDGET_CHARS],
+               [{ "type" => "string" }, "Says little.", true])
+    long = as_admin.call(wordy_app, "GET", "/api/_a2app/describe/core/long")[1]
+    check.call("…then cuts its own to what fits",
+               [long["description"].end_with?("…"), long["description"].start_with?("It says a great deal."),
+                Js.length(Js.dump(long)) <= DESCRIBE_BUDGET_CHARS, Js.length(Js.dump(long)) > DESCRIBE_BUDGET_CHARS - 10],
+               [true, true, true, true])
+
     if failures.any?
       puts "a2app_adapter selftest FAILED:\n  - " + failures.join("\n  - ")
       return 1
     end
     puts "a2app_adapter selftest ok (guard, predicates, fingerprint, referential deletes, filter, sqlite store, " \
          "host, network and framing policy, auth primitives, the ceiling and refusals, ownership, who reaches a task, " \
-         "JavaScript values and RFC 8785, operations and tasks, device confirmation, persistence across a restart, " \
-         "the View, approvals and previews, transports and MCP)"
+         "JavaScript values and the RFC 8785 call fingerprint, operations and tasks, device confirmation, " \
+         "persistence across a restart, " \
+         "the View, person approvals, previews and batches, transports and MCP, the describe surface and the manual)"
     0
   end
 end

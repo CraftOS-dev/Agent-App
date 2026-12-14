@@ -45,7 +45,14 @@ writeFileSync(
       license: pkg.license,
       type: pkg.type,
       engines: pkg.engines,
-      openclaw: { extensions: ["./index.js"] },
+      keywords: pkg.keywords,
+      // ClawHub rejects a code plugin without both fields (version is not a fallback).
+      // Tested against OpenClaw 2026.12.11; raise the floor only after testing older hosts.
+      openclaw: {
+        extensions: ["./index.js"],
+        compat: { pluginApi: ">=2026.12.11" },
+        build: { openclawVersion: "2026.12.11" },
+      },
     },
     null,
     2,
@@ -54,5 +61,9 @@ writeFileSync(
 
 cpSync(join(pluginDir, "openclaw.plugin.json"), join(dist, "openclaw.plugin.json"));
 cpSync(join(repoRoot, "skills"), join(dist, "skills"), { recursive: true });
+
+// Plugin identity for catalogs: assets/icon.png (valid PNG, at most 512 KiB).
+mkdirSync(join(dist, "assets"), { recursive: true });
+cpSync(join(repoRoot, "assets", "agent-app-logo.png"), join(dist, "assets", "icon.png"));
 
 process.stdout.write("openclaw plugin staged: install with `openclaw plugins install ./harness-plugins/openclaw/dist`\n");

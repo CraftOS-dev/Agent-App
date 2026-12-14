@@ -4,6 +4,7 @@
   "private": true,
   "description": "Agent App Framework plugin for OpenClaw: agent-app CLI passthrough + an Agent Apps Control-UI tab (build, marketplace, import) + the six framework skills, driving the agent-app and a2app CLIs",
   "license": "MIT",
+  "keywords": ["openclaw", "openclaw-plugin", "agent-app", "a2app", "skills", "agent-native"],
   "type": "module",
   "main": "./dist/index.js",
   "engines": { "node": ">=20" },

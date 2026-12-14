@@ -83,7 +83,31 @@ dsh plugin --profile web add @craftos/agent-app-dsh
 
 In the dsh web UI, click **Agent Apps** in the left sidebar and use **New +**, or ask the agent in chat to build an app.
 
-For Claude Code, Hermes, CraftBot, and other harnesses, see [harness-plugins/](harness-plugins/).
+**[Claude Code](harness-plugins/claude-code/)**
+
+```bash
+/plugin marketplace add CraftOS-dev/Agent-App
+/plugin install agent-app@agent-app
+```
+
+Type `/agent-app build a CRM` in Claude Code. For the MCP tool surface, see [harness-plugins/claude-code](harness-plugins/claude-code/).
+
+**[Hermes](harness-plugins/hermes/)**
+
+```bash
+python harness-plugins/hermes/scripts/build.py --install
+hermes plugins enable agent-app --no-allow-tool-override
+```
+
+Type `/agent-app build a CRM` in Hermes, or open the **Agent Apps** tab in `hermes dashboard`.
+
+**Any other harness** (Codex, Cursor, opencode, Gemini CLI and more) loads the same skills:
+
+```bash
+npx skills add CraftOS-dev/Agent-App
+```
+
+CraftBot ships the `agent_app` action set. More detail: [harness-plugins/](harness-plugins/).
 
 **3. Describe what you want.** Tell your harness the app you need: a CRM, a dashboard, an expense tracker, anything. It refines the requirement, builds a full application to the Agent App Building Standard, verifies it, and launches it. Your need changes? Just tell the agent to evolve the agent app.
 

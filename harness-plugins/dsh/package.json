@@ -4,6 +4,7 @@
   "private": true,
   "description": "Agent App Framework bundle for deepseek-harness (dsh): the agent tools plus an 'Agent Apps' manager (build, marketplace, import, embed, per-app session, lifecycle) shown in the dsh UI, driving the agent-app and a2app CLIs",
   "license": "MIT",
+  "keywords": ["dsh-plugin", "agent-app", "a2app", "skills", "agent-native"],
   "type": "module",
   "main": "./src/index.ts",
   "engines": { "node": ">=20" },

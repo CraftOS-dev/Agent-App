@@ -31,6 +31,12 @@ await build({
   format: "esm",
   target: "node20",
   external: ["openclaw/*"],
+  // The inlined engine pulls in cross-spawn (CommonJS, require("child_process") at module scope).
+  // In an ESM bundle esbuild turns that into a shim that throws at import, so OpenClaw marks the
+  // plugin as failed to load. A real require restores it (same fix as the dsh bundle).
+  banner: {
+    js: "import { createRequire as __a2appCreateRequire } from 'node:module';\nconst require = __a2appCreateRequire(import.meta.url);",
+  },
   define: { "process.env.A2APP_PLUGIN_BUILD": JSON.stringify(new Date().toISOString()) },
 });
 

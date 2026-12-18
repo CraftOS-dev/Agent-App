@@ -1,0 +1,19 @@
+{
+  "name": "craftos-agent-app",
+  "interface": {
+    "displayName": "Agent App Framework"
+  },
+  "plugins": [
+    {
+      "name": "agent-app",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

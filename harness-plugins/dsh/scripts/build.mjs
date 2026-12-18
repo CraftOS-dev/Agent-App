@@ -102,7 +102,7 @@ writeFileSync(
           immediately: true,
         },
       },
-      peerDependencies: { "@deepseek-ai/cordis": "*", "@deepseek-ai/dsh-tools": "*" },
+      peerDependencies: { "@deepseek-ai/cordis": "*", "@deepseek-ai/dsh-llm": "*", "@deepseek-ai/dsh-tools": "*" },
     },
     null,
     2,

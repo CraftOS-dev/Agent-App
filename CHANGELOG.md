@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Someone who may do everything can give an agent read-only access** on the
+  account page. "Only let it read" and "Only read", both the default, answered
+  that there was nothing to read, because `whoami` writes that person's scopes
+  as `*`. The page now takes what there is to read from describe. An app gets it
+  with its blueprint's page (`a2app-account.html`), on every stack.
+- **`conformance/multi-user` reads `*` as every scope.** On an app that narrows
+  nobody it failed one check and skipped those of records, whose records people
+  see, narrowing a request, and tasks.
+
 ## 0.2.6 — protocol 0.2
 
 Agents reach an app by CLI, MCP or HTTP, and what they may do is the same on

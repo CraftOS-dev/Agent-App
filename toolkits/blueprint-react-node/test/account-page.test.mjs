@@ -2,7 +2,8 @@
  * The account page (`/_a2app/account`) is one file, shipped by every starter.
  * It speaks only the protocol (spec/v0_2/auth.md §4, §7, §8), so every stack
  * serves the same bytes. This one is the source; the others are copies, and a
- * copy that drifts is a page that behaves differently on one stack.
+ * copy that drifts is a page that behaves differently on one stack. What the
+ * page does is tested in adapters/adapter-core/test/account-page.test.mjs.
  */
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

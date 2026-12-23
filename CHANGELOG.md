@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+The apps moved from the marketplace's `blueprint-pocketbase-kit` need this one.
+
+### Added (blueprint-pocketbase-react)
+
+- **`caller(e)`** in `_a2app_impl.js`: a handler, a route or a record hook asks
+  who is calling, and whether that is an agent, an approved call included.
+
+### Changed (blueprint-pocketbase-react)
+
+- **`serve` no longer compiles a View that did not change.** `pipeline.build` is
+  now `node pb-serve.mjs --build`, which skips it when nothing under `ui/` did.
+
+### Fixed (blueprint-pocketbase-react)
+
+- **A new app always gets its owner.** The password made for the superuser starts
+  with a dash one time in 64. PocketBase took it for a flag, saved nobody and
+  reported success, so every agent call on that app answered `owner_unavailable`
+  and PocketBase offered its first-run setup page. Such an app is repaired on its
+  next start.
+- An operation that answers with a record's JSON field gives that JSON. A runner
+  that returned `record.get("tags")` answered with a list of byte codes.
+
 ## 0.2.7 — protocol 0.2
 
 `agent-app-framework` is released at 0.2.7. `@a2app/rules`, `@a2app/sdk`,

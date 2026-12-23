@@ -47,7 +47,7 @@ that work until it is done. Replace all three with your own.
 | `ui/public/tokens.css` · `ui/public/ui.css` | **YOURS** | the kit design-token sheet + component styles, copied through the build verbatim. Re-point token values; keep the names stable. |
 | `ui/vite.config.js` · `ui/package.json` | build | the View build: React plugin, output to `../pb/pb_public`, dev-server proxy to the running app. |
 | `manifest.json` | **YOURS**: `name`, `authMode`, `modules`, `appVersion`, `transports`, `capabilities`; every other key hash-locked | app identity, `modules[]` **and their `entities[]`** (the collection→module map you maintain), `authMode`, `pipeline`. |
-| `pb-serve.mjs` | SYSTEM (hash-locked) | the cross-platform launcher `pipeline.start` runs. Reads `PORT`/`A2APP_DATA_DIR`/`A2APP_ENV`, hands migrations the app's mode (`A2APP_AUTH_MODE`), ensures the superuser, snapshots the View for live boots, and runs `pocketbase serve` (or `--migrate` for promote, `--fetch` for install). Never edit. |
+| `pb-serve.mjs` | SYSTEM (hash-locked) | the cross-platform launcher `pipeline.start` runs. Reads `PORT`/`A2APP_DATA_DIR`/`A2APP_ENV`, hands migrations the app's mode (`A2APP_AUTH_MODE`), ensures the superuser, snapshots the View for live boots, and runs `pocketbase serve` (or `--migrate` for promote, `--fetch` for install, `--build` for build). Never edit. |
 | `pb/pb_hooks/_a2app.pb.js` | SYSTEM (hash-locked) | the adapter hook REGISTRATIONS — thin one-liner handlers that `require()` the impl module (PocketBase runs each handler isolated from file scope). Never edit. |
 | `pb/pb_hooks/_a2app_impl.js` | SYSTEM (hash-locked) | the adapter IMPLEMENTATION: identity, describe, the record guards, operations and approval, the task queue and event log, credentials, accounts, sessions, device sign-in, and what the MCP endpoint needs of PocketBase, loaded via `require()` from the handlers. Never edit. |
 | `pb/pb_hooks/_a2app_mcp.js` | SYSTEM (hash-locked) | the MCP protocol, as pure code: the ten tools, versions and refusals, and the request each tool makes of the app's own routes + `--selftest`. Never edit. |
@@ -223,7 +223,8 @@ handler then sees a request for this one call:
   `a2app.app` is `$app` here.
 - **The caller** is `e.auth`: the person's record, the app's superuser for the
   owner's credential, `null` for the View of a single-user app. An approved call
-  runs as the agent that asked, not as the person who approved it.
+  runs as the agent that asked, not as the person who approved it. For whether an
+  agent or a person is calling, see [Who is calling](#who-is-calling).
 - **The answer.** A 2xx `e.json(…)`, or what it returns, is the `result`. Any
   other `e.json`, or a thrown `ApiError` or `a2app.error`, is the refusal, with
   its status, `code` and `message`. A file (`e.blob`, `e.fileFS`, …) goes to
@@ -249,6 +250,22 @@ A webhook or a feed is called by someone who has none of these. Name its path in
 ```js
 publicRoutes: ["/api/feed/{token}", "/api/hook/{channel}/{action}"],
 ```
+
+### Who is calling
+
+A runner is handed `ctx`. A handler, a route and a record hook of your own ask:
+
+```js
+const who = require(`${__hooks}/_a2app_impl.js`).caller(e); // ctx, with `agent`; or null
+if (who !== null && who.agent) throw new ForbiddenError("A person does this in the app.");
+```
+
+`agent` is true when a credential makes the call, an agent's or the app's own
+`.agent-token`, and stays true for a call a person approved. Do not compare the
+token in the request's header: an agent may hold a credential of its own, and an
+approved call carries none. It is `null` outside a request, in the dashboard, for
+a request inside `/api/batch`, and, in a route or a record hook of an app that keeps
+its own `accounts`, for a person: there `e.auth` is their record.
 
 Declaration fields (same contract as every stack):
 
@@ -630,8 +647,9 @@ Partitioned`, so a person stays signed in inside the page that embeds the app.
   targets the 0.39 JSVM API (`onRecordCreateRequest`/`e.next()`, `$app.find*`,
   `collection.fields`, `e.requestInfo().body`), so **only 0.39.x is supported**
   — the launcher asserts the binary's version and refuses anything else.
-- `build` = `npm --prefix ui run build` (compiles the React View into
-  `pb/pb_public/`), then `node --check pb/pb_hooks/_a2app.pb.js`.
+- `build` = `node pb-serve.mjs --build`, which runs `npm --prefix ui run build`
+  (compiles the React View into `pb/pb_public/`) unless nothing under `ui/`
+  changed since the last one, then `node --check pb/pb_hooks/_a2app.pb.js`.
 - `start` = `node pb-serve.mjs` — the launcher runs `pocketbase serve` bound to the
   environment's `PORT`. It is cross-platform on purpose: the raw `pb/pocketbase
   serve --http 127.0.0.1:${PORT} ...` form is not, because cmd.exe neither expands

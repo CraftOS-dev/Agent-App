@@ -94,8 +94,22 @@ function codeOf(status, body) {
   return given || CODES[status] || (status >= 500 ? "operation_failed" : "rejected");
 }
 
+/**
+ * A value read from a record that writes its own JSON (a JSON field, a date),
+ * replaced by it. JSON.stringify alone shows a JSON field as a list of bytes.
+ */
+function stored(value) {
+  return value !== null && typeof value === "object" && typeof value.marshalJSON === "function" ? JSON.parse(toString(value.marshalJSON())) : value;
+}
+
+/** A handler's answer as `e.json` writes it, where a value left out is null. */
 function plain(value) {
-  return value === undefined ? null : JSON.parse(JSON.stringify(value));
+  return JSON.parse(JSON.stringify(value === undefined ? null : value, (_key, v) => (v === undefined ? null : stored(v))));
+}
+
+/** A runner's result: a value left out stays out, as on every stack. */
+function resultJson(value) {
+  return value === undefined ? null : JSON.parse(JSON.stringify(value, (_key, v) => stored(v)));
 }
 
 /** What a refusal says beside its code and message, with nothing the envelope
@@ -152,4 +166,4 @@ function call(on, handler, args, ctx, a2app) {
   return { refusal: { status: answered.status, code: codeOf(answered.status, body), message: said, extra: detailsOf(body) } };
 }
 
-module.exports = { call: call };
+module.exports = { call: call, resultJson: resultJson };

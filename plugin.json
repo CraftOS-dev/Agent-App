@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agent-app",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Build, evolve, operate, install and import Agent Apps: full-stack apps an agent drives through the A2App protocol. Six skills (creator, modify, importer, operator, walk-verify, connect) that use the agent-app and a2app CLIs (npm i -g agent-app-framework)."
 }

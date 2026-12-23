@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The apps moved from the marketplace's `blueprint-pocketbase-kit` need these three.
+The apps moved from the marketplace's `blueprint-pocketbase-kit` need this one.
 
 ### Added (blueprint-pocketbase-react)
 
@@ -16,6 +16,11 @@ The apps moved from the marketplace's `blueprint-pocketbase-kit` need these thre
 
 ### Fixed (blueprint-pocketbase-react)
 
+- **A new app always gets its owner.** The password made for the superuser starts
+  with a dash one time in 64. PocketBase took it for a flag, saved nobody and
+  reported success, so every agent call on that app answered `owner_unavailable`
+  and PocketBase offered its first-run setup page. Such an app is repaired on its
+  next start.
 - An operation that answers with a record's JSON field gives that JSON. A runner
   that returned `record.get("tags")` answered with a list of byte codes.
 

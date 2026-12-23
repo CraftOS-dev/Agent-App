@@ -543,11 +543,14 @@ if (migrateMode) {
     creds = { email: "agent@a2app.local", password: randomBytes(24).toString("base64url") };
   }
   try {
-    const said = execFileSync(binary, ["superuser", "upsert", creds.email, creds.password, "--dir", dataDir, "--migrationsDir", migrationsDir, "--hooksDir", hooksDir], {
+    // After "--": a password may start with a dash, and is then no flag.
+    const said = execFileSync(binary, ["superuser", "upsert", "--dir", dataDir, "--migrationsDir", migrationsDir, "--hooksDir", hooksDir, "--", creds.email, creds.password], {
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 120_000,
       encoding: "utf8",
     });
+    // PocketBase exits with 0 when it refuses the command, and says so here.
+    if (!said.includes("saved superuser")) throw Object.assign(new Error("PocketBase did not save it"), { stdout: said });
     // It opens the database first, so what the adapter does to one on the way
     // (moving an app off another kit) happens here, and is said here.
     for (const line of said.split(/\r?\n/)) if (line.includes("a2app: ")) console.log(line);

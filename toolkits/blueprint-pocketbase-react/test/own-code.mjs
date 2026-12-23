@@ -74,6 +74,8 @@ if (failures.length > 0) {
 async function solo() {
   const model = await fakeModel();
   const app = await scaffold("solo", [], { CRAFTBOT_BRIDGE_URL: model.url, CRAFTBOT_BRIDGE_TOKEN: "bridge-token" });
+  // One minted password in 64 starts with a dash. As a flag it left the app with no owner.
+  writeFileSync(join(app.dir, ".superuser"), JSON.stringify({ email: "agent@a2app.local", password: "-hello-from-a-dash" }));
   const db = `${app.base}/api/collections`;
 
   app.declare([
@@ -400,6 +402,7 @@ async function solo() {
     const su = JSON.parse(readFileSync(join(app.dir, ".superuser"), "utf8"));
     const signIn = (password) => app.http("POST", `${db}/_superusers/auth-with-password`, { json: { identity: su.email, password } });
     const token = (await signIn(su.password)).json?.token;
+    check("the owner's password may start with a dash", [su.password[0], typeof token], ["-", "string"]);
     const settings = (await app.http("GET", "/api/settings", { headers: { Authorization: token } })).json;
     check("PocketBase's request limits are on", [settings?.rateLimits?.enabled, settings?.rateLimits?.rules?.length], [true, 3]);
     let last = 0;

@@ -36,7 +36,7 @@ that work until it is done. Replace all three with your own.
 | Path | Owner | What it is |
 |---|---|---|
 | `operations.json` | **YOURS** | the operation declarations `describe` and approval read (name, module, typed params, entity, appliesWhen, flags, preview). |
-| `pb/pb_hooks/operations.js` | **YOURS** | the operation RUNNERS (one per declared operation, same name), the `events` this app may emit, the `readOnly` fields only runners write, whose records are whose (`ownedBy`), what each capability's agent may do (`capabilities`), and optionally what each person may do (`permissionsOf`). Loaded with `require()`, never as a hook file. |
+| `pb/pb_hooks/operations.js` | **YOURS** | the operation RUNNERS (one per declared operation, same name), the `events` this app may emit, the `readOnly` fields only runners write, whose records are whose (`ownedBy`), what each capability's agent may do (`capabilities`), and optionally what each person may do (`permissionsOf`), operations run by a route handler (`handlers`), routes open to anyone (`publicRoutes`), what to do when a task moves (`onTask`), and accounts the app keeps itself (`accounts`). Loaded with `require()`, never as a hook file. |
 | `pb/pb_migrations/1759622400_created_tasks.js` | **YOURS** | the starter's `tasks` collection (with its `owner` field and access rules chosen by the app's mode) and welcome row — the first link in your migration chain. Never edit it once applied; change `tasks` with a new migration. |
 | `AGENT_APP.md` | **YOURS** | the app's manual, which every agent operating it reads first (`a2app <dir> manual`): what it is for, its modules, recipes and rules. Never a list of entities or operations: the screens show those. |
 | `reference/requirements.md` | **YOURS** | the binding spec — Part A (SRS) + Part B (tech spec + Quality Conformance). |
@@ -52,7 +52,11 @@ that work until it is done. Replace all three with your own.
 | `pb/pb_hooks/_a2app_impl.js` | SYSTEM (hash-locked) | the adapter IMPLEMENTATION: identity, describe, the record guards, operations and approval, the task queue and event log, credentials, accounts, sessions, device sign-in, and what the MCP endpoint needs of PocketBase, loaded via `require()` from the handlers. Never edit. |
 | `pb/pb_hooks/_a2app_mcp.js` | SYSTEM (hash-locked) | the MCP protocol, as pure code: the ten tools, versions and refusals, and the request each tool makes of the app's own routes + `--selftest`. Never edit. |
 | `pb/pb_hooks/_a2app_rules.js` | SYSTEM (hash-locked) | the pure rules (guard, predicates, fingerprint, operation args, approvals and previews, transports, dedup keys, task lifecycle, sweep, scopes and the ceiling, credentials, cookies, user codes, sign-in limits, device polling and confirmation) + `--selftest`. Never edit. |
-| `pb/pb_migrations/1759622300_a2app_accounts.js` | SYSTEM (hash-locked) | prepares PocketBase's `users` collection to hold a multi-user app's accounts (`login`, `role`, `active`), turns off PocketBase's own sign-in and locks its rules. Applied once, before your migrations. Never edit. |
+| `pb/pb_hooks/_a2app_handlers.js` | SYSTEM (hash-locked) | runs an operation listed under `handlers`: makes the call look like a request to a PocketBase route handler, and its answer look like the protocol's. Never edit. |
+| `pb/pb_hooks/_a2app_ai.js` | SYSTEM (hash-locked) | a language model for the app's own code (`available()`, `ask()`), lent by the program that runs the app. `require()` it; never edit. |
+| `pb/pb_hooks/_a2app_upgrade.js` | SYSTEM (hash-locked) | on the first start of an app that came from the marketplace's `blueprint-pocketbase-kit`, moves its tasks, events and agent credentials to this adapter. Does nothing on any other. Never edit. |
+| `pb/pb_migrations/1759622300_a2app_accounts.js` | SYSTEM (hash-locked) | prepares PocketBase's `users` collection to hold a multi-user app's accounts (`login`, `role`, `active`), turns off PocketBase's own sign-in and locks its rules, unless the app keeps its own accounts. Applied once, before your migrations. Never edit. |
+| `pb/pb_migrations/1759622310_a2app_limits.js` | SYSTEM (hash-locked) | turns on PocketBase's request limits, per address and minute: 30 sign-ins, 1,200 record requests, 300 operations. Applied once; the owner may change them in the PocketBase dashboard. Never edit. |
 | `a2app-account.html` | SYSTEM (hash-locked) | the framework's account page at `/_a2app/account`: sign in, accept an invite, people (owner), the agents acting for you. The same file in every blueprint. Never edit. |
 | `a2app-update.js` | SYSTEM (hash-locked) | the update watcher served at `/_a2app/update.js` — reloads an open tab onto a new build, and applies the theme of a host that frames the app. The same file in every blueprint with a View. Never edit. |
 
@@ -197,6 +201,55 @@ A runner receives `(args, ctx, a2app)`:
 
 Return a plain JSON-able value; it is the call's `result`.
 
+### An operation run by a route handler
+
+A runner is one transaction, so it cannot call the internet, wait for a language
+model or answer with a file. And an app may already have the work written as a
+PocketBase route handler that its own screens call. List such a function under
+`handlers` instead of `runners`, by the operation's name:
+
+```js
+// pb/pb_hooks/operations.js
+handlers: {
+  "export-tasks": (e, args, ctx, a2app) => require(`${__hooks}/lib_export.js`).csv(e),
+},
+```
+
+Everything the adapter checks before a runner it checks before a handler. The
+handler then sees a request for this one call:
+
+- **The arguments** are `e.requestInfo().body`, and each plain one is in
+  `.query` too, as text. `args`, `ctx` and `a2app` are there if you want them;
+  `a2app.app` is `$app` here.
+- **The caller** is `e.auth`: the person's record, the app's superuser for the
+  owner's credential, `null` for the View of a single-user app. An approved call
+  runs as the agent that asked, not as the person who approved it.
+- **The answer.** A 2xx `e.json(…)`, or what it returns, is the `result`. Any
+  other `e.json`, or a thrown `ApiError` or `a2app.error`, is the refusal, with
+  its status, `code` and `message`. A file (`e.blob`, `e.fileFS`, …) goes to
+  the caller as it is, for one call over HTTP; a batch refuses it, and an MCP
+  tool says where to fetch it.
+
+**It is not a transaction.** What it wrote before it failed stays written, unless
+it opens its own. An `Idempotency-Key` is taken before it runs and given back if
+it fails. A name goes under `runners` or `handlers`, never both.
+
+### Your own routes
+
+A route you add with `routerAdd` in `pb/pb_hooks/<name>.pb.js` is for your own
+screens. Under `/api/` the adapter checks the caller first, as it does for
+records: the View, a signed-in person, or a credential for everything (`*`), and
+`e.auth` is set as above. An agent with less is refused: a route names no scope,
+so what agents should do is an operation. A single-user app also answers a GET
+from a program on the same computer, as it does for records.
+
+A webhook or a feed is called by someone who has none of these. Name its path in
+`operations.js`, and check what it carries yourself:
+
+```js
+publicRoutes: ["/api/feed/{token}", "/api/hook/{channel}/{action}"],
+```
+
 Declaration fields (same contract as every stack):
 
 - **`params`** — REQUIRED and typed (`string`/`number`/`ref`/…); the record
@@ -229,8 +282,8 @@ Declaration fields (same contract as every stack):
   A preview that is not declared, changes things, or takes what the call does
   not fails the gate, and the app does not start.
 
-The gate's **"operations resolve"** step fails a declared operation with no
-runner. It cannot tell whether a runner does the right thing: in the REALITY
+The gate's **"operations resolve"** step fails a declared operation with neither
+a runner nor a handler, or with both. It cannot tell whether one does the right thing: in the REALITY
 CHECK, run `a2app <dir> <module> <entity> <id>` on a live record and confirm the
 operation is available when it should be, blocked (with a sensible reason) when
 it should not, and that running it changes what it says it does.
@@ -292,6 +345,20 @@ model an initial sync as a hook that populates a collection when it is empty.
 Note PocketBase hooks run in the Goja JS runtime, not Node — a handler cannot
 close over file-scope variables; `require()` inside each handler.
 
+**A language model** for a sentence or a field the app fills in while someone
+waits needs no key of its own: the program that runs the app may lend one.
+
+```js
+const ai = require(`${__hooks}/_a2app_ai.js`);
+if (ai.available()) summary = ai.ask(`Summarize: ${text}`, { system: "One sentence." });
+```
+
+`ask` answers `""` when there is no model or it did not answer, so the feature
+must work without. `{ json: true }` asks for one JSON object. It may take
+minutes: call it from a handler or a cron job, never in a runner or any other
+transaction. Work that takes judgment or several steps is a task for an agent,
+below.
+
 ## App→agent triggers
 
 **This blueprint supports them.** The adapter's hooks are system-owned, so the
@@ -351,7 +418,19 @@ something — nothing is queued and no agent is ever handed it.
   ``require(`${__hooks}/_a2app_impl.js`).trigger(type, payload, capability)``
   inside the handler (Goja handlers cannot see file scope). It runs in a
   transaction of its own; inside your own `$app.runInTransaction((txApp) => …)`
-  pass `txApp` as a fourth argument, or it would wait on itself.
+  pass `txApp` as a fourth argument, or it would wait on itself. A hook that
+  knows who asked passes their account id as a fifth, and the task is theirs.
+- **Limit an event that can set itself off.** What an agent does about an event
+  often writes the data that causes it. An event may declare its `payload` (as
+  an operation declares `params`), `cooldownSeconds` (the least time between two)
+  and `perHour`: `{ type: "work.waiting", cooldownSeconds: 20, perHour: 30 }`.
+  One too many is refused with `429 rate_limited` and `retryAfterSeconds`; one
+  that is rolled back does not count.
+- **Hear how it went.** `onTask: (task, a2app) => { … }` in `operations.js` is
+  called each time a task moves (claimed, reported on, finished, canceled, taken
+  back), after the move is saved, in a transaction of its own. Use it to keep a
+  record in step when no page is open to follow the task. One that throws is
+  logged, and only what it wrote is rolled back.
 
 The queue only moves when something is listening: `agent-app <dir> bridge start`,
 or a harness polling `a2app <dir> tasks next --wait`. A claimed task with no
@@ -438,6 +517,37 @@ its own:
   them is limited to the same, on every request. Without it everyone active may
   use everything (their records stay their own).
 
+### An app that keeps its own accounts
+
+A new app should let the adapter hold its accounts. One that already has people,
+roles and a sign-in page of its own keeps them, and says so in `operations.js`:
+
+```js
+accounts: {
+  collection: "users",      // one of the app's auth collections
+  signInUrl: "/",           // the page where people sign in
+  person: (record) => ({    // who someone is to the adapter
+    role: record.getString("role") === "admin" ? "owner" : "member",
+    active: record.getString("status") === "active",
+  }),
+},
+```
+
+Then PocketBase's sign-in stays on and nothing in that collection changes. A
+person is whoever PocketBase signed in (its `Authorization` token), and the app's
+collection rules and code decide what they see, as before. Its own page may read
+before anyone has signed in, held to those rules; a program with neither a
+sign-in nor a credential gets nothing. Agents acting for a person, approvals and
+tasks work as they do with the adapter's accounts, on the same account page, which
+reads the sign-in from the browser's storage (`tokenKey`, by default
+`pocketbase_auth`, the PocketBase SDK's own name). Joining, signing in and
+changing people stay on the app's own pages: the adapter's routes for them
+answer `409 accounts_kept_by_app`.
+
+Declare it before the first start. An app with people in `users` that says
+nothing does not start, since the adapter would otherwise turn off the sign-in
+they use.
+
 On `authMode: none` the same code runs with one principal, `owner`: every
 record is the owner's, the starter's rules are public, and nothing is filtered.
 
@@ -478,6 +588,13 @@ agents reach it from elsewhere, tell it the address they will use, with
 
   An agent elsewhere then operates it as `a2app https://crm.example.com`, with
   a credential the owner gives it.
+
+  PocketBase's request limits count per address, and behind a proxy every
+  visitor has the proxy's: they share one allowance, sign-ins included. Name the
+  header the proxy sends in the PocketBase dashboard (Settings → Application →
+  User IP proxy headers, `X-Forwarded-For` for Caddy) and each has their own.
+  Only behind a proxy that sets that header itself: elsewhere a caller could
+  write it and never reach a limit.
 - **Through an SSH tunnel.** Nothing to configure: `ssh -L 9000:127.0.0.1:<port>
   <host>`, then `a2app http://localhost:9000`. The tunnel ends on loopback, and
   carries the token encrypted.
@@ -529,7 +646,7 @@ agent-app <dir> promote    # requires the gate pass; backup, `pb-serve.mjs --mig
 ```
 
 Toolkit gate steps (from `a2app.toolkit.json`): **"hooks syntax + rules and MCP
-self-tests"** (`node --check` the four adapter files, then
+self-tests"** (`node --check` the adapter's files, then
 `node pb/pb_hooks/_a2app_rules.js --selftest`, which covers the guard, the
 predicates, the fingerprint, operation arguments, approval requests, many in one
 call, the module, operation and manual screens, previews,
@@ -538,7 +655,7 @@ rules: scopes and the ceiling, credentials, cookies, user codes, sign-in limits,
 device polling and confirmation; and `node pb/pb_hooks/_a2app_mcp.js --selftest`,
 the MCP protocol),
 and **"operations resolve"** (every
-operation in `operations.json` has a runner in `pb/pb_hooks/operations.js`). `lifecycle.dataDir` is
+operation in `operations.json` has a runner or a handler in `pb/pb_hooks/operations.js`). `lifecycle.dataDir` is
 `pb/pb_data`; `lifecycle.promote` is `node pb-serve.mjs --migrate`.
 
 **Environments (one tree, redirected inputs).** The launcher reads `PORT`,
@@ -570,8 +687,12 @@ pop its admin-installer page.
   applied migration; fix mistakes with a new one; never drop a collection with
   data.
 - **Two files per operation.** `operations.json` declares it, `operations.js`
-  runs it. The gate fails a declaration with no runner, not a runner that does
+  runs it. The gate fails a declaration with nothing to run it, not one that does
   the wrong thing.
+- **A relation says what a delete does.** Deleting a record clears an optional
+  relation to it and, with `cascadeDelete`, takes the record that names it too.
+  A `required` relation without `cascadeDelete` blocks the delete with 409
+  `record_referenced`, naming the records in the way.
 - **A runner is a transaction.** Write through `a2app.app`, not `$app`, and keep
   slow outbound HTTP out of it. It is not held to your collection rules: check
   `ctx` yourself (`mine`).

@@ -7,6 +7,10 @@
   asked to do (spec/v0_2/approvals.md: the link an agent sends is
   /_a2app/account#approval=<id>).
 
+  An app that keeps its own accounts says so in its identity (`accounts`): its
+  people sign in on its own page, and this one uses that sign-in, which it finds
+  in the browser's storage where the app's pages keep it.
+
   It speaks only the adapter's JSON routes (spec/v0_2/auth.md), and every value
   from the app reaches the page through textContent, never as markup.
 -->
@@ -95,10 +99,22 @@
         return node;
       }
 
+      /** The person's sign-in to an app that keeps its own accounts, or "". */
+      function appToken() {
+        if (!app.accounts) return "";
+        try {
+          const kept = JSON.parse(localStorage.getItem(app.accounts.tokenKey));
+          return kept && typeof kept.token === "string" ? kept.token : "";
+        } catch {
+          return ""; // nothing kept, or storage is blocked
+        }
+      }
+
       async function api(method, path, body) {
+        const token = appToken();
         const res = await fetch(path, {
           method,
-          headers: body === undefined ? {} : { "Content-Type": "application/json" },
+          headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(token ? { Authorization: token } : {}) },
           body: body === undefined ? undefined : JSON.stringify(body),
           credentials: "same-origin",
         });
@@ -158,7 +174,27 @@
         return el("header", null, el("h1", null, app.name), el("p", { class: "muted" }, subtitle, " · ", el("a", { href: "/" }, "Back to the app")));
       }
 
+      /** Signing in to an app that keeps its own accounts happens on its page, in
+       *  another tab: storage tells this one when it is done. */
+      function signInElsewhere(params) {
+        const to = String(app.accounts.signInUrl || "/");
+        const done = async () => {
+          if (location.hash.startsWith("#sign-in") && (await api("GET", "/api/_a2app/session")).ok) location.assign(nextPath(params));
+        };
+        window.addEventListener("storage", done);
+        show(
+          header("Sign in"),
+          el("section", null,
+            el("p", null, `Sign in to ${app.name} on its own page. This page carries on when you have.`),
+            el("div", { class: "row" },
+              el("a", { href: to.startsWith("/") && !to.startsWith("//") ? to : "/", target: "_blank" }, `Sign in to ${app.name}`),
+              el("button", { type: "button", onclick: done }, "I have signed in")),
+          ),
+        );
+      }
+
       function signIn(params) {
+        if (app.accounts) return signInElsewhere(params);
         show(
           header("Sign in"),
           el("section", null,
@@ -487,7 +523,7 @@
         if (me) {
           sections.push(el("section", { class: "spread" },
             el("div", null, el("div", null, me.name, " ", el("span", { class: "badge" }, me.role)), el("div", { class: "muted small" }, me.login)),
-            el("button", {
+            app.accounts ? null : el("button", {
               type: "button",
               onclick: async () => {
                 await api("DELETE", "/api/_a2app/session");
@@ -495,7 +531,7 @@
               },
             }, "Sign out"),
           ));
-          if (me.role === "owner") sections.push(peopleSection(me));
+          if (me.role === "owner" && !app.accounts) sections.push(peopleSection(me));
         }
         sections.push(agentsSection(me));
         show(header(me ? "Your account" : "Account"), ...sections);
@@ -625,7 +661,7 @@
 
       (async () => {
         const id = await api("GET", "/api/_a2app");
-        if (id.ok) app = { name: (id.json.app && id.json.app.name) || "This app", authMode: id.json.authMode || "none", mcpUrl: id.json.mcpUrl, id: id.json.app && /^[\w.-]+$/.test(String(id.json.app.id)) ? id.json.app.id : null };
+        if (id.ok) app = { name: (id.json.app && id.json.app.name) || "This app", authMode: id.json.authMode || "none", mcpUrl: id.json.mcpUrl, accounts: id.json.accounts || null, id: id.json.app && /^[\w.-]+$/.test(String(id.json.app.id)) ? id.json.app.id : null };
         document.title = `Account · ${app.name}`;
         window.addEventListener("hashchange", route);
         await route();

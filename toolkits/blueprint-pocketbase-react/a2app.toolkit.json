@@ -4,16 +4,16 @@
  "template": "template",
  "mcp": true,
  "adapterVersionFrom": "pb/pb_hooks/_a2app.pb.js",
- "systemPaths": ["manifest.json", "pb-serve.mjs", "pb/pb_hooks/_a2app.pb.js", "pb/pb_hooks/_a2app_impl.js", "pb/pb_hooks/_a2app_mcp.js", "pb/pb_hooks/_a2app_rules.js", "pb/pb_migrations/1759622300_a2app_accounts.js", "a2app-update.js", "a2app-account.html"],
- "adapterPaths": ["pb/pb_hooks/_a2app.pb.js", "pb/pb_hooks/_a2app_impl.js", "pb/pb_hooks/_a2app_mcp.js", "pb/pb_hooks/_a2app_rules.js", "a2app-update.js", "a2app-account.html"],
+ "systemPaths": ["manifest.json", "pb-serve.mjs", "pb/pb_hooks/_a2app.pb.js", "pb/pb_hooks/_a2app_ai.js", "pb/pb_hooks/_a2app_handlers.js", "pb/pb_hooks/_a2app_impl.js", "pb/pb_hooks/_a2app_mcp.js", "pb/pb_hooks/_a2app_rules.js", "pb/pb_hooks/_a2app_upgrade.js", "pb/pb_migrations/1759622300_a2app_accounts.js", "pb/pb_migrations/1759622310_a2app_limits.js", "a2app-update.js", "a2app-account.html"],
+ "adapterPaths": ["pb/pb_hooks/_a2app.pb.js", "pb/pb_hooks/_a2app_ai.js", "pb/pb_hooks/_a2app_handlers.js", "pb/pb_hooks/_a2app_impl.js", "pb/pb_hooks/_a2app_mcp.js", "pb/pb_hooks/_a2app_rules.js", "pb/pb_hooks/_a2app_upgrade.js", "a2app-update.js", "a2app-account.html"],
  "gate": [
  {
  "name": "hooks syntax + rules and MCP self-tests",
- "run": "node --check pb/pb_hooks/_a2app_rules.js && node --check pb/pb_hooks/_a2app_mcp.js && node --check pb/pb_hooks/_a2app_impl.js && node --check pb/pb_hooks/_a2app.pb.js && node pb/pb_hooks/_a2app_rules.js --selftest && node pb/pb_hooks/_a2app_mcp.js --selftest"
+ "run": "node --check pb/pb_hooks/_a2app_rules.js && node --check pb/pb_hooks/_a2app_mcp.js && node --check pb/pb_hooks/_a2app_impl.js && node --check pb/pb_hooks/_a2app_upgrade.js && node --check pb/pb_hooks/_a2app_handlers.js && node --check pb/pb_hooks/_a2app_ai.js && node --check pb/pb_hooks/_a2app.pb.js && node pb/pb_hooks/_a2app_rules.js --selftest && node pb/pb_hooks/_a2app_mcp.js --selftest"
  },
  {
- "name": "operations resolve (every declared op has a runner)",
- "run": "node -e \"const fs=require('fs');const ops=fs.existsSync('operations.json')?(JSON.parse(fs.readFileSync('operations.json','utf8')).operations||[]):[];const has=fs.existsSync('pb/pb_hooks/operations.js');const r=has?(require('./pb/pb_hooks/operations.js').runners||{}):{};const missing=ops.filter(o=>typeof r[o.name]!=='function').map(o=>o.name);if(missing.length){console.error('declared in operations.json with no runner in pb/pb_hooks/operations.js: '+missing.join(', '));process.exit(1)}process.stdout.write('operations resolve ok\\n')\""
+ "name": "operations resolve (every declared op has a runner or a handler)",
+ "run": "node -e \"const fs=require('fs');const ops=fs.existsSync('operations.json')?(JSON.parse(fs.readFileSync('operations.json','utf8')).operations||[]):[];const has=fs.existsSync('pb/pb_hooks/operations.js');const m=has?require('./pb/pb_hooks/operations.js'):{};const r=m.runners||{},h=m.handlers||{};const is=(x,n)=>typeof x[n]==='function';const missing=ops.filter(o=>!is(r,o.name)&&!is(h,o.name)).map(o=>o.name);const both=Object.keys(h).filter(n=>is(r,n));if(missing.length)console.error('declared in operations.json with no runner or handler in pb/pb_hooks/operations.js: '+missing.join(', '));if(both.length)console.error('both a runner and a handler in pb/pb_hooks/operations.js: '+both.join(', '));if(missing.length||both.length)process.exit(1);process.stdout.write('operations resolve ok\\n')\""
  }
  ],
  "lifecycle": {

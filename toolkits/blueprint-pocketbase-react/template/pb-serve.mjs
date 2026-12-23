@@ -496,10 +496,14 @@ if (migrateMode) {
     creds = { email: "agent@a2app.local", password: randomBytes(24).toString("base64url") };
   }
   try {
-    execFileSync(binary, ["superuser", "upsert", creds.email, creds.password, "--dir", dataDir, "--migrationsDir", migrationsDir, "--hooksDir", hooksDir], {
+    const said = execFileSync(binary, ["superuser", "upsert", creds.email, creds.password, "--dir", dataDir, "--migrationsDir", migrationsDir, "--hooksDir", hooksDir], {
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 120_000,
+      encoding: "utf8",
     });
+    // It opens the database first, so what the adapter does to one on the way
+    // (moving an app off another kit) happens here, and is said here.
+    for (const line of said.split(/\r?\n/)) if (line.includes("a2app: ")) console.log(line);
   } catch (err) {
     // Fail closed: serving without a superuser makes PocketBase print an
     // unauthenticated admin-installer link and open the setup page.

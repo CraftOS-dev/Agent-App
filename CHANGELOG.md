@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+The PocketBase blueprint can run the apps built on the marketplace's
+`blueprint-pocketbase-kit`, so that kit can go. None of it is needed by an app
+that does not declare it, except where "Changed" says so.
+
+### Added (blueprint-pocketbase-react)
+
+- **An app from the marketplace's kit starts on its own data.** Both kits had
+  tables named `_a2app_tasks` and `_a2app_events`, with other columns, and the
+  app could not start. The old ones are renamed on the first start, and tasks,
+  events and agent credentials are copied over. Nothing is deleted.
+- **`handlers`** in `operations.js`: an operation run by a PocketBase route
+  handler the app already has. It may call the internet or answer with a file.
+- **`accounts`** in `operations.js`: an app with its own people and sign-in page
+  keeps them. The identity says where people sign in (`spec/v0_2/auth.md` §4),
+  and the account page, in every blueprint, uses that sign-in.
+- **Limits on an event**: `payload`, `cooldownSeconds`, `perHour`.
+- **`onTask`**: the app hears when a task moves.
+- **`_a2app_ai.js`**: a language model for the app's own code, where the program
+  that runs the app lends one.
+
+### Changed (blueprint-pocketbase-react)
+
+- **The app's own routes under `/api/` check the caller.** They answered anyone
+  who could reach the app. A route that must, a webhook say, is listed in
+  `publicRoutes`.
+- **A delete is blocked only by a required relation that does not cascade.** An
+  optional one is cleared and a cascading one deleted, as the app's schema says;
+  before, either blocked it.
+- **PocketBase's request limits are on**, per address and minute: 30 sign-ins,
+  1,200 record requests, 300 operations. Limits an owner had set are kept.
+- The View's page is served with `Cache-Control: no-cache`, and what breaks in a
+  route, a runner or a handler is written to the log.
+- A `users` collection with people in it is never taken over.
+
+### Fixed (blueprint-pocketbase-react)
+
+- An app's own auth collection accepts a sign-up and a change of password. The
+  guard refused `password` as an unknown field.
+- `describe` and an operation's "blocked" answer show an agent no record that the
+  collection's view rule hides from the person it acts for.
+
 ## 0.2.6 — protocol 0.2
 
 Agents reach an app by CLI, MCP or HTTP, and what they may do is the same on

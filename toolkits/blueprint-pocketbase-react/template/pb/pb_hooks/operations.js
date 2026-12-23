@@ -6,7 +6,9 @@
  * TWO FILES, ONE TRUTH: every operation is DECLARED in `operations.json` (name,
  * module, typed params, entity, appliesWhen, flags; describe and approval read
  * that) and RUN here, by a function of the same name. The gate fails a declared
- * operation with no runner here.
+ * operation with no runner here. (Work that calls the internet, waits for a model
+ * or answers with a file cannot be a runner: list it under `handlers`. That, and
+ * `publicRoutes`, `onTask` and `accounts`, are in reference/blueprint.md.)
  *
  * The adapter serves `POST /api/ops/{name}`: it guards the arguments against the
  * declared params, has a person approve an agent's destructive call (428 with
@@ -67,7 +69,8 @@ module.exports = {
   //
   // Leave it empty until a feature genuinely needs agent judgment. Plain events
   // want plain code; a task is for work a person would otherwise have to think
-  // about.
+  // about. An event that agents' own work could set off again takes limits:
+  // `{ type, cooldownSeconds: 20, perHour: 30 }`.
   events: [{ type: "task.needs_triage" }],
 
   // Fields only this app's runners write, by collection. PocketBase has no

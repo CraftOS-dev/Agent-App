@@ -21,10 +21,30 @@
  *
  * Applied on every app: on a single-user one the collection is unused, and
  * locked all the same.
+ *
+ * Except where the collection is the app's: one that keeps its own accounts
+ * (`accounts` in pb/pb_hooks/operations.js), or a single-user app that has rows
+ * in it or has removed it. There this changes nothing. On an app with accounts,
+ * rows it knows nothing about stop it with a message, since they have no login
+ * and their roles are not the adapter's.
  */
 migrate(
   (app) => {
-    const users = app.findCollectionByNameOrId("users");
+    let users;
+    try {
+      users = app.findCollectionByNameOrId("users");
+    } catch (_removed) {
+      return;
+    }
+    const multiUser = $os.getenv("A2APP_AUTH_MODE") === "multi-user";
+    if (multiUser && keepsItsOwn()) return;
+    if (app.countRecords("users") > 0) {
+      if (!multiUser) return;
+      throw new Error(
+        "this app already has people in PocketBase's `users` collection, and the adapter would turn off the sign-in they use. " +
+          "Declare `accounts` in pb/pb_hooks/operations.js to keep them as they are.",
+      );
+    }
     users.fields.add(new TextField({ name: "login", required: true, max: 254 }));
     users.fields.add(new SelectField({ name: "role", required: true, maxSelect: 1, values: ["owner", "member"] }));
     users.fields.add(new BoolField({ name: "active" }));
@@ -47,7 +67,13 @@ migrate(
     app.save(users);
   },
   (app) => {
-    const users = app.findCollectionByNameOrId("users");
+    let users;
+    try {
+      users = app.findCollectionByNameOrId("users");
+    } catch (_removed) {
+      return;
+    }
+    if (!users.fields.getByName("login")) return; // left alone on the way up
     users.removeIndex("idx_users_a2app_login");
     users.fields.removeByName("login");
     users.fields.removeByName("role");
@@ -63,3 +89,14 @@ migrate(
     app.save(users);
   },
 );
+
+/** Whether the app says it keeps its own accounts. A file that does not load
+ *  stops the migration: guessing wrong would lock people out. */
+function keepsItsOwn() {
+  try {
+    if (!$os.stat(`${__hooks}/operations.js`)) return false;
+  } catch (_absent) {
+    return false;
+  }
+  return !!require(`${__hooks}/operations.js`).accounts;
+}

@@ -88,6 +88,10 @@ function identityDoc() {
     authMode: manifest.authMode === "multi-user" ? "multi-user" : "none",
     accountUrl: rules.AUTH.ACCOUNT_URL,
   };
+  // Where people sign in, when it is not on the account page: that page reads
+  // their sign-in from the browser, under the key the app's own pages keep it in.
+  const kept = keptAccounts();
+  if (kept !== null) doc.accounts = { collection: kept.collection, signInUrl: kept.signInUrl, tokenKey: kept.tokenKey };
   const transports = servedTransports(manifest);
   if (transports.length > 0) doc.transports = transports;
   if (transports.indexOf("mcp") !== -1) doc.mcpUrl = require(`${__hooks}/_a2app_mcp.js`).mcpPathFor(manifest.id);
@@ -232,8 +236,9 @@ function describe(e, segments) {
   // From here describe serves record VALUES, so the caller is checked as for
   // any other read of records — including whose records it may see (spec
   // §5): another member's record answers exactly like a missing one.
-  const ctx = authorize(e, { scope: `data:${entityName}:read`, isWrite: false });
-  if (ctx === null) return;
+  const caller = authorizeCaller(e, { scope: `data:${entityName}:read`, isWrite: false });
+  if (caller === null) return;
+  const ctx = caller.ctx;
   const recordId = segments[2];
   let record = null;
   try {
@@ -243,6 +248,7 @@ function describe(e, segments) {
   }
   const ownerField = code.ownedBy[entityName];
   if (record && ownerField && isMultiUser() && ctx.role !== "owner" && record.getString(ownerField) !== ctx.principal) record = null;
+  if (record && !maySee(record, caller.account)) record = null;
   if (!record) {
     return e.json(404, {
       a2app: true, ok: false, code: "record_not_found",
@@ -272,6 +278,8 @@ function describe(e, segments) {
     } catch (_e) {
       referenced = null;
     }
+    // Which records this one names is its own to say; what they are called is theirs.
+    if (referenced && !maySee(referenced, caller.account)) referenced = null;
     const label = referenced && targetLabel ? referenced.get(targetLabel) : null;
     rows.push({ id: String(ids[i]), label: label === undefined || label === null ? null : String(label) });
   }
@@ -542,6 +550,21 @@ function describe(e, segments) {
   }
 }
 
+/** Whether the collection's own view rule lets this account see a record that the
+ *  adapter reads for it, as it would where PocketBase serves the record. With no
+ *  account the caller is the owner, or a single-user app's, and sees it. */
+function maySee(record, account) {
+  if (!account) return true;
+  const info = new RequestInfo();
+  info.method = "GET";
+  info.auth = account;
+  try {
+    return $app.canAccessRecord(record, info, record.collection().viewRule);
+  } catch (_unusable) {
+    return false;
+  }
+}
+
 /** The app's manual, its `AGENT_APP.md`, read fresh on every request: an edit to
  *  it is what the next agent reads. Null when it is missing or blank. */
 function manualText() {
@@ -626,6 +649,8 @@ function isDayKeyField(f) {
  * A write that came with an Idempotency-Key is marked on its record here, for
  * `keyedWrite` to record the key with the row it writes.
  */
+const ACCOUNT_FIELDS = ["email", "password", "passwordConfirm", "oldPassword"];
+
 function guard(e) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   const col = e.record.collection();
@@ -654,6 +679,14 @@ function guard(e) {
       if (max > 0 && max <= 12 && /^(due|day|date)$|_(date|day)$/i.test(f.name)) nf.dayKey = true;
     }
     fields.push(nf);
+  }
+
+  // An accounts collection's own fields are system ones too, but they are what a
+  // sign-up or a change of password sends. Which of them this caller may write
+  // PocketBase decides itself (`verified` is a superuser's, say).
+  if (String(col.type) === "auth") {
+    for (let i = 0; i < ACCOUNT_FIELDS.length; i++) fields.push({ name: ACCOUNT_FIELDS[i], type: "string" });
+    fields.push({ name: "emailVisibility", type: "boolean" }, { name: "verified", type: "boolean" });
   }
 
   // Fields the app declares read-only are written by its own runners, never by
@@ -696,7 +729,7 @@ function guard(e) {
   const ownerField = code.ownedBy[col.name];
   if (ownerField && e.record.isNew() && !(dashboard && body[ownerField])) {
     const auth = info.auth;
-    e.record.set(ownerField, auth && auth.collection().name === ACCOUNTS ? auth.id : OWNER);
+    e.record.set(ownerField, auth && auth.collection().name === accountsCollection() ? auth.id : OWNER);
   }
 
   // Only `nativeGate` marks a write: a mark in the body is an unknown field.
@@ -820,7 +853,12 @@ function duplicateRecord(e, id) {
  * straight through, leaving invoices pointing at nothing and reporting success.
  *
  * The relationships are read from PocketBase itself: a `relation` field already
- * names the collection it targets, so nothing extra is asked of the app.
+ * names the collection it targets, so nothing extra is asked of the app. So is
+ * what a delete does to them, which the app also declares there: `cascadeDelete`
+ * takes the referencing record with it, and an optional relation is cleared.
+ * Neither is left pointing at nothing, so neither blocks. A required one that
+ * does not cascade does, unless the record names others beside this one:
+ * PocketBase would refuse it too, but without saying which records are in the way.
  *
  * FAILS OPEN, deliberately. If the scan cannot run — an API shape this adapter
  * did not expect, a collection it cannot read — the delete proceeds rather than
@@ -850,6 +888,7 @@ function deleteGuard(e) {
       for (let j = 0; j < names.length; j++) {
         const f = byName[names[j]];
         if (f.system || f.type() !== "relation" || !f.collectionId) continue;
+        if (f.cascadeDelete || !f.required) continue;
         let targetName;
         try {
           targetName = $app.findCollectionByNameOrId(f.collectionId).name;
@@ -864,9 +903,10 @@ function deleteGuard(e) {
     const pointing = rules.referencingFields(entities, target);
     for (let k = 0; k < pointing.length; k++) {
       const p = pointing[k];
-      // `~` matches inside a multi-relation; `=` is exact for a single one. The
-      // id travels as a bound parameter, never spliced into the filter string.
-      const expr = p.list ? `${p.field} ~ {:id}` : `${p.field} = {:id}`;
+      // `~` matches inside a multi-relation, where only the last reference left
+      // blocks; `=` is exact for a single one. The id travels as a bound
+      // parameter, never spliced into the filter string.
+      const expr = p.list ? `${p.field}:length = 1 && ${p.field} ~ {:id}` : `${p.field} = {:id}`;
       const rows = $app.findRecordsByFilter(p.entity, expr, "", LIMIT, 0, { id: recordId });
       if (rows && rows.length) {
         const ids = [];
@@ -898,7 +938,7 @@ function deleteGuard(e) {
       referencedBy: blockers,
       resolution:
         "Remove or repoint the referencing records first, or run an operation the app provides for this. " +
-        'An app that intends references to outlive the record sets the relation\'s onDelete to "ignore".',
+        "An app that means a delete to go through makes the relation optional (it is cleared) or sets cascadeDelete (the referencing record goes too).",
     });
   }
 
@@ -955,6 +995,10 @@ const DASHBOARD = "a2app.dashboard";
  * records of PocketBase's `users` collection so collection rules can name them
  * (`@request.auth.id`); the accounts migration locks that collection.
  *
+ * An app that moved here from the marketplace's kit has tables by two of these
+ * names already: they are moved aside first, and what is still in use is copied
+ * over (_a2app_upgrade.js), in the one transaction that makes the new ones.
+ *
  * Then the app's `.agent-token` is seeded as the admin credential, hashed on
  * the way in — again at every boot, so a rotated file replaces the old token
  * and a deleted one revokes it — and credentials that ended more than 30 days
@@ -981,7 +1025,22 @@ function ensureStore(app) {
     "CREATE TABLE IF NOT EXISTS _a2app_invites (key TEXT PRIMARY KEY, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS _a2app_devices (key TEXT PRIMARY KEY, body TEXT NOT NULL)",
   ];
-  for (let i = 0; i < statements.length; i++) app.db().newQuery(statements[i]).execute();
+  const create = (db) => {
+    for (let i = 0; i < statements.length; i++) db.newQuery(statements[i]).execute();
+  };
+  const upgrade = require(`${__hooks}/_a2app_upgrade.js`);
+  const old = upgrade.oldCollections(app);
+  if (old.length === 0) create(app.db());
+  else {
+    let moved = null;
+    app.runInTransaction((tx) => {
+      upgrade.moveAside(tx, old);
+      create(tx.db());
+      const manifest = readManifest();
+      moved = upgrade.carryOver(tx.db(), manifest && manifest.id ? String(manifest.id) : "", isMultiUser() ? accountsCollection() : null);
+    });
+    console.log(`a2app: moved this app's agent state to the current adapter: ${moved.tasks} task(s), ${moved.events} event(s), ${moved.credentials} agent credential(s). The old rows are kept in _kit_a2app_* collections.`);
+  }
 
   const db = app.db();
   const nowMs = Date.now();
@@ -1075,10 +1134,14 @@ function declaredOperation(decls, name) {
 }
 
 /** The app-owned seam: `pb/pb_hooks/operations.js` exports `{ events, runners,
- *  readOnly, ownedBy, capabilities, permissionsOf? }`. Absent is a valid app (no
- *  operations, no events); broken is reported. */
+ *  handlers?, readOnly, ownedBy, capabilities, permissionsOf?, onTask?,
+ *  accounts?, publicRoutes? }`. Absent is a valid app (no operations, no
+ *  events); broken is reported. */
 function appCode() {
-  const none = (problem) => ({ events: [], runners: {}, readOnly: {}, ownedBy: {}, capabilities: {}, permissionsOf: null, problem: problem });
+  const none = (problem) => ({
+    events: [], runners: {}, handlers: {}, readOnly: {}, ownedBy: {}, capabilities: {},
+    permissionsOf: null, onTask: null, accounts: null, publicRoutes: [], problem: problem,
+  });
   try {
     if (!$os.stat(`${__hooks}/operations.js`)) return none(null);
   } catch (_absent) {
@@ -1089,10 +1152,14 @@ function appCode() {
     return {
       events: mod.events || [],
       runners: mod.runners || {},
+      handlers: mod.handlers || {},
       readOnly: mod.readOnly || {},
       ownedBy: mod.ownedBy || {},
       capabilities: mod.capabilities || {},
       permissionsOf: typeof mod.permissionsOf === "function" ? mod.permissionsOf : null,
+      onTask: typeof mod.onTask === "function" ? mod.onTask : null,
+      accounts: mod.accounts || null,
+      publicRoutes: mod.publicRoutes || [],
       problem: null,
     };
   } catch (err) {
@@ -1117,8 +1184,9 @@ function readOnlyDeclared() {
   return readOnlyOf(appCode());
 }
 
-/** The 0.2 declarations in operations.js that do not fit the app — an `ownedBy`
- *  naming no string field, a capability needing scopes the app does not declare.
+/** The declarations in operations.js that do not fit the app — an `ownedBy`
+ *  naming no string field, a capability needing scopes the app does not declare,
+ *  an operation run two ways, accounts kept in a collection that holds none.
  *  adapter-core refuses these at construction; here, like the rest of the app
  *  part, they are reported by describe (`entities` maps a collection to its
  *  protocol fields). */
@@ -1127,7 +1195,19 @@ function declarationProblems(code, entities, operations) {
   const shaped = {};
   for (const name in entities) shaped[name] = { fields: entities[name] };
   const declared = rules.declaredScopes(Object.keys(entities), operations.map((o) => o.name));
-  return rules.ownedByProblems(shaped, code.ownedBy).concat(rules.capabilityProblems(code.capabilities, declared));
+  const problems = rules.ownedByProblems(shaped, code.ownedBy).concat(rules.capabilityProblems(code.capabilities, declared));
+  for (const name in code.handlers) if (code.runners[name]) problems.push(`operation "${name}" has both a runner and a handler`);
+  const kept = keptAccounts();
+  if (kept !== null) {
+    let type = "";
+    try {
+      type = String($app.findCollectionByNameOrId(kept.collection).type);
+    } catch (_missing) {
+      type = "";
+    }
+    if (type !== "auth") problems.push(`accounts.collection "${kept.collection}" is not one of this app's auth collections`);
+  }
+  return problems;
 }
 
 function inconsistentAppPart(e, problems) {
@@ -1259,9 +1339,14 @@ function credentialFor(token, env) {
 }
 
 /** The signed-in account behind this request's session cookie, if it is still
- *  active (a deactivated account's sessions stop on its next request). */
+ *  active (a deactivated account's sessions stop on its next request). On an app
+ *  that keeps its own accounts, the account PocketBase signed in, active or not:
+ *  the app has a page for someone it has not let in yet. `key` is the session's,
+ *  null for the app's own sign-in. */
 function sessionOf(e) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
+  const kept = keptAccounts();
+  if (kept !== null) return e.auth && e.auth.collection().name === kept.collection ? { key: null, account: e.auth } : null;
   const secret = rules.parseCookies(header(e, "Cookie"))[sessionCookieName()];
   if (!secret) return null;
   const db = $app.db();
@@ -1288,9 +1373,10 @@ function resolve(e, isWrite, env) {
   if (env.multiUser) {
     const session = sessionOf(e);
     if (session === null) return { refusal: unauthenticated(e, true, "This app needs a credential.") };
-    if (isWrite && originOf(e) !== "own") return { refusal: CROSS_SITE_CHANGE };
+    if (isWrite && session.key !== null && originOf(e) !== "own") return { refusal: CROSS_SITE_CHANGE };
     if (env.code.problem !== null) return { refusal: codeUnavailable(env.code.problem) };
     const info = infoOf(session.account);
+    if (!info.active) return { refusal: refusal(403, "principal_inactive", "Your account in this app is not active.") };
     return { ctx: callCtx("session", null, info), held: permissions(info, env) || [], grant: null, account: session.account };
   }
   // The app's own View is trusted as the owner. A browser sends Origin only on
@@ -1374,6 +1460,11 @@ function managerOf(e, write) {
  *   the single-user View, an anonymous single-user read
  *               nobody, as before: the starter's rules are public there.
  *
+ * The app's OWN routes under /api (`routerAdd` in its hooks) are held to the
+ * same caller check, since nothing else is in front of them. One that takes no
+ * credential of ours (a webhook, a calendar feed) is listed in operations.js
+ * under `publicRoutes`.
+ *
  * Before that, the caller's scopes are enforced here, as they are on every
  * adapter route: `data:<collection>:read` for record and file reads,
  * `data:<collection>:write` for record writes and for every request in a
@@ -1382,7 +1473,8 @@ function managerOf(e, write) {
  * dashboard, by its own Authorization header — passes as itself. Auth
  * endpoints carry their own credentials and only get the host and origin
  * checks; the accounts migration turns off sign-in on `users`, so the
- * adapter's session is the only way in.
+ * adapter's session is the only way in. An app that keeps its own accounts
+ * signs people in there itself, and `keptPerson` says what that changes.
  *
  * The adapter's own routes get the host, app and origin checks here too
  * (identity and describe would otherwise answer a rebound Host); their handlers
@@ -1404,14 +1496,25 @@ function nativeGate(e) {
   const method = String(e.request.method || "GET").toUpperCase();
   if (method === "OPTIONS") return e.next(); // CORS preflight: --origins answers it
   const path = String(e.request.url.path || "");
+  // The View's page names its files by their content, so a browser that kept an
+  // old page would keep asking for a build that is gone: it checks every time.
+  if (path.indexOf("/api/") !== 0 && /(^|\/)([^./]*|[^/]*\.html?)$/i.test(path)) e.response.header().set("Cache-Control", "no-cache");
+  const isWrite = method !== "GET" && method !== "HEAD";
   let kind = null;
-  if (RECORDS_PATH.test(path)) kind = method === "GET" || method === "HEAD" ? "read" : "write";
+  if (RECORDS_PATH.test(path)) kind = isWrite ? "write" : "read";
   else if (path === "/api/realtime") kind = "realtime";
   else if (path.indexOf("/api/files/") === 0) kind = "read";
   else if (path === "/api/batch") kind = "write";
   else if (path.indexOf("/api/collections/") === 0) kind = "auth";
-  else if (path === "/api/_a2app" || path.indexOf("/api/_a2app/") === 0 || path.indexOf("/api/ops/") === 0 || path === rules.AUTH.ACCOUNT_URL) kind = "adapter";
+  else if (path === "/api/_a2app" || path.indexOf("/api/_a2app/") === 0 || path === rules.AUTH.ACCOUNT_URL || isOperation(path)) kind = "adapter";
+  else if (path.indexOf("/api/") === 0 && !POCKETBASE_API.test(path)) kind = "app";
   if (kind === null) return e.next();
+  // Open to anyone, as the app says: a webhook or a feed carries what it needs
+  // in its own address, and is not sent by the app's pages.
+  if (kind === "app" && rules.routeListed(appCode().publicRoutes, path)) {
+    const elsewhere = refuseHost(e);
+    return elsewhere ? failWith(e, elsewhere) : logged(e);
+  }
 
   const early = refuseHost(e) || refuseApp(e, path) || (originOf(e) === "foreign" ? FOREIGN_ORIGIN : null);
   if (early) return failWith(e, early);
@@ -1419,10 +1522,11 @@ function nativeGate(e) {
 
   if (presentedToken(e) === "" && e.hasSuperuserAuth()) {
     e.set(DASHBOARD, true);
-    return e.next();
+    return kind === "app" ? logged(e) : e.next();
   }
+  if (presentedToken(e) === "" && keptAccounts() !== null) return keptPerson(e, kind, isWrite);
 
-  const caller = resolve(e, kind === "write", accessEnv());
+  const caller = resolve(e, isWrite, accessEnv());
   if (caller.refusal) return failWith(e, caller.refusal);
   if (kind === "realtime" && caller.grant) {
     return failWith(e, refusal(403, "insufficient_scope", "Realtime is for signed-in people: an agent credential reads records through the records API, where its scopes apply."));
@@ -1431,15 +1535,12 @@ function nativeGate(e) {
     const needed = requiredScopes(e, kind, path);
     for (let i = 0; i < needed.length; i++) if (caller.held.indexOf(needed[i]) === -1) return failWith(e, insufficientScope(needed[i]));
   }
-  if (caller.account) {
-    e.auth = caller.account;
-  } else if (caller.grant) {
-    const superuser = ownerAuth();
-    if (superuser === null) {
-      return fail(e, 503, "owner_unavailable", "The app's superuser (.superuser) cannot be found, so a credential acting for the owner cannot be served.");
-    }
-    e.auth = superuser;
+  if (kind === "app" && caller.grant && caller.grant.scopes.indexOf("*") === -1) {
+    return failWith(e, refusal(403, "insufficient_scope", "This is one of the app's own routes. It names no scope, so only a credential for everything may use it: run the app's declared operations instead.", { required: "*" }));
   }
+  const unusable = actAs(e, caller);
+  if (unusable !== null) return failWith(e, unusable);
+  if (kind === "app") return logged(e);
   const keyed = kind === "write" ? keyOf(e, method, path) : null;
   if (keyed !== null) {
     const held = keyHolder($app.db(), keyed);
@@ -1450,6 +1551,75 @@ function nativeGate(e) {
 }
 
 const RECORDS_PATH = /^\/api\/collections\/([^/]+)\/records(\/|$)/;
+/** PocketBase's own API beside the paths nativeGate names. Its collections,
+ *  settings, SQL console, logs and backups are for its superuser signed in to the
+ *  dashboard, which PocketBase checks itself. They must never be taken for routes
+ *  of the app's own: `actAs` makes the owner's agent a superuser there, and it
+ *  would then have the whole database, past every scope, guard and approval. The
+ *  list is this PocketBase line's; test/own-code.mjs reads the binary for others. */
+const POCKETBASE_API = /^\/api\/(collections|settings|sql|logs|backups|crons|health|oauth2-redirect)(\/|$)/;
+
+/** Whether this is a declared operation's address, which `runOperation` answers
+ *  and authorizes. Anything else under /api/ops is a route of the app's own. */
+function isOperation(path) {
+  const at = path.match(/^\/api\/ops\/([^/]+)$/);
+  return at !== null && declaredOperation(readDeclaredOperations(), decodeSegment(at[1])) !== null;
+}
+
+function decodeSegment(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (_malformed) {
+    return text;
+  }
+}
+
+/** Make the caller PocketBase's `e.auth`, which collection rules and the app's
+ *  own code read: the account it acts for, or the app's superuser for a
+ *  credential acting for the owner. A caller with neither (the single-user View,
+ *  an anonymous read) leaves it as PocketBase found it. A refusal, or null. */
+function actAs(e, caller) {
+  if (caller.account) e.auth = caller.account;
+  else if (caller.grant) {
+    const superuser = ownerAuth();
+    if (superuser === null) return NO_OWNER;
+    e.auth = superuser;
+  }
+  return null;
+}
+
+const NO_OWNER = { status: 503, code: "owner_unavailable", message: "The app's superuser (.superuser) cannot be found, so a credential acting for the owner cannot be served.", extra: {} };
+
+/**
+ * A request with no agent credential, on an app that keeps its own accounts.
+ * PocketBase has read the person's sign-in into `e.auth`, and the app's own
+ * collection rules and code decide what they get, as they were written to: that
+ * includes someone waiting to be let in, and on PocketBase's routes someone on
+ * the app's own page with no account yet, who is signing in or up. What is
+ * refused here is a program that shows neither a sign-in nor a credential, and
+ * any use of the app's own routes by nobody.
+ *
+ * The sign-in travels in a header that no other site can make a browser send, so
+ * unlike a session cookie it needs no Origin to prove where it came from.
+ */
+function keptPerson(e, kind, isWrite) {
+  if (!e.auth && (kind === "app" || !(isWrite ? originOf(e) === "own" : fromOwnPage(e)))) {
+    return failWith(e, unauthenticated(e, true, "This app needs a credential."));
+  }
+  return kind === "app" ? logged(e) : e.next();
+}
+
+/** Run one of the app's own routes. PocketBase answers a handler that throws with
+ *  a general error and says nothing in the log, so what broke is said here. */
+function logged(e) {
+  try {
+    return e.next();
+  } catch (err) {
+    const status = err && typeof err.status === "number" ? err.status : 500;
+    if (status >= 500) console.error(`a2app: ${e.request.method} ${e.request.url.path} failed: ${err && err.message ? err.message : err}`);
+    throw err;
+  }
+}
 
 /** The scopes a request to PocketBase's own routes needs. A collection that
  *  does not exist needs none: PocketBase answers it with a 404. */
@@ -1513,16 +1683,14 @@ function codeUnavailable(problem) {
 /** No usable caller: from the app's own page on a multi-user app, the person is
  *  asked to sign in; anything else is told how to get a credential. */
 function unauthenticated(e, multiUser, message) {
-  const rules = require(`${__hooks}/_a2app_rules.js`);
-  if (multiUser && fromOwnPage(e)) {
-    return refusal(401, "sign_in_required", "Sign in to use this app.", { signInUrl: `${rules.AUTH.ACCOUNT_URL}#sign-in` });
-  }
+  if (multiUser && fromOwnPage(e)) return refusal(401, "sign_in_required", "Sign in to use this app.", { signInUrl: signInUrl() });
   return refusal(401, "agent_token_required", message, { how: CREDENTIAL_HINT });
 }
 
 /** Whether a request came from one of the app's own pages. Only ever used to
- *  pick which 401 to send, and on a single-user app to trust a View read —
- *  a browser marks same-origin fetches, GETs included, with Sec-Fetch-Site. */
+ *  pick which 401 to send, on a single-user app to trust a View read, and on one
+ *  with its own accounts to let its page read before anyone has signed in, held to
+ *  the app's collection rules — a browser marks same-origin fetches, GETs included, with Sec-Fetch-Site. */
 function fromOwnPage(e) {
   return originOf(e) === "own" || header(e, "Sec-Fetch-Site") === "same-origin";
 }
@@ -1730,14 +1898,43 @@ function sweep(app) {
     if (rules.sweepTask(t, nowMs, Q.TASK_TIMEOUT_MS, Q.TASK_MAX_DELIVERIES)) due.push(t.id);
   }
   if (due.length === 0) return;
+  const moved = [];
   app.runInTransaction((tx) => {
     for (let i = 0; i < due.length; i++) {
       // Re-read inside the transaction: a heartbeat may have landed since.
       const current = loadTask(tx.db(), due[i]);
       const swept = current && rules.sweepTask(current, Date.now(), Q.TASK_TIMEOUT_MS, Q.TASK_MAX_DELIVERIES);
-      if (swept) saveTask(tx.db(), swept);
+      if (swept) {
+        saveTask(tx.db(), swept);
+        moved.push(swept);
+      }
     }
   });
+  for (let i = 0; i < moved.length; i++) taskMoved(moved[i], null);
+}
+
+/**
+ * Tell the app that one of its tasks moved: claimed, reported on, finished,
+ * canceled, or taken back from a run that went quiet. `onTask(task, a2app)` in
+ * operations.js is how an app keeps a record of its own in step with the work it
+ * asked for, whether or not a page is open to follow it.
+ *
+ * It runs after the move is saved, in a transaction of its own, so what the app
+ * does about a move cannot undo it: one that throws is logged, and what it wrote is
+ * rolled back. (With `tx` it runs inside that one, as a runner that looks at a task
+ * may find it abandoned; there, what it wrote before it threw stays.)
+ */
+function taskMoved(task, tx) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const code = appCode();
+  if (code.onTask === null) return;
+  const tell = (app) => code.onTask(rules.taskWire(task), runnerHandle(app, { principal: task.request.principal }, runEnv(code)));
+  try {
+    if (tx) tell(tx);
+    else inTransaction(tell);
+  } catch (err) {
+    console.error(`a2app: onTask in pb/pb_hooks/operations.js threw on ${task.id} (${task.status}): ${err && err.message ? err.message : err}`);
+  }
 }
 
 /**
@@ -1749,6 +1946,11 @@ function sweep(app) {
  * own; the agent that takes the task acts as them. `app` is the app (or the
  * transaction) to write through; `env` is what `triggerEnv()` read, so a runner
  * that fires many times reads it once.
+ *
+ * An event that declares a payload or limits is held to them first, and one that
+ * does not fit is refused as an operation refuses (`operationError`). How often
+ * it was emitted is read from the event log, so an emission that is rolled back
+ * does not count and a restart forgets nothing.
  */
 function triggerWith(app, env, type, payload, capability, principal) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
@@ -1762,6 +1964,11 @@ function triggerWith(app, env, type, payload, capability, principal) {
   const hex = "0123456789abcdef";
 
   const db = app.db();
+  const declared = rules.declaredEvent(env.events, type);
+  if (declared !== null) {
+    const refused = rules.eventRefusal(declared, plain, rules.eventLimited(declared) ? recentEvents(db, type) : [], Date.now());
+    if (refused !== null) throw operationError(refused.status, refused.code, refused.message, refused.extra);
+  }
   const event = { id: "evt_" + $security.randomStringWithAlphabet(16, hex), app: appId, type: type, payload: plain, createdAt: now };
   db.newQuery("INSERT INTO _a2app_events (id, body) VALUES ({:id}, {:body})")
     .bind({ id: event.id, body: JSON.stringify(event) })
@@ -1795,6 +2002,41 @@ function triggerWith(app, env, type, payload, capability, principal) {
   return { eventId: event.id, taskId: taskId };
 }
 
+/** When this type was emitted in the past hour, in ms, newest first. */
+function recentEvents(db, type) {
+  const found = rows(
+    db,
+    "SELECT json_extract(body, '$.createdAt') AS at FROM _a2app_events WHERE json_extract(body, '$.type') = {:type} AND json_extract(body, '$.createdAt') > {:since} ORDER BY seq DESC",
+    { type: type, since: new Date(Date.now() - 60 * 60 * 1000).toISOString() },
+    { at: "" },
+  );
+  const out = [];
+  for (let i = 0; i < found.length; i++) out.push(Date.parse(found[i].at));
+  return out;
+}
+
+/** `fn(tx)` in one transaction, answering what it answers. A JS exception that
+ *  crosses runInTransaction comes back as a Go error without its fields, so it
+ *  is carried around it. */
+function inTransaction(fn) {
+  let answer = null;
+  let thrown = null;
+  try {
+    $app.runInTransaction((tx) => {
+      try {
+        answer = fn(tx);
+      } catch (err) {
+        thrown = { err: err };
+        throw new Error("a2app: rolled back");
+      }
+    });
+  } catch (err) {
+    if (thrown === null) throw err;
+  }
+  if (thrown !== null) throw thrown.err;
+  return answer;
+}
+
 /** The declared event types and the app id, read from disk once per call site. */
 function triggerEnv() {
   const manifest = readManifest();
@@ -1809,14 +2051,20 @@ function triggerEnv() {
  *  It runs in a transaction of its own, so the event and its task land together
  *  or not at all. Code already inside a transaction passes it as `txApp`:
  *  opening a second one there would wait forever on the first, because
- *  PocketBase writes through a single connection. */
-function trigger(type, payload, capability, txApp) {
-  if (txApp) return triggerWith(txApp, triggerEnv(), type, payload, capability, null);
-  let fired = null;
-  $app.runInTransaction((tx) => {
-    fired = triggerWith(tx, triggerEnv(), type, payload, capability, null);
-  });
-  return fired;
+ *  PocketBase writes through a single connection.
+ *
+ *  A hook that knows who asked (`e.auth` of the request that saved the record)
+ *  passes their account id as `principal`, and the task is theirs. What the
+ *  event's declaration refuses is thrown as an ApiError, which a request hook
+ *  answers its request with. */
+function trigger(type, payload, capability, txApp, principal) {
+  const fire = (tx) => triggerWith(tx, triggerEnv(), type, payload, capability, principal || null);
+  try {
+    return txApp ? fire(txApp) : inTransaction(fire);
+  } catch (err) {
+    if (err && err.a2appOperationError) throw new ApiError(err.status, `${err.message} (${err.code})`, {});
+    throw err;
+  }
 }
 
 /* ------------------------------------------------------------ operations */
@@ -1833,6 +2081,10 @@ function trigger(type, payload, capability, txApp) {
  * or did not: a runner that throws leaves no half-written record and no task
  * queued for work that never started. In a batch each item is its own run, in
  * order, and the first that fails stops the rest.
+ *
+ * An operation listed under `handlers` instead is run by a PocketBase route
+ * handler the app already has (_a2app_handlers.js). Every check above is the
+ * same; the run is not a transaction.
  */
 function runOperation(e, name) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
@@ -1860,9 +2112,14 @@ function runOperation(e, name) {
 
   const code = appCode();
   if (code.problem !== null) return sendReply(e, codeFailure(code));
-  const runner = code.runners[name];
-  if (typeof runner !== "function") return noRunner(e, name);
+  const work = workOf(code, name);
+  if (work === null) return noRunner(e, name);
   const env = runEnv(code);
+  // A handler reads its caller from the request.
+  if (work.handler !== null || (decl.preview !== undefined && code.handlers[decl.preview])) {
+    const unusable = actAs(e, caller);
+    if (unusable !== null) return failWith(e, unusable);
+  }
 
   // Whether it applies to its record now, as the record's screen says: a caller
   // over any transport gets the one answer. After the replay check, so a
@@ -1878,7 +2135,15 @@ function runOperation(e, name) {
   }
 
   if (decl.destructive && isAgent(caller)) return viaApproval(e, decl, decls, args, made, ctx, code, env);
-  return sendReply(e, runCalls(decl, runner, made.calls, made.batch, ctx, env, idemKey));
+  return sendReply(e, runCalls(decl, work, made.calls, made.batch, ctx, env, idemKey, { e: e, as: null }));
+}
+
+/** What runs an operation, `{ runner, handler }` with one of them null, or null
+ *  when the app has neither. */
+function workOf(code, name) {
+  if (typeof code.runners[name] === "function") return { runner: code.runners[name], handler: null };
+  if (typeof code.handlers[name] === "function") return { runner: null, handler: code.handlers[name] };
+  return null;
 }
 
 /** The declared event types and the app id, as a runner's `a2app.trigger` reads them. */
@@ -1891,18 +2156,29 @@ function runEnv(code) {
  * Run the calls in order, after every check has passed: `{ status, json }`. One
  * call answers its result; a batch answers every result in order, or stops at
  * the first that fails and says which item it was and what ran before it.
+ *
+ * `on` is `{ e, as }` for a handler: the request, and who makes the call where
+ * that is not whoever sent it (see _a2app_handlers.js). One that answers with a
+ * file has written it, and `{ written }` is what is left to return.
  */
-function runCalls(decl, runner, calls, batch, ctx, env, idemKey) {
+function runCalls(decl, work, calls, batch, ctx, env, idemKey, on) {
   const name = decl.name;
+  const scope = `op:${name}`;
+  const duplicate = { status: 409, json: envelope("duplicate_request", "This idempotency key already ran this operation.", { operation: name }) };
+  // A handler is no transaction to check and record a key in, so the call takes
+  // the key before it runs, and gives it back if it fails.
+  const holdsKey = work.handler !== null && idemKey !== "";
+  if (holdsKey && !takeKey(scope, idemKey)) return duplicate;
   const results = [];
   for (let i = 0; i < calls.length; i++) {
-    const idem = idemKey === "" ? null : { scope: `op:${name}`, key: idemKey, first: i === 0, last: i === calls.length - 1 };
-    const ran = runOne(runner, calls[i], ctx, env, idem);
-    if (ran.duplicate) {
-      return { status: 409, json: envelope("duplicate_request", "This idempotency key already ran this operation.", { operation: name }) };
-    }
+    let ran;
+    if (work.handler !== null) ran = runHandler(name, work.handler, calls[i], ctx, env, on, batch);
+    else ran = runOne(work.runner, calls[i], ctx, env, idemKey === "" ? null : { scope: scope, key: idemKey, first: i === 0, last: i === calls.length - 1 });
+    if (ran.duplicate) return duplicate;
+    if (ran.written !== undefined) return { written: ran.written };
     if (ran.failed) {
-      const reply = runnerFailure(ran.thrown, `Operation "${name}" threw`);
+      if (holdsKey) giveKeyBack(scope, idemKey);
+      const reply = ran.reply || runnerFailure(ran.thrown, `Operation "${name}" threw`);
       if (!batch) return reply;
       const json = Object.assign({}, reply.json, { message: `Item ${i}: ${reply.json.message}`, operation: name, item: i, results: results });
       return { status: reply.status, json: json };
@@ -1963,26 +2239,75 @@ function runOne(runner, args, ctx, env, idem) {
 }
 
 /**
+ * One run of a handler: `{ result }`, `{ failed, reply }` or `{ failed, thrown }`,
+ * or `{ written }` when it sent a file itself. Only a call that is the request it
+ * came in can do that: a batch answers once for every item, and an approved call
+ * answers the person who approved it.
+ */
+function runHandler(name, handler, args, ctx, env, on, batch) {
+  const direct = !batch && on.as === null && on.preview !== true;
+  const ran = require(`${__hooks}/_a2app_handlers.js`).call({ e: on.e, as: on.as, direct: direct, name: name }, handler, args, ctx, handlerHandle(ctx, env));
+  if (ran.thrown) return { failed: true, thrown: ran.thrown };
+  if (ran.refusal) return { failed: true, reply: { status: ran.refusal.status, json: envelope(ran.refusal.code, ran.refusal.message, ran.refusal.extra) } };
+  if (!ran.file) return { result: ran.result };
+  if (direct) return { written: ran.written === undefined ? null : ran.written };
+  if (batch) return { failed: true, reply: { status: 400, json: envelope("usage", `"${name}" answers with a file, so it runs one call at a time.`) } };
+  return { result: { file: true, note: "It ran, and its answer is a file, which cannot be handed over here." } };
+}
+
+/** What a handler is handed: a runner's `a2app`, outside a transaction. */
+function handlerHandle(ctx, env) {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  return {
+    app: $app,
+    trigger: (type, payload, capability) => inTransaction((tx) => triggerWith(tx, env, type, payload, capability, ctx.principal)),
+    task: (id) => {
+      sweep($app);
+      const found = loadTask($app.db(), String(id));
+      return found ? rules.taskWire(found) : null;
+    },
+    error: operationError,
+  };
+}
+
+/** Take an Idempotency-Key for a call about to run; false when it is taken. */
+function takeKey(scope, key) {
+  const db = $app.db();
+  const now = Date.now();
+  db.newQuery("DELETE FROM _a2app_idempotency WHERE created < {:cutoff}").bind({ cutoff: now - IDEMPOTENCY_TTL_MS }).execute();
+  return db.newQuery("INSERT OR IGNORE INTO _a2app_idempotency (scope, key, created) VALUES ({:scope}, {:key}, {:now})").bind({ scope: scope, key: key, now: now }).execute().rowsAffected() === 1;
+}
+
+function giveKeyBack(scope, key) {
+  $app.db().newQuery("DELETE FROM _a2app_idempotency WHERE scope = {:scope} AND key = {:key}").bind({ scope: scope, key: key }).execute();
+}
+
+/**
  * What the operation's preview says these calls would do, run as `ctx`:
  * `{ preview }` (`{ operation, result }`, or null when it names none), or
  * `{ reply }` to answer instead. What cannot be previewed is not run: the
  * person would be approving blind.
  */
-function previewOf(decl, decls, calls, batch, ctx, code, env) {
+function previewOf(decl, decls, calls, batch, ctx, code, env, on) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   if (decl.preview === undefined) return { preview: null };
   const problems = rules.appPartProblems(null, decls);
   if (problems.length > 0) return { reply: { status: 500, json: inconsistentBody(problems) } };
   const target = declaredOperation(decls, decl.preview);
-  const previewer = code.runners[decl.preview];
-  if (typeof previewer !== "function") return { reply: noRunnerReply(decl.preview) };
+  const previewer = workOf(code, decl.preview);
+  if (previewer === null) return { reply: noRunnerReply(decl.preview) };
   const results = [];
   for (let i = 0; i < calls.length; i++) {
     const given = rules.previewArgs(target, calls[i]);
     // Held to its own declaration, as a call of it is.
     const unfit = rules.validateArgs(target.params || {}, given);
     if (unfit.length) return { reply: argsRefusal(unfit) };
-    const shown = runPreview(previewer, given, ctx, env);
+    // A handler's preview is no transaction to roll back: it is held to being
+    // read-only by its declaration.
+    const shown = previewer.handler !== null
+      ? runHandler(decl.preview, previewer.handler, given, ctx, env, { e: on.e, as: on.as, preview: true }, false)
+      : runPreview(previewer.runner, given, ctx, env);
+    if (shown.reply) return { reply: shown.reply };
     if ("thrown" in shown) return { reply: runnerFailure(shown.thrown, `The preview of "${decl.name}" threw`) };
     results.push(shown.result);
   }
@@ -2017,6 +2342,7 @@ function blockedHere(e, decl, args, ctx, code, held) {
   }
   const ownerField = code.ownedBy[decl.entity];
   if (ownerField && isMultiUser() && ctx.role !== "owner" && record.getString(ownerField) !== ctx.principal) return null;
+  if (ctx.principal !== OWNER && !maySee(record, accountById(ctx.principal))) return null;
   const values = plainRecord(record, def);
   if (rules.evaluatePredicate(decl.appliesWhen, values, def)) return null;
   const readable = held === "anonymous" || (Array.isArray(held) && held.indexOf(`data:${decl.entity}:read`) !== -1);
@@ -2048,7 +2374,10 @@ function runnerHandle(tx, ctx, env) {
       // run is not reported as open. (sweep() would open a second
       // transaction and wait on this one forever.)
       const swept = rules.sweepTask(found, Date.now(), rules.QUEUE.TASK_TIMEOUT_MS, rules.QUEUE.TASK_MAX_DELIVERIES);
-      if (swept) saveTask(tx.db(), swept);
+      if (swept) {
+        saveTask(tx.db(), swept);
+        taskMoved(swept, tx);
+      }
       return rules.taskWire(swept || found);
     },
     error: operationError,
@@ -2150,7 +2479,7 @@ function viaApproval(e, decl, decls, args, made, ctx, code, env) {
     if (taken !== null && taken.status !== "changed") return collected(e, name, taken, made.batch);
   }
   if (row === null) {
-    const shown = previewOf(decl, decls, made.calls, made.batch, ctx, code, env);
+    const shown = previewOf(decl, decls, made.calls, made.batch, ctx, code, env, { e: e, as: null });
     if (shown.reply) return sendReply(e, shown.reply);
     $app.runInTransaction((tx) => {
       // Of two calls at once, the second finds the request the first opened.
@@ -2322,8 +2651,13 @@ function approvedOutcome(e, row) {
   const decls = readDeclaredOperations();
   const decl = declaredOperation(decls, row.operation);
   if (!decl) return refused(404, "unknown_operation", `The app no longer has "${row.operation}": nothing ran.`);
-  const runner = code.runners[row.operation];
-  if (typeof runner !== "function") return failed(noRunnerReply(row.operation));
+  const work = workOf(code, row.operation);
+  if (work === null) return failed(noRunnerReply(row.operation));
+  // A handler reads its caller from the request, which here is the person's who
+  // approved: it is shown the agent instead.
+  const auth = info.id === OWNER ? ownerAuth() : accountById(info.id);
+  if (auth === null && (work.handler !== null || (decl.preview !== undefined && code.handlers[decl.preview]))) return refused(NO_OWNER.status, NO_OWNER.code, NO_OWNER.message);
+  const on = { e: e, as: { auth: auth, headers: { x_a2app_agent: row.agentName || "" } } };
 
   const ctx = callCtx(row.credentialId, row.agentName, info);
   const made = rules.callsOf(decl.params || {}, row.args);
@@ -2338,13 +2672,13 @@ function approvedOutcome(e, row) {
   }
   const env2 = runEnv(code);
   if (row.preview !== null && row.preview !== undefined) {
-    const now = previewOf(decl, decls, made.calls, made.batch, ctx, code, env2);
+    const now = previewOf(decl, decls, made.calls, made.batch, ctx, code, env2, on);
     if (now.reply) return failed(now.reply);
     if (now.preview === null || rules.canonicalize(now.preview.result) !== rules.canonicalize(row.preview.result)) {
       return Object.assign({}, row, { status: "changed", preview: now.preview });
     }
   }
-  const reply = runCalls(decl, runner, made.calls, made.batch, ctx, env2, "");
+  const reply = runCalls(decl, work, made.calls, made.batch, ctx, env2, "", on);
   if (reply.status >= 300) return failed(reply);
   return Object.assign({}, row, { status: "done", result: made.batch ? reply.json.results : reply.json.result });
 }
@@ -2361,8 +2695,9 @@ function failedRequest(row, reply) {
 
 /* ------------------------------------------------------------- replies */
 
-/** Write a `{ status, json }` reply. */
+/** Write a `{ status, json }` reply; `{ written }` has been. */
 function sendReply(e, reply) {
+  if (reply.written !== undefined) return reply.written;
   return e.json(reply.status, reply.json);
 }
 
@@ -2393,7 +2728,9 @@ function noRunner(e, name) {
 /** A runner's own refusal, or the error it threw, as `{ status, json }`. */
 function runnerFailure(thrown, what) {
   if (thrown && thrown.a2appOperationError) return { status: thrown.status, json: envelope(thrown.code, thrown.message, thrown.extra) };
-  return { status: 500, json: envelope("operation_failed", `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`) };
+  const message = `${what}: ${thrown && thrown.message ? thrown.message : String(thrown)}`;
+  console.error(`a2app: ${message}`);
+  return { status: 500, json: envelope("operation_failed", message) };
 }
 
 /** How long an Idempotency-Key is remembered. A retry comes within seconds; a
@@ -2474,6 +2811,7 @@ function taskAction(e, id, action) {
   });
   if (outcome === null) return taskNotFound(e, id);
   if (outcome.error) return fail(e, outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
+  taskMoved(outcome.task, null);
   return e.json(200, rules.taskWire(outcome.task));
 }
 
@@ -2685,6 +3023,12 @@ function loopback(method, path, headers, body) {
   // Not the adapter's: where no route takes the path, PocketBase answers with
   // the View's own page.
   const type = String((res.headers["Content-Type"] || [])[0] || "");
+  if (type.indexOf("application/json") !== 0 && method === "POST" && path.indexOf("/api/ops/") === 0) {
+    // An operation that answers with a file. A tool's answer is text, so this
+    // says what came back and where to get it.
+    const message = `This operation answers with a file, which a tool call does not carry. Fetch it over HTTP: POST ${path} with the same arguments.`;
+    return { status: res.statusCode, json: { a2app: true, ok: res.statusCode < 300, file: { type: type, bytes: res.body.length }, message: message } };
+  }
   if (type.indexOf("application/json") !== 0) return { status: 404, json: envelope("not_found", NO_ROUTE) };
   return { status: res.statusCode, text: text };
 }
@@ -2717,7 +3061,45 @@ function plainHeaders(e) {
  * Passwords use that collection's password field. bcrypt reads at most 72
  * bytes and a password may be 256 characters, so the field holds the bcrypt of
  * the password's SHA-256 (`passwordKey`).
+ *
+ * AN APP MAY KEEP ITS OWN ACCOUNTS instead (`accounts` in operations.js): one
+ * that had people, roles and a sign-in page before it had this adapter. Then the
+ * migration leaves the collection alone, PocketBase's sign-in stays on, and this
+ * adapter only reads who someone is: `accounts.person(record)` says their role
+ * and whether they are active. Everything built on a person works the same —
+ * agents acting for them, approvals, whose task it is — while signing in,
+ * inviting and changing people answer `accounts_kept_by_app`.
  */
+
+/** How this app keeps its own accounts, or null when the adapter keeps them (or
+ *  there are none). */
+function keptAccounts() {
+  const own = appCode().accounts;
+  if (own === null || !isMultiUser()) return null;
+  return {
+    collection: own.collection || ACCOUNTS,
+    signInUrl: own.signInUrl || "/",
+    // Where the app's pages keep PocketBase's sign-in; this is its SDK's own name.
+    tokenKey: own.tokenKey || "pocketbase_auth",
+    person: typeof own.person === "function" ? own.person : () => ({}),
+  };
+}
+
+function accountsCollection() {
+  const kept = keptAccounts();
+  return kept === null ? ACCOUNTS : kept.collection;
+}
+
+/** Where a person signs in to this app. */
+function signInUrl() {
+  const rules = require(`${__hooks}/_a2app_rules.js`);
+  const kept = keptAccounts();
+  return kept === null ? `${rules.AUTH.ACCOUNT_URL}#sign-in` : kept.signInUrl;
+}
+
+function accountsKeptByApp(e, kept) {
+  return fail(e, 409, "accounts_kept_by_app", `This app keeps its own accounts: people join, sign in and are managed on its own pages (${kept.signInUrl}).`, { signInUrl: kept.signInUrl });
+}
 
 function notMultiUser(e) {
   return fail(e, 404, "not_multi_user", "This app has no accounts: its authMode is none.");
@@ -2739,7 +3121,7 @@ function passwordKey(password) {
 
 function accountById(id) {
   try {
-    return $app.findRecordById(ACCOUNTS, String(id));
+    return $app.findRecordById(accountsCollection(), String(id));
   } catch (_missing) {
     return null;
   }
@@ -2754,6 +3136,23 @@ function accountByLogin(app, login) {
 }
 
 function infoOf(account) {
+  const kept = keptAccounts();
+  if (kept !== null) {
+    let said;
+    try {
+      said = kept.person(account) || {};
+    } catch (err) {
+      // Not known to be active, so not taken for it.
+      console.error(`a2app: accounts.person in pb/pb_hooks/operations.js threw: ${err && err.message ? err.message : err}`);
+      said = { active: false };
+    }
+    return {
+      id: account.id,
+      name: said.name || account.getString("name") || account.getString("username") || account.getString("email"),
+      role: said.role === "owner" ? "owner" : "member",
+      active: said.active !== false,
+    };
+  }
   return {
     id: account.id,
     name: account.getString("name"),
@@ -2774,12 +3173,13 @@ function principalInfo(id) {
 /** The account as served: never its password. */
 function accountWire(account) {
   const created = String(account.getDateTime("created").string());
+  const info = infoOf(account);
   return {
     id: account.id,
-    name: account.getString("name"),
-    login: account.getString("login"),
-    role: account.getString("role"),
-    active: account.getBool("active"),
+    name: info.name,
+    login: keptAccounts() === null ? account.getString("login") : account.getString("email") || account.getString("username"),
+    role: info.role,
+    active: info.active,
     createdAt: created === "" ? null : created.replace(" ", "T"),
   };
 }
@@ -2818,9 +3218,11 @@ function session(e) {
   const method = String(e.request.method).toUpperCase();
   if (method === "GET") {
     const current = sessionOf(e);
-    if (current === null) return fail(e, 401, "sign_in_required", "Not signed in.", { signInUrl: `${rules.AUTH.ACCOUNT_URL}#sign-in` });
+    if (current === null) return fail(e, 401, "sign_in_required", "Not signed in.", { signInUrl: signInUrl() });
     return e.json(200, Object.assign({ a2app: true }, accountWire(current.account)));
   }
+  const kept = keptAccounts();
+  if (kept !== null) return accountsKeptByApp(e, kept);
   if (method === "DELETE") {
     const current = sessionOf(e);
     if (current !== null) deleteRow($app.db(), "_a2app_sessions", current.key);
@@ -2871,6 +3273,8 @@ function liveInvite(code) {
 function createInvite(e) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   if (!isMultiUser()) return notMultiUser(e);
+  const kept = keptAccounts();
+  if (kept !== null) return accountsKeptByApp(e, kept);
   const manager = managerOf(e, true);
   if (manager === null) return;
   if (manager.role !== "owner") return fail(e, 403, "not_a_manager", "Only an owner can invite people.");
@@ -2894,6 +3298,8 @@ function createInvite(e) {
 function invite(e, code) {
   const rules = require(`${__hooks}/_a2app_rules.js`);
   if (!isMultiUser()) return notMultiUser(e);
+  const kept = keptAccounts();
+  if (kept !== null) return accountsKeptByApp(e, kept);
   const invalid = () => fail(e, 404, "invite_invalid", "This invite link is not valid: it was used, or it expired.");
   const found = liveInvite(code);
   if (found === null) return invalid();
@@ -2944,12 +3350,14 @@ function users(e, id) {
   if (manager.role !== "owner") return fail(e, 403, "not_a_manager", "Only an owner can manage people.");
 
   if (id === null) {
-    const records = $app.findAllRecords(ACCOUNTS);
+    const records = $app.findAllRecords(accountsCollection());
     const all = [];
     for (let i = 0; i < records.length; i++) all.push(accountWire(records[i]));
     all.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
     return e.json(200, { a2app: true, users: all });
   }
+  const kept = keptAccounts();
+  if (kept !== null) return accountsKeptByApp(e, kept);
   const account = accountById(id);
   if (account === null) return fail(e, 404, "not_found", `No account "${id}".`);
   const body = bodyOf(e);

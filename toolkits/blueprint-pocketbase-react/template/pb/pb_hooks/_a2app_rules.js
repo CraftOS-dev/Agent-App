@@ -1107,7 +1107,72 @@ function markReadOnly(fields, names) {
  *  opted into the restriction (parity with adapter-core's `trigger`). */
 function eventDeclared(declared, type) {
   if (!declared || declared.length === 0) return true;
-  for (var i = 0; i < declared.length; i++) if (declared[i] && declared[i].type === type) return true;
+  return declaredEvent(declared, type) !== null;
+}
+
+/** An event type's declaration, or null. */
+function declaredEvent(declared, type) {
+  for (var i = 0; declared && i < declared.length; i++) if (declared[i] && declared[i].type === type) return declared[i];
+  return null;
+}
+
+var HOUR_MS = 60 * 60 * 1000;
+
+/** Whether an event's declaration limits how often it is emitted. */
+function eventLimited(event) {
+  return !!event && (event.cooldownSeconds > 0 || event.perHour > 0);
+}
+
+/**
+ * Why a declared event may not be emitted with this payload now, as a refusal
+ * (`{ status, code, message, extra }`), or null. An app may declare on it:
+ *
+ *   payload          its fields, as an operation declares its `params`
+ *   cooldownSeconds  the least time between two of this type
+ *   perHour          the most of this type in any hour
+ *
+ * The limits are for an event that people or an agent can set off: what an
+ * agent does about it often writes the data that would set it off again.
+ * `recent` is when this type was emitted in the past hour, in ms, newest first.
+ */
+function eventRefusal(event, payload, recent, nowMs) {
+  if (event.payload !== undefined) {
+    var found = validateArgs(event.payload, payload);
+    if (found.length > 0) {
+      return {
+        status: 400, code: found[0].code,
+        message: 'Event "' + event.type + '": ' + describeViolation(found[0], new Date(nowMs).toISOString()),
+        extra: { event: event.type, violations: found },
+      };
+    }
+  }
+  var free = nowMs;
+  if (event.cooldownSeconds > 0 && recent.length > 0) free = Math.max(free, recent[0] + event.cooldownSeconds * 1000);
+  if (event.perHour > 0 && recent.length >= event.perHour) free = Math.max(free, recent[event.perHour - 1] + HOUR_MS);
+  if (free <= nowMs) return null;
+  var wait = Math.ceil((free - nowMs) / 1000);
+  return {
+    status: 429, code: "rate_limited",
+    message: '"' + event.type + '" was asked for too often. Try again in ' + wait + " s.",
+    extra: { event: event.type, retryAfterSeconds: wait },
+  };
+}
+
+/** Whether `path` is one of these routes, written as the router takes them:
+ *  `{name}` is one segment, `{name...}` at the end is the rest. */
+function routeListed(routes, path) {
+  var at = path.split("/");
+  for (var i = 0; routes && i < routes.length; i++) {
+    var want = String(routes[i]).split("/");
+    var fits = true;
+    for (var j = 0; fits && j < want.length; j++) {
+      if (/^\{\w+\.\.\.\}$/.test(want[j]) && j === want.length - 1) return at.length > j && at[j] !== "";
+      if (j >= at.length) fits = false;
+      else if (/^\{\w+\}$/.test(want[j])) fits = at[j] !== "";
+      else fits = want[j] === at[j];
+    }
+    if (fits && want.length === at.length) return true;
+  }
   return false;
 }
 
@@ -1469,7 +1534,7 @@ function ownedByProblems(entities, ownedBy) {
   return problems;
 }
 
-module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, recordKeyScope: recordKeyScope, canonicalize: canonicalize, callText: callText, APPROVAL_PENDING_MS: APPROVAL_PENDING_MS, APPROVAL_KEPT_MS: APPROVAL_KEPT_MS, newApproval: newApproval, approvalGone: approvalGone, openApproval: openApproval, approvalWire: approvalWire, approvalMessage: approvalMessage, callsOf: callsOf, guardCalls: guardCalls, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, MANUAL_PATH: MANUAL_PATH, MANUAL_BUDGET_CHARS: MANUAL_BUDGET_CHARS, signatureOf: signatureOf, notInGrant: notInGrant, levelSize: levelSize, moduleLevel: moduleLevel, operationLevel: operationLevel, manualLevel: manualLevel, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
+module.exports = { RULES_VERSION: RULES_VERSION, validate: validate, looksLikeDate: looksLikeDate, isDayKey: isDayKey, labelField: labelField, schemaVersion: schemaVersion, describeViolation: describeViolation, describeIncomplete: describeIncomplete, evaluatePredicate: evaluatePredicate, explainPredicate: explainPredicate, referencingFields: referencingFields, validateArgs: validateArgs, recordKeyScope: recordKeyScope, canonicalize: canonicalize, callText: callText, APPROVAL_PENDING_MS: APPROVAL_PENDING_MS, APPROVAL_KEPT_MS: APPROVAL_KEPT_MS, newApproval: newApproval, approvalGone: approvalGone, openApproval: openApproval, approvalWire: approvalWire, approvalMessage: approvalMessage, callsOf: callsOf, guardCalls: guardCalls, plainJson: plainJson, previewArgs: previewArgs, fitPreview: fitPreview, previewProblems: previewProblems, transportsProblem: transportsProblem, transportsOf: transportsOf, appPartProblems: appPartProblems, DESCRIBE_BUDGET_CHARS: DESCRIBE_BUDGET_CHARS, MANUAL_PATH: MANUAL_PATH, MANUAL_BUDGET_CHARS: MANUAL_BUDGET_CHARS, signatureOf: signatureOf, notInGrant: notInGrant, levelSize: levelSize, moduleLevel: moduleLevel, operationLevel: operationLevel, manualLevel: manualLevel, occurrenceText: occurrenceText, QUEUE: QUEUE, TERMINAL: TERMINAL, OPEN_TASK: OPEN_TASK, newTask: newTask, taskWire: taskWire, reachesTask: reachesTask, runsTask: runsTask, applyTaskAction: applyTaskAction, sweepTask: sweepTask, eventDeclared: eventDeclared, declaredEvent: declaredEvent, eventLimited: eventLimited, eventRefusal: eventRefusal, routeListed: routeListed, markReadOnly: markReadOnly, AUTH: AUTH, SECRET_ALPHABET: SECRET_ALPHABET, SECRET_LAST_ALPHABET: SECRET_LAST_ALPHABET, USER_CODE_ALPHABET: USER_CODE_ALPHABET, formatUserCode: formatUserCode, normalizeUserCode: normalizeUserCode, normalizeLogin: normalizeLogin, parseCookies: parseCookies, sessionCookie: sessionCookie, frameAncestorsOf: frameAncestorsOf, declaredScopes: declaredScopes, expandScopes: expandScopes, intersectScopes: intersectScopes, parseAgentName: parseAgentName, parseGrantRequest: parseGrantRequest, widerThanAsked: widerThanAsked, credentialWire: credentialWire, grantRefusal: grantRefusal, grantLive: grantLive, grantPrunable: grantPrunable, lastUsedDue: lastUsedDue, accountProblem: accountProblem, losesLastOwner: losesLastOwner, signInRetryAfter: signInRetryAfter, signInFailed: signInFailed, parseLoopbackPort: parseLoopbackPort, loopbackRedirect: loopbackRedirect, pollDevice: pollDevice, capabilityScopes: capabilityScopes, capabilityProblems: capabilityProblems, ownedByProblems: ownedByProblems };
 
 /* -------- gate self-test: `node _a2app_rules.js --selftest` -------- */
 if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--selftest") !== -1) {
@@ -1947,6 +2012,23 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
     failures.push("an approval sends the browser back to the agent's port, and only there");
   }
 
+  // Events: a payload that fits, and no more often than declared.
+  var nudge = { type: "nudge", payload: { task: { type: "string", required: true } }, cooldownSeconds: 20, perHour: 3 };
+  var eventAt = Date.parse("2026-01-01T12:00:00.000Z");
+  var ago = function (seconds) { return eventAt - seconds * 1000; };
+  var said = function (payload, recent) {
+    var r = eventRefusal(nudge, payload, recent, eventAt);
+    return r === null ? "ok" : r.code + (r.extra.retryAfterSeconds ? " " + r.extra.retryAfterSeconds : "");
+  };
+  var spoken = [said({ task: "a" }, []), said({}, []), said({ task: "a", x: 1 }, []), said({ task: "a" }, [ago(5)]), said({ task: "a" }, [ago(20)]), said({ task: "a" }, [ago(60), ago(90), ago(3000)]), said({ task: "a" }, [ago(60), ago(90), ago(3600)])];
+  if (spoken.join() !== "ok,missing_required,unknown_field,rate_limited 15,ok,rate_limited 600,ok") failures.push("event limits: " + spoken.join());
+  if (eventRefusal({ type: "free" }, { anything: 1 }, [ago(0), ago(0)], eventAt) !== null || eventLimited({ type: "free" })) failures.push("an event that declares no limits has none");
+
+  // The routes an app leaves open to anyone.
+  var open = ["/api/ics/{token}", "/api/hook/{channel}/{action}", "/api/img/{path...}"];
+  var routed = ["/api/ics/abc", "/api/ics/", "/api/ics", "/api/ics/abc/more", "/api/hook/a/b", "/api/hook/a", "/api/img/a/b.png", "/api/img/", "/api/other"].map(function (p) { return routeListed(open, p); });
+  if (routed.join() !== "true,false,false,false,true,false,true,false,false") failures.push("open routes: " + routed.join());
+
   // Capabilities and ownership must name what the app declares.
   if (capabilityScopes({ triage: { scopes: ["data:tasks:read"] } }, "triage").join() !== "data:tasks:read" || capabilityScopes({}, "triage").join() !== "*") failures.push("capability scopes");
   if (capabilityProblems({ triage: { scopes: ["data:tasks:read", "data:task:write"] } }, declared).length !== 1) failures.push("an undeclared capability scope must be refused");
@@ -1957,6 +2039,6 @@ if (typeof process !== "undefined" && process.argv && process.argv.indexOf("--se
   }
 
   if (failures.length) console.log("a2app_rules selftest FAILED:\n  - " + failures.join("\n  - "));
-  else console.log("a2app_rules selftest: all rules pass (guard, predicates, fingerprint, referential deletes, operation args, read-only fields, call fingerprints, approval requests, many in one call, what an agent reads, the manual, previews, transports, task lifecycle, sweep, task principal, task reach, secrets, user codes, cookies, scopes and the ceiling, credentials, accounts, sign-in limits, device polling, device confirmation and loopback, capabilities, ownership)");
+  else console.log("a2app_rules selftest: all rules pass (guard, predicates, fingerprint, referential deletes, operation args, read-only fields, call fingerprints, approval requests, many in one call, what an agent reads, the manual, previews, transports, task lifecycle, sweep, task principal, task reach, secrets, user codes, cookies, scopes and the ceiling, credentials, accounts, sign-in limits, device polling, device confirmation and loopback, event limits, open routes, capabilities, ownership)");
   process.exit(failures.length ? 1 : 0);
 }

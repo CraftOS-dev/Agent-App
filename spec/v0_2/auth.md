@@ -74,6 +74,13 @@ This is evaluated per request, never cached across requests. `whoami.scopes` rep
 - **`name`:** 1–100 chars.
 - **Password:** 10–256 chars, stored as `pbkdf2_sha256$600000$<salt b64>$<hash b64>` (16-byte salt, 32-byte key) and compared in constant time.
 
+**An app that keeps its own accounts** (one that had people and a sign-in page before it had an adapter) says so in its identity, and the rest of this section is then the app's own business:
+
+- `accounts: { collection, signInUrl, tokenKey }`: where people sign in, and the browser storage key the app's pages keep the sign-in under.
+- The adapter maps each of its people to `{ id, name, role, active }`. Everything else in this spec that is about a person applies to them unchanged.
+- `GET /api/_a2app/session` answers for the app's own sign-in, and `401 sign_in_required` names the app's `signInUrl`.
+- Signing in or out, invites, and changing a person answer `409 accounts_kept_by_app` with `signInUrl`.
+
 **Invites** create accounts.
 
 - `POST /api/_a2app/invites {role}` (an owner manager) returns a one-time `code` and `url`.
@@ -255,6 +262,7 @@ The session, invite and user routes exist only on `multi-user` apps; elsewhere t
 | `invite_invalid` | 404 |
 | `not_multi_user` | 404 |
 | `login_taken` | 409 |
+| `accounts_kept_by_app` | 409 |
 | `last_owner` | 409 |
 | `not_a_manager` | 403 |
 | `task_not_held` | 403 |

@@ -2,7 +2,7 @@
   "name": "agent-app",
   "displayName": "Agent App Framework",
   "description": "Build, evolve, operate, install and import Agent Apps: full-stack apps an agent drives through the A2App protocol. Ships six skills and uses the agent-app and a2app CLIs (npm i -g agent-app-framework).",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "author": { "name": "CraftOS", "url": "https://github.com/CraftOS-dev" },
   "homepage": "https://github.com/CraftOS-dev/Agent-App#readme",
   "repository": "https://github.com/CraftOS-dev/Agent-App",

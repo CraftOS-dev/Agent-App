@@ -14,7 +14,7 @@
  * Needs what test/e2e.mjs needs, and like it says so and exits 0 without a
  * binary. Nothing here uses the network. Standard library only.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
@@ -92,7 +92,7 @@ async function solo() {
       echo: (e, args, ctx) => e.json(200, {
         body: e.requestInfo().body, query: e.requestInfo().query, word: e.request.url.query().get("word"),
         agent: String(e.request.header.get("X-A2App-Agent") || ""), auth: e.auth ? e.auth.collection().name : null,
-        superuser: e.hasSuperuserAuth(), args: args, as: ctx.agentName,
+        superuser: e.hasSuperuserAuth(), args: args, as: ctx.agentName, caller: require(\`\${__hooks}/_a2app_impl.js\`).caller(e),
       }),
       returns: () => ({ returned: true }),
       refuse: (e, args) => {
@@ -113,7 +113,7 @@ async function solo() {
       wipe: (e) => {
         const all = $app.findAllRecords("things");
         for (let i = 0; i < all.length; i++) $app.delete(all[i]);
-        return e.json(200, { wiped: all.length, as: e.auth ? e.auth.collection().name : null, agent: String(e.request.header.get("X-A2App-Agent") || ""), cookie: String(e.request.header.get("Cookie") || "") });
+        return e.json(200, { wiped: all.length, as: e.auth ? e.auth.collection().name : null, agent: String(e.request.header.get("X-A2App-Agent") || ""), cookie: String(e.request.header.get("Cookie") || ""), byAgent: require(\`\${__hooks}/_a2app_impl.js\`).caller(e).agent });
       },
       now: (e) => e.json(200, { things: $app.countRecords("things") }),
       nudge: (e, args, ctx, a2app) => e.json(200, a2app.trigger("nudged", args.note === undefined ? {} : { note: args.note }, "nudge")),
@@ -124,6 +124,12 @@ async function solo() {
     };`);
   app.write("pb/pb_hooks/own.pb.js", `
     routerAdd("GET", "/api/things/report", (e) => e.json(200, { report: true, auth: e.auth ? e.auth.collection().name : null }));
+    routerAdd("GET", "/api/things/who", (e) => e.json(200, { who: require(\`\${__hooks}/_a2app_impl.js\`).caller(e) }));
+    onRecordCreateRequest((e) => {
+      const who = require(\`\${__hooks}/_a2app_impl.js\`).caller(e);
+      if (e.record.getString("name") === "people only" && who !== null && who.agent) throw new ForbiddenError("A person does this.");
+      e.next();
+    }, "things");
     routerAdd("POST", "/api/things/report", (e) => e.json(200, { reported: true }));
     routerAdd("POST", "/api/ops/things/clear", (e) => e.json(200, { cleared: true }));
     routerAdd("GET", "/api/things/bad", (e) => { throw new BadRequestError("No such report."); });
@@ -190,6 +196,24 @@ async function solo() {
     app.db().newQuery("CREATE INDEX _a2app_tasks_status ON _a2app_tasks (status)").execute();
     app.db().newQuery("CREATE TABLE _a2app_grants (credential_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, body TEXT NOT NULL)").execute();`);
 
+  console.log("building the View");
+  {
+    app.write("ui/package.json", JSON.stringify({ private: true, scripts: { build: "node make.mjs" } }));
+    app.write("ui/make.mjs", `import { readFileSync, writeFileSync } from "node:fs"; writeFileSync("../pb/pb_public/index.html", "<title>" + readFileSync("src/title.txt", "utf8") + "</title>");`);
+    const page = () => readFileSync(join(app.dir, "pb/pb_public/index.html"), "utf8");
+    const build = () => { const r = spawnSync(process.execPath, ["pb-serve.mjs", "--build"], { cwd: app.dir, encoding: "utf8" }); return [r.status, /up to date/.test(r.stdout)]; };
+    app.write("ui/src/title.txt", "one");
+    check("it is compiled", [build(), page()], [[0, false], "<title>one</title>"]);
+    check("…and not again while nothing it is made from changed", build(), [0, true]);
+    app.write("ui/src/title.txt", "two");
+    check("…but when something did", [build(), page()], [[0, false], "<title>two</title>"]);
+    app.write("pb/pb_public/index.html", "<title>built from something else since</title>");
+    check("…and when the page there is not the one it made", [build(), page()], [[0, false], "<title>two</title>"]);
+    app.write("ui/make.mjs", "process.exit(3);");
+    check("a build that fails says so, every time", [build(), build()], [[3, false], [3, false]]);
+    app.write("pb/pb_public/index.html", "<!doctype html><title>the View</title>");
+  }
+
   await app.start();
 
   console.log("a database made by the marketplace's kit");
@@ -249,6 +273,11 @@ async function solo() {
     const reader = await app.credential(["data:tasks:read"]);
     check("a credential for less than everything cannot", [(await app.http("GET", "/api/things/report", { headers: reader })).status, (await app.http("GET", "/api/things/report", { headers: reader })).json?.required], [403, "*"]);
     check("one for everything can", (await app.http("GET", "/api/things/report", { headers: await app.credential(["*"]) })).status, 200);
+    const who = async (headers) => { const w = (await app.http("GET", "/api/things/who", { headers })).json?.who; return [w?.credentialId?.replace(/^cred_.*/, "cred_…"), w?.agentName, w?.principal, w?.agent]; };
+    const named = { ...(await app.credential(["*"])), "X-A2App-Agent": "a helper" };
+    check("a route can ask whether an agent or a person is calling", [(await who({ "Sec-Fetch-Site": "same-origin" })).slice(2), (await who(named)).slice(2), (await who(app.agent)).slice(2)], [["owner", false], ["owner", true], ["owner", true]]);
+    const people = (headers) => app.http("POST", "/api/collections/things/records", { headers, json: { name: "people only" } });
+    check("…and so can a record hook", [(await people(app.own)).status, (await people(named)).status, (await people(app.agent)).status], [200, 403, 403]);
     check("a route the app opened needs none", [(await app.http("GET", "/api/feed/abc")).json, (await app.http("POST", "/api/hook/mail/arrived", { headers: { Origin: "http://elsewhere.example" }, json: {} })).json], [{ feed: "abc" }, { hooked: "arrived" }]);
     check("…one beside it still does", (await app.http("POST", "/api/hook/mail", { json: {} })).status, 401);
     // PocketBase's own administration is behind its superuser's sign-in, not an
@@ -285,6 +314,7 @@ async function solo() {
     const echo = (await run("echo", { word: "hi", n: 3 }, { "X-A2App-Agent": "tester" })).json?.result;
     check("it reads its arguments where a route reads them", [echo?.body, echo?.query, echo?.args], [{ word: "hi", n: 3 }, { word: "hi", n: "3" }, { word: "hi", n: 3 }]);
     check("…and who is calling", [echo?.auth, echo?.superuser, echo?.agent], ["_superusers", true, "tester"]);
+    check("…and whether that is an agent", [echo?.caller?.agent, echo?.caller?.agentName === echo?.as, (await app.http("POST", "/api/ops/echo", { headers: app.own, json: {} })).json?.result?.caller?.agent], [true, true, false]);
     check("the View's call has no account on this app", (await app.http("POST", "/api/ops/echo", { headers: app.own, json: { word: "x" } })).json?.result?.auth, null);
     check("what it returns is the result too", (await run("returns", {})).json?.result, { returned: true });
     const refused = async (how) => { const r = await run("refuse", { how }); return [r.status, r.json?.code, r.json?.message]; };
@@ -317,7 +347,7 @@ async function solo() {
     ok("…from the handler that previews it", JSON.stringify(shown).includes('"things":'));
     const done = await app.http("POST", `/api/_a2app/approvals/${request}`, { headers: { ...app.own, Cookie: "the=persons" }, json: { approve: true } });
     const ran = done.json?.approval?.result;
-    check("approved, it runs as the agent's call: the owner's rights, the agent's name, nothing of the person's request", [done.json?.approval?.status, ran?.wiped > 0, ran?.as, ran?.agent, ran?.cookie], ["done", true, "_superusers", "asking agent", ""]);
+    check("approved, it runs as the agent's call: the owner's rights, the agent's name, nothing of the person's request", [done.json?.approval?.status, ran?.wiped > 0, ran?.as, ran?.agent, ran?.byAgent, ran?.cookie], ["done", true, "_superusers", "asking agent", true, ""]);
   }
 
   console.log("events with limits, and tasks that report back");

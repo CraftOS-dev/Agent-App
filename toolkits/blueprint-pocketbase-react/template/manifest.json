@@ -20,7 +20,7 @@
   },
   "pipeline": {
     "install": "node pb-serve.mjs --fetch && npm --prefix ui install",
-    "build": "npm --prefix ui run build && node --check pb/pb_hooks/_a2app.pb.js",
+    "build": "node pb-serve.mjs --build && node --check pb/pb_hooks/_a2app.pb.js",
     "start": "node pb-serve.mjs",
     "health": "/api/_a2app"
   }

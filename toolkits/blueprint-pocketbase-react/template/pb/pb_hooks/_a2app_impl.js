@@ -1540,6 +1540,7 @@ function nativeGate(e) {
   }
   const unusable = actAs(e, caller);
   if (unusable !== null) return failWith(e, unusable);
+  noteCaller(e, caller.ctx);
   if (kind === "app") return logged(e);
   const keyed = kind === "write" ? keyOf(e, method, path) : null;
   if (keyed !== null) {
@@ -1586,6 +1587,32 @@ function actAs(e, caller) {
     e.auth = superuser;
   }
   return null;
+}
+
+const CALLER = "a2app.caller";
+
+/** Keep who is calling on the request, for the app's own code (`caller`). As
+ *  text: PocketBase runs each handler in a runtime of its own. */
+function noteCaller(e, ctx) {
+  const person = ["ui", "session", "anonymous"].indexOf(ctx.credentialId) !== -1;
+  e.set(CALLER, JSON.stringify(Object.assign({}, ctx, { agent: !person })));
+}
+
+/**
+ * Who makes this request, for the app's own code: what a runner is handed as
+ * `ctx`, with `agent`, which is true when a credential makes the call: an
+ * agent's, or the app's own token, which the host's tools use. A call someone
+ * approved is still the agent's. Null where there is no such caller: outside a
+ * request, in the dashboard, and in a route or a record hook for a person on an
+ * app that keeps its own accounts, whose record is `e.auth`.
+ *
+ * Ask this rather than compare the token a request carries: an agent may hold a
+ * credential of its own, and an approved call comes with the request of the
+ * person who approved it, which carries none.
+ */
+function caller(e) {
+  const kept = e.get(CALLER);
+  return typeof kept === "string" && kept !== "" ? JSON.parse(kept) : null;
 }
 
 const NO_OWNER = { status: 503, code: "owner_unavailable", message: "The app's superuser (.superuser) cannot be found, so a credential acting for the owner cannot be served.", extra: {} };
@@ -2246,6 +2273,7 @@ function runOne(runner, args, ctx, env, idem) {
  */
 function runHandler(name, handler, args, ctx, env, on, batch) {
   const direct = !batch && on.as === null && on.preview !== true;
+  noteCaller(on.e, ctx);
   const ran = require(`${__hooks}/_a2app_handlers.js`).call({ e: on.e, as: on.as, direct: direct, name: name }, handler, args, ctx, handlerHandle(ctx, env));
   if (ran.thrown) return { failed: true, thrown: ran.thrown };
   if (ran.refusal) return { failed: true, reply: { status: ran.refusal.status, json: envelope(ran.refusal.code, ran.refusal.message, ran.refusal.extra) } };
@@ -3692,7 +3720,7 @@ module.exports = {
   nativeGate: nativeGate,
   ensureStore: ensureStore, runOperation: runOperation, approvals: approvals, trigger: trigger,
   listTasks: listTasks, getTask: getTask, taskAction: taskAction,
-  listEvents: listEvents, context: context, operationMethod: operationMethod,
+  caller: caller, listEvents: listEvents, context: context, operationMethod: operationMethod,
   whoami: whoami, mcp: mcp,
   session: session, createInvite: createInvite, invite: invite, users: users,
   listCredentials: listCredentials, issueCredential: issueCredential, revokeCredential: revokeCredential,

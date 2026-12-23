@@ -44,12 +44,16 @@
  * checked against the SHA-256s embedded below, and does nothing when that
  * exact binary is already there. An installed app then runs with no manual step.
  *
+ * `node pb-serve.mjs --build` is `pipeline.build`: it compiles the View, unless
+ * the one in pb/pb_public was built from exactly these files. `serve` runs it on
+ * every launch, and a View of some size takes a minute on a slow machine.
+ *
  * Why a launcher rather than raw commands in the manifest: `serve` spawns the
  * start command through the OS shell, and `pb/pocketbase serve --http
  * 127.0.0.1:${PORT}` is not portable across shells (cmd.exe expands neither
  * `${PORT}` nor `/`-separated executables). Node resolves both.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -279,6 +283,50 @@ if (process.argv.includes("--fetch")) {
   }
 }
 
+/* ---------------------------------------------------------------- the View */
+
+const publicSrc = join(pbDir, "pb_public");
+
+/** The SHA-256 of every file under ui/ that a build reads, by name and content. */
+function viewSource() {
+  const ui = join(here, "ui");
+  const hash = createHash("sha256");
+  const read = (dir, at) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.name === "node_modules" || entry.name === ".vite" || entry.name.endsWith(".tsbuildinfo")) continue;
+      const name = `${at}${entry.name}`;
+      if (entry.isDirectory()) read(join(dir, entry.name), `${name}/`);
+      else hash.update(`${name}\0${sha256Of(join(dir, entry.name))}\0`);
+    }
+  };
+  read(ui, "");
+  return hash.digest("hex");
+}
+
+/**
+ * `--build`. What the last build read and the page it made are kept in
+ * .a2app/view.json; a View is kept only while both are as they were. The page
+ * names every script and style by its content, so another build in between (a dev
+ * launch's) shows in it.
+ */
+function buildView() {
+  const record = join(here, ".a2app", "view.json");
+  const made = () => JSON.stringify({ source: viewSource(), page: sha256Of(join(publicSrc, "index.html")) });
+  if (existsSync(record) && readFileSync(record, "utf8") === made()) {
+    console.log("the View is up to date: nothing under ui/ changed since it was built");
+    return 0;
+  }
+  rmSync(record, { force: true });
+  // Through a shell, which finds npm (npm.cmd) on every platform.
+  const ran = spawnSync("npm --prefix ui run build", { cwd: here, stdio: "inherit", shell: true });
+  if (ran.status !== 0) return ran.status ?? 1;
+  mkdirSync(dirname(record), { recursive: true });
+  writeFileSync(record, made());
+  return 0;
+}
+
+if (process.argv.includes("--build")) process.exit(buildView());
+
 /* -------------------------------------------------------------- the launch */
 
 const manifest = JSON.parse(readFileSync(join(here, "manifest.json"), "utf8"));
@@ -294,7 +342,6 @@ const env = process.env.A2APP_ENV ?? "live";
 const dataDir = process.env.A2APP_DATA_DIR ?? join(pbDir, "pb_data");
 const hooksDir = join(pbDir, "pb_hooks");
 const migrationsDir = join(pbDir, "pb_migrations");
-const publicSrc = join(pbDir, "pb_public");
 
 const migrateMode = process.argv.includes("--migrate");
 

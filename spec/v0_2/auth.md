@@ -63,7 +63,7 @@ Scope grammar: `data:{entity}:read`, `data:{entity}:write`, `op:{name}`, `*` (ev
 
     effective = expand(grant.scopes) ∩ expand(permissionsOf(principal))
 
-This is evaluated per request, never cached across requests. `whoami.scopes` reports `effective`.
+This is evaluated per request, never cached across requests. `whoami.scopes` reports `effective`, written `["*"]` when that is every scope the app declares: a client that needs their names takes them from describe.
 
 ## 4. Accounts and sessions (`multi-user` only)
 

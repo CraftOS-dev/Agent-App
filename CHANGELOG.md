@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.7 — protocol 0.2
+
+`agent-app-framework` is released at 0.2.7. `@a2app/rules`, `@a2app/sdk`,
+`@a2app/adapter-core` and `@a2app/reverse-proxy` stay at 0.2.2.
 
 The PocketBase blueprint can run the apps built on the marketplace's
 `blueprint-pocketbase-kit`, so that kit can go. None of it is needed by an app

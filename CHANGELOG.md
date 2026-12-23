@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.8 — protocol 0.2
+
+`agent-app-framework` is released at 0.2.8. `@a2app/rules`, `@a2app/sdk`,
+`@a2app/adapter-core` and `@a2app/reverse-proxy` stay at 0.2.2.
 
 The apps moved from the marketplace's `blueprint-pocketbase-kit` need this one.
 

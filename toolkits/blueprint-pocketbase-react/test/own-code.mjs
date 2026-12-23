@@ -79,6 +79,8 @@ async function solo() {
   app.declare([
     { name: "echo", description: "What the handler saw.", params: { word: { type: "string" }, n: { type: "integer" } } },
     { name: "returns", description: "Return a value.", readOnly: true, params: {} },
+    { name: "stored", description: "Values as a record holds them.", readOnly: true, params: {} },
+    { name: "stored-by-runner", description: "The same, from a runner.", readOnly: true, params: {} },
     { name: "refuse", description: "Refuse, one of several ways.", params: { how: { type: "string" } } },
     { name: "export", description: "Answer with a file.", params: {} },
     { name: "add", description: "Add a thing, or fail after it.", params: { name: { type: "string", required: true }, fail: { type: "boolean" } } },
@@ -95,6 +97,12 @@ async function solo() {
         superuser: e.hasSuperuserAuth(), args: args, as: ctx.agentName, caller: require(\`\${__hooks}/_a2app_impl.js\`).caller(e),
       }),
       returns: () => ({ returned: true }),
+      values: () => {
+        const rec = new Record(new Collection({ name: "loose", type: "base", fields: [{ name: "tags", type: "json" }, { name: "empty", type: "json" }, { name: "day", type: "date" }] }));
+        rec.set("tags", ["a", { b: null }]);
+        rec.set("day", "2026-01-02 03:04:05.000Z");
+        return { tags: rec.get("tags"), empty: rec.get("empty"), day: rec.get("day"), all: rec.publicExport().tags, gone: undefined };
+      },
       refuse: (e, args) => {
         if (args.how === "json") return e.json(409, { error: "Taken already.", field: "name" });
         if (args.how === "coded") return e.json(422, { code: "too_odd", message: "Too odd." });
@@ -149,8 +157,9 @@ async function solo() {
         { type: "thing.stuck" },
       ]),
       publicRoutes: ["/api/feed/{token}", "/api/hook/{channel}/{action}"],
+      runners: Object.assign({}, module.exports.runners, { "stored-by-runner": own.values }),
       handlers: {
-        echo: own.echo, returns: own.returns, refuse: own.refuse, export: own.export, add: own.add,
+        echo: own.echo, returns: own.returns, stored: (e) => e.json(200, own.values()), refuse: own.refuse, export: own.export, add: own.add,
         "wipe-things": own.wipe, "things-now": own.now, nudge: own.nudge, "ask-model": own.model,
       },
       onTask: (task, a2app) => {
@@ -317,6 +326,9 @@ async function solo() {
     check("…and whether that is an agent", [echo?.caller?.agent, echo?.caller?.agentName === echo?.as, (await app.http("POST", "/api/ops/echo", { headers: app.own, json: {} })).json?.result?.caller?.agent], [true, true, false]);
     check("the View's call has no account on this app", (await app.http("POST", "/api/ops/echo", { headers: app.own, json: { word: "x" } })).json?.result?.auth, null);
     check("what it returns is the result too", (await run("returns", {})).json?.result, { returned: true });
+    const values = { tags: ["a", { b: null }], empty: null, day: "2026-01-02 03:04:05.000Z", all: ["a", { b: null }] };
+    check("a record's JSON is JSON, and what is left out is null, as e.json writes them", (await run("stored", {})).json?.result, { ...values, gone: null });
+    check("…from a runner too, where what is left out stays out", (await run("stored-by-runner", {})).json?.result, values);
     const refused = async (how) => { const r = await run("refuse", { how }); return [r.status, r.json?.code, r.json?.message]; };
     check("a refusal keeps its status and words", await refused("json"), [409, "conflict", "Taken already."]);
     check("…its own code", await refused("coded"), [422, "too_odd", "Too odd."]);

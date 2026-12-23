@@ -2262,7 +2262,7 @@ function runOne(runner, args, ctx, env, idem) {
   }
   if (duplicate) return { duplicate: true };
   if (failed) return { failed: true, thrown: thrown };
-  return { result: rules.plainJson(result) };
+  return { result: require(`${__hooks}/_a2app_handlers.js`).resultJson(result) };
 }
 
 /**
@@ -2426,7 +2426,7 @@ function runPreview(runner, args, ctx, env) {
   try {
     $app.runInTransaction((tx) => {
       try {
-        outcome = { result: rules.plainJson(runner(args, ctx, runnerHandle(tx, ctx, env))) };
+        outcome = { result: require(`${__hooks}/_a2app_handlers.js`).resultJson(runner(args, ctx, runnerHandle(tx, ctx, env))) };
       } catch (err) {
         outcome = { thrown: err || new Error("no reason given") };
       }

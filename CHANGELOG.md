@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+The apps moved from the marketplace's `blueprint-pocketbase-kit` need these three.
+
+### Added (blueprint-pocketbase-react)
+
+- **`caller(e)`** in `_a2app_impl.js`: a handler, a route or a record hook asks
+  who is calling, and whether that is an agent, an approved call included.
+
+### Changed (blueprint-pocketbase-react)
+
+- **`serve` no longer compiles a View that did not change.** `pipeline.build` is
+  now `node pb-serve.mjs --build`, which skips it when nothing under `ui/` did.
+
+### Fixed (blueprint-pocketbase-react)
+
+- An operation that answers with a record's JSON field gives that JSON. A runner
+  that returned `record.get("tags")` answered with a list of byte codes.
+
 ## 0.2.7 — protocol 0.2
 
 `agent-app-framework` is released at 0.2.7. `@a2app/rules`, `@a2app/sdk`,
@@ -24,8 +43,6 @@ that does not declare it, except where "Changed" says so.
 - **`onTask`**: the app hears when a task moves.
 - **`_a2app_ai.js`**: a language model for the app's own code, where the program
   that runs the app lends one.
-- **`caller(e)`** in `_a2app_impl.js`: a handler, a route or a record hook asks
-  who is calling, and whether that is an agent, an approved call included.
 
 ### Changed (blueprint-pocketbase-react)
 
@@ -40,8 +57,6 @@ that does not declare it, except where "Changed" says so.
 - The View's page is served with `Cache-Control: no-cache`, and what breaks in a
   route, a runner or a handler is written to the log.
 - A `users` collection with people in it is never taken over.
-- **`serve` no longer compiles a View that did not change.** `pipeline.build` is
-  now `node pb-serve.mjs --build`, which skips it when nothing under `ui/` did.
 
 ### Fixed (blueprint-pocketbase-react)
 

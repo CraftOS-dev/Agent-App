@@ -181,8 +181,13 @@ check("…for good", code(await call("GET", "/api/_a2app/session", { as: bobAgai
 
 /* ------------------------------------------------------------ ownership */
 
+/** whoami's scopes by name: it writes having every one the app declares as `*`. */
+const named = (scopes) =>
+  scopes?.includes("*")
+    ? [...[...model.entities.keys()].flatMap((e) => [`data:${e}:read`, `data:${e}:write`]), ...[...model.operations.keys()].map((o) => `op:${o}`)]
+    : (scopes ?? []);
 /** What someone may do now (auth.md §3): an app may narrow what members may. */
-const reach = async (who) => (await call("GET", "/api/_a2app/whoami", { as: who })).json?.scopes ?? [];
+const reach = async (who) => named((await call("GET", "/api/_a2app/whoami", { as: who })).json?.scopes);
 const bobMay = await reach(bob.session);
 const aliceMay = await reach(alice.session);
 const both = (scope) => bobMay.includes(scope) && aliceMay.includes(scope);
@@ -266,7 +271,7 @@ check("a person issues a credential", [issued.status, issued.json?.credential?.p
 const bobToken = issued.json?.token;
 ok("…a 256-bit a2a_ token", /^a2a_[A-Za-z0-9_-]{43}$/.test(bobToken ?? ""));
 const who = (await call("GET", "/api/_a2app/whoami", { as: bobToken })).json;
-check("it acts as that person, with what it was given", [who?.principal, who?.principalName, who?.role, who?.scopes], [bob.id, "Bob", "member", holds]);
+check("it acts as that person, with what it was given", [who?.principal, who?.principalName, who?.role, named(who?.scopes)], [bob.id, "Bob", "member", holds]);
 if (owns) check("…seeing what they see", await whose(bobToken), ["Bob's"]);
 // Something it was not given, and where it is not the entity above, in a way
 // that would be refused of anyone.

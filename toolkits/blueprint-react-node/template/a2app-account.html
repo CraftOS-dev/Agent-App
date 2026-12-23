@@ -127,6 +127,21 @@
         return { status: res.status, ok: res.ok, json: json || {} };
       }
 
+      /** Every scope this person has that only reads. whoami writes having all of
+       *  them as `*`; describe then lists what there is to read. */
+      async function readScopes() {
+        const get = async (path) => {
+          const r = await api("GET", path);
+          if (!r.ok) throw new Error(r.json.message || "Could not tell what there is to read.");
+          return r.json;
+        };
+        const { scopes } = await get("/api/_a2app/whoami");
+        if (!scopes.includes("*")) return scopes.filter((sc) => sc.endsWith(":read"));
+        const { modules } = await get("/api/_a2app/describe?all=true");
+        const screens = await Promise.all(modules.map((m) => get(`/api/_a2app/describe/${encodeURIComponent(m.name)}?all=true`)));
+        return screens.flatMap((s) => s.entities.map((e) => `data:${e.name}:read`));
+      }
+
       /** A form whose submit button disables while `action` runs; a thrown
        *  message, or a failed reply's message, shows under the form. */
       function form(fields, submitLabel, action) {
@@ -354,8 +369,7 @@
         ], "Create access token", async (data) => {
           let scopes = ["*"];
           if (data.get("access") === "read") {
-            const who = await api("GET", "/api/_a2app/whoami");
-            scopes = (who.json.scopes || []).filter((sc) => sc.endsWith(":read"));
+            scopes = await readScopes();
             if (scopes.length === 0) return "This app has nothing to read yet.";
           }
           const r = await api("POST", "/api/_a2app/credentials", {
@@ -626,9 +640,12 @@
                 onclick: async () => {
                   let scopes;
                   if (readOnly.checked) {
-                    const who = await api("GET", "/api/_a2app/whoami");
-                    const reads = (who.json.scopes || []).filter((sc) => sc.endsWith(":read"));
-                    scopes = askedAll ? reads : ask.scopes.filter((sc) => sc.endsWith(":read"));
+                    try {
+                      scopes = askedAll ? await readScopes() : ask.scopes.filter((sc) => sc.endsWith(":read"));
+                    } catch (err) {
+                      error.textContent = err.message;
+                      return;
+                    }
                     if (scopes.length === 0) {
                       error.textContent = "There is nothing to read that it asked for.";
                       return;
